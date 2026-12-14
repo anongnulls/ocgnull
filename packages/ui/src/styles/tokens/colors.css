@@ -1,0 +1,172 @@
+@layer theme {
+  :root {
+    /* ── Grey ── */
+    --v2-grey-50: #ffffffff;
+    --v2-grey-100: #ffffffff;
+    --v2-grey-200: #f5f5f5ff;
+    --v2-grey-300: #eeeeeeff;
+    --v2-grey-400: #dbdbdbff;
+    --v2-grey-500: #aeaeaeff;
+    --v2-grey-600: #737373ff;
+    --v2-grey-700: #525252ff;
+    --v2-grey-800: #3a3a3aff;
+    --v2-grey-900: #2e2e2eff;
+    --v2-grey-1000: #141414ff;
+    --v2-grey-1100: #0d0d0dff;
+    --v2-grey-1200: #000000ff;
+
+    /* ── Alpha Dark ── */
+    --v2-alpha-dark-100: #000000ff;
+    --v2-alpha-dark-90: #000000e5;
+    --v2-alpha-dark-80: #000000cc;
+    --v2-alpha-dark-70: #000000b2;
+    --v2-alpha-dark-60: #00000099;
+    --v2-alpha-dark-50: #00000080;
+    --v2-alpha-dark-40: #00000066;
+    --v2-alpha-dark-30: #0000004d;
+    --v2-alpha-dark-24: #0000003d;
+    --v2-alpha-dark-20: #00000033;
+    --v2-alpha-dark-16: #00000029;
+    --v2-alpha-dark-14: #00000024;
+    --v2-alpha-dark-12: #0000001f;
+    --v2-alpha-dark-10: #0000001a;
+    --v2-alpha-dark-8: #00000014;
+    --v2-alpha-dark-6: #0000000f;
+    --v2-alpha-dark-4: #0000000a;
+    --v2-alpha-dark-2: #00000005;
+    --v2-alpha-dark-0: #00000000;
+
+    /* ── Alpha Light ── */
+    --v2-alpha-light-100: #ffffffff;
+    --v2-alpha-light-90: #ffffffe5;
+    --v2-alpha-light-80: #ffffffcc;
+    --v2-alpha-light-70: #ffffffb2;
+    --v2-alpha-light-60: #ffffff99;
+    --v2-alpha-light-50: #ffffff80;
+    --v2-alpha-light-40: #ffffff66;
+    --v2-alpha-light-30: #ffffff4d;
+    --v2-alpha-light-24: #ffffff3d;
+    --v2-alpha-light-20: #ffffff33;
+    --v2-alpha-light-16: #ffffff29;
+    --v2-alpha-light-14: #ffffff24;
+    --v2-alpha-light-12: #ffffff1f;
+    --v2-alpha-light-10: #ffffff1a;
+    --v2-alpha-light-8: #ffffff14;
+    --v2-alpha-light-6: #ffffff0f;
+    --v2-alpha-light-4: #ffffff0a;
+    --v2-alpha-light-2: #ffffff05;
+    --v2-alpha-light-0: #ffffff00;
+
+    /* ── Red ── */
+    --v2-red-100: #efefefff;
+    --v2-red-200: #dcdcdcff;
+    --v2-red-300: #c6c6c6ff;
+    --v2-red-400: #adadadff;
+    --v2-red-500: #8e8e8eff;
+    --v2-red-600: #6c6c6cff;
+    --v2-red-700: #535353ff;
+    --v2-red-800: #4b4b4bff;
+    --v2-red-900: #3e3e3eff;
+    --v2-red-1000: #333333ff;
+    --v2-red-1100: #292929ff;
+    --v2-red-1200: #1f1f1fff;
+
+    /* ── Orange ── */
+    --v2-orange-100: #f4f4f4ff;
+    --v2-orange-200: #ebebebff;
+    --v2-orange-300: #dfdfdfff;
+    --v2-orange-400: #ccccccff;
+    --v2-orange-500: #b4b4b4ff;
+    --v2-orange-600: #9b9b9bff;
+    --v2-orange-700: #888888ff;
+    --v2-orange-800: #777777ff;
+    --v2-orange-900: #666666ff;
+    --v2-orange-1000: #595959ff;
+    --v2-orange-1100: #464646ff;
+    --v2-orange-1200: #343434ff;
+
+    /* ── Yellow ── */
+    --v2-yellow-100: #fafafaff;
+    --v2-yellow-200: #f0f0f0ff;
+    --v2-yellow-300: #e5e5e5ff;
+    --v2-yellow-400: #dbdbdbff;
+    --v2-yellow-500: #d0d0d0ff;
+    --v2-yellow-600: #c5c5c5ff;
+    --v2-yellow-700: #b2b2b2ff;
+    --v2-yellow-800: #a1a1a1ff;
+    --v2-yellow-900: #8a8a8aff;
+    --v2-yellow-1000: #737373ff;
+    --v2-yellow-1100: #565656ff;
+    --v2-yellow-1200: #404040ff;
+
+    /* ── Green ── */
+    --v2-green-100: #f4f4f4ff;
+    --v2-green-200: #e7e7e7ff;
+    --v2-green-300: #dcdcdcff;
+    --v2-green-400: #cececeff;
+    --v2-green-500: #b9b9b9ff;
+    --v2-green-600: #a7a7a7ff;
+    --v2-green-700: #8d8d8dff;
+    --v2-green-800: #6e6e6eff;
+    --v2-green-900: #606060ff;
+    --v2-green-1000: #4e4e4eff;
+    --v2-green-1100: #3e3e3eff;
+    --v2-green-1200: #2d2d2dff;
+
+    /* ── Cyan ── */
+    --v2-cyan-100: #f3f3f3ff;
+    --v2-cyan-200: #e5e5e5ff;
+    --v2-cyan-300: #d7d7d7ff;
+    --v2-cyan-400: #c2c2c2ff;
+    --v2-cyan-500: #9d9d9dff;
+    --v2-cyan-600: #898989ff;
+    --v2-cyan-700: #797979ff;
+    --v2-cyan-800: #656565ff;
+    --v2-cyan-900: #575757ff;
+    --v2-cyan-1000: #484848ff;
+    --v2-cyan-1100: #393939ff;
+    --v2-cyan-1200: #2a2a2aff;
+
+    /* ── Blue ── */
+    --v2-blue-100: #f8f8f8ff;
+    --v2-blue-200: #f1f1f1ff;
+    --v2-blue-300: #d3d3d3ff;
+    --v2-blue-400: #bbbbbbff;
+    --v2-blue-500: #989898ff;
+    --v2-blue-600: #606060ff;
+    --v2-blue-700: #393939ff;
+    --v2-blue-800: #545454ff;
+    --v2-blue-900: #4b4b4bff;
+    --v2-blue-1000: #414141ff;
+    --v2-blue-1100: #3a3a3aff;
+    --v2-blue-1200: #171717ff;
+
+    /* ── Purple ── */
+    --v2-purple-100: #edededff;
+    --v2-purple-200: #d8d8d8ff;
+    --v2-purple-300: #bdbdbdff;
+    --v2-purple-400: #a1a1a1ff;
+    --v2-purple-500: #7e7e7eff;
+    --v2-purple-600: #646464ff;
+    --v2-purple-700: #4f4f4fff;
+    --v2-purple-800: #424242ff;
+    --v2-purple-900: #383838ff;
+    --v2-purple-1000: #2b2b2bff;
+    --v2-purple-1100: #242424ff;
+    --v2-purple-1200: #1b1b1bff;
+
+    /* ── Pink ── */
+    --v2-pink-100: #f0f0f0ff;
+    --v2-pink-200: #ddddddff;
+    --v2-pink-300: #cbcbcbff;
+    --v2-pink-400: #b0b0b0ff;
+    --v2-pink-500: #8e8e8eff;
+    --v2-pink-600: #767676ff;
+    --v2-pink-700: #6b6b6bff;
+    --v2-pink-800: #606060ff;
+    --v2-pink-900: #535353ff;
+    --v2-pink-1000: #454545ff;
+    --v2-pink-1100: #3a3a3aff;
+    --v2-pink-1200: #2d2d2dff;
+  }
+}

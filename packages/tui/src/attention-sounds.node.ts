@@ -1,0 +1,5 @@
+export const defaultSoundPath = "builtin:default"
+export const questionSoundPath = "builtin:question"
+export const permissionSoundPath = "builtin:permission"
+export const errorSoundPath = "builtin:error"
+export const subagentDoneSoundPath = "builtin:subagent_done"

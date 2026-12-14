@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.19.0"
+
+      - name: Install platform build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc iproute2 strace util-linux python3 unzip
+
+      - name: Install verified Bun 1.4.4 and just 1.59.0
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bun_target=bun-linux-x64
+            bun_sha=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+            just_target=x86_64-unknown-linux-musl
+            just_sha=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
+          else
+            xcrun --find clang
+            bun_target=bun-darwin-aarch64
+            bun_sha=c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510
+            just_target=aarch64-apple-darwin
+            just_sha=6574cea774ed4cae12e24b6aa11857de33e80dab4667cf628fd5840df96a2a9d
+          fi
+          cd "$RUNNER_TEMP"
+          mkdir -p just-tool
+          curl -fsSL --retry 3 "https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-$just_target.tar.gz" -o just.tar.gz
+          echo "$just_sha  just.tar.gz" | shasum -a 256 -c -
+          tar -xzf just.tar.gz -C just-tool just
+          curl -fsSL --retry 3 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/$bun_target.zip" -o bun.zip
+          echo "$bun_sha  bun.zip" | shasum -a 256 -c -
+          unzip -q bun.zip "$bun_target/bun"
+          install -m 0755 "$bun_target/bun" just-tool/bun
+          echo "$RUNNER_TEMP/just-tool" >> "$GITHUB_PATH"
+
+      - name: Install from source in a temporary directory
+        env:
+          OCGNULL_BIN_DIR: ${{ runner.temp }}/bin
+          OCGNULL_APP_INSTALL_DIR: ${{ runner.temp }}/Applications
+        run: |
+          just install
+          test -x "$OCGNULL_BIN_DIR/ocgnull"
+          "$OCGNULL_BIN_DIR/ocgnull" --version
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            codesign --verify --deep --strict "$OCGNULL_APP_INSTALL_DIR/ocgnull.app"
+          fi
+
+      - name: Rebuild, audit and run sandbox tests
+        env:
+          OCGNULL_REQUIRE_OS_SANDBOX: "1"
+          OCGNULL_ALLOW_SUDO_NETNS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: just check
+
+      - name: Verify the rebuilt application
+        if: runner.os == 'macOS'
+        run: |
+          test -x packages/cli/dist/ocgnull.app/Contents/MacOS/ocgnull-app
+          codesign --verify --deep --strict packages/cli/dist/ocgnull.app
+
+      - name: Test repository checks and merge handling
+        run: node --test scripts/audit-repository.test.mjs scripts/sync-upstream.test.mjs

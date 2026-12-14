@@ -1,0 +1,51 @@
+# Third-Party Licenses (`ocgnull`)
+
+`ocgnull` is an independent MIT-licensed fork of `anomalyco/opencode` (Copyright (c) 2025 opencode, MIT License), with modifications by `ocgnull contributors` (Copyright (c) 2026 ocgnull contributors, MIT License).
+
+## Bundled & Direct Open-Source Dependencies
+
+All runtime and build dependencies are locked in `bun.lock` and installed with `--ignore-scripts`.
+
+### Permissive Dependencies (Tier 1)
+- **Effect** (`effect`, `@effect/platform-node`, `@effect/sql-sqlite-bun`) — MIT License
+- **SolidJS** (`solid-js`, `@solidjs/router`, `@solidjs/meta`) — MIT License
+- **Vite & Tailwind CSS** (`vite`, `tailwindcss`, `@tailwindcss/vite`) — MIT License
+- **Drizzle ORM** (`drizzle-orm`) — Apache-2.0 License
+- **Model Context Protocol SDK** (`@modelcontextprotocol/client`, `@modelcontextprotocol/core`, `@modelcontextprotocol/server`) — MIT License
+- **Syntax, Markdown & Terminal Rendering** (`shiki`, `@pierre/diffs`, `@pierre/highlights`, `marked`, `dompurify`, `ghostty-web`) — MIT / Apache-2.0 Licenses
+- **Vendored ESLint Stylistic Rule** (`script/oxlint/anti-slop/vendor/eslint-stylistic`) — MIT License, Copyright (c) 2023-present Anthony Fu & ESLint Stylistic contributors (verbatim license in `script/oxlint/anti-slop/vendor/eslint-stylistic/LICENSE`).
+- **Local Stub Package** (`vendor/external-client`) — MIT License, empty placeholder package replacing optional platform binaries for `@anthropic-ai/claude-agent-sdk` (verbatim license in `vendor/external-client/LICENSE`).
+
+### Weak-Copyleft & Asset Dependencies (Tier 2 — Registered & Bundled Notices)
+- **OpenTUI Native Core** (`@opentui/core`, `@opentui/core-*`, `@opentui/solid`, `@opentui/keymap`) — **`MIT AND LGPL-2.1-or-later`** (runtime).
+  - Upstream repository: `https://github.com/anomalyco/opentui` (pinned release tag: `v0.9.13`).
+  - The prebuilt platform libraries `@opentui/core-*` statically link a minimal, unmodified, decode-only build of **FFmpeg 9.0.2** (MOV/MP4 demuxing, H.264 video decoding, AAC audio decoding, `libswscale`, `libswresample`; GPL and nonfree components disabled) under `LGPL-2.1-or-later`, along with `zlib` (Zlib License), `libwebp`, `ghostty`, `lcms2`, `yoga`, `wuffs`, `stb`, `gdtoa`, and Zig/LLVM runtime components.
+  - **LGPL-2.1 §6 Relinking & Source Rebuild:** Complete OpenTUI source code at `https://github.com/anomalyco/opentui` (`v0.9.13`), `packages/native/scripts/build-ffmpeg.ts`, `src/video-shim.c`, and the pinned FFmpeg 9.0.2 tarball (`https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz`) allow rebuilding and relinking `libopentui` with a modified FFmpeg.
+  - **H.264/AAC Patent & Local-Build-Only Notice:** H.264/AVC and AAC decoding may be subject to third-party patents in certain jurisdictions. Local builds containing statically linked FFmpeg are strictly for personal, non-redistributable use.
+  - Complete license texts, patent notices, and FFmpeg source/relink build instructions (`LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-*`, `PATENTS-*`, `AUTHORS-*`) are copied into `packages/cli/dist/cli-<target>/licenses/` during `just build` / `just install` (and into `packages/cli/dist/ocgnull.app/Contents/Resources/licenses/` on macOS). Compiled CLI distribution manifests declare `"license": "MIT AND LGPL-2.1-or-later"`.
+- **BetterOffice & BetterOffice Fonts** (`@betteroffice/docx`, `@betteroffice/xlsx`, `@betteroffice/pptx`, `@betteroffice/fonts`) — **`Apache-2.0 AND OFL-1.1`** (runtime preview engines under Apache-2.0; bundled Office preview fonts under SIL OFL 1.1 and Apache-2.0, including Reserved Font Names `Source`, `Carlito`, `Liberation`, and `Selawik`; Apache-2.0 §4(d) attribution notice in `packages/app/src/settings/about/notices/betteroffice-notice.txt`, bundled into `packages/app/dist/licenses/`, `packages/cli/dist/cli-<target>/licenses/`, and `ocgnull.app/Contents/Resources/licenses/`).
+- **Can I Use Database** (`caniuse-lite`) — **`CC-BY-4.0`** (browser compatibility data, build/asset).
+- **Lightning CSS** (`lightningcss`, `lightningcss-*`) — **`MPL-2.0`** (strictly dev/build-time CSS transformer; not shipped as a runtime binary dependency; upstream source available at `https://github.com/parcel-bundler/lightningcss`).
+- **CommonMark Specification Fixtures** (`commonmark-spec`) — **`CC-BY-SA-4.0`** (strictly dev/test fixture dependency; not bundled into runtime outputs).
+
+### Checked-In Bundled Fonts (SIL Open Font License 1.1)
+All bundled fonts are local assets only (zero remote font fetches) with adjacent SIL OFL 1.1 license files, copied into `packages/app/dist/licenses/`, `packages/cli/dist/cli-<target>/licenses/`, and `packages/cli/dist/ocgnull.app/Contents/Resources/licenses/`:
+- **OpenMono** (`packages/app/src/assets/fonts/OpenMono-*.woff2`, `packages/app/src/assets/fonts/OpenMono-OFL.txt`) — Copyright (c) 2015-2026 Renzhi Li (Belleve Invis), Copyright (c) 2025 Ahmed Hatem, Copyright (c) 2026 Anomaly — SIL OFL 1.1 (Nerd Fonts icons attribution in `packages/app/src/settings/about/notices/nerd-fonts-notice.txt`, including CC BY 4.0 Codicons / Font Awesome and SIL OFL 1.1 `Pomicons` with Reserved Font Name `Pomicons`).
+- **Inter** (`packages/ui/src/assets/fonts/Inter.ttf`, `packages/ui/src/assets/fonts/Inter-OFL.txt`, `packages/app/public/assets/Inter.ttf`, `packages/app/public/assets/Inter-OFL.txt`) — Copyright 2016 The Inter Project Authors — SIL OFL 1.1.
+- **JetBrains Mono Nerd Font Mono** (`packages/ui/src/assets/fonts/JetBrainsMonoNerdFontMono-Regular.woff2`, `packages/ui/src/assets/fonts/JetBrainsMono-OFL.txt`) — Copyright 2020 The JetBrains Mono Project Authors; icons patched with Nerd Fonts (Copyright (c) 2014 Ryan L McIntyre) — SIL OFL 1.1.
+
+## Non-Redistributable Local Build Notice — `@anthropic-ai/claude-agent-sdk`
+
+- **Official First-Party SDK (Source-Only Local Builds):** `ocgnull` integrates with Claude Code via the unmodified official `@anthropic-ai/claude-agent-sdk` package (`0.3.321`, licensed under Anthropic's Commercial Terms of Service — see `SEE LICENSE IN README.md` in the installed package).
+- **Externalization & Binary Stripping:** `@anthropic-ai/claude-agent-sdk` is marked external in `packages/cli/script/build.ts` (never bundled into compiled JS/Bun executables or web assets), zero patches target it, and all 8 optional platform binary subpackages (`@anthropic-ai/claude-agent-sdk-{darwin,linux,win32}-*`) are overridden to the empty MIT stub `vendor/external-client` so the user's separately installed `claude` CLI is used.
+- **No Redistribution:** Because `ocgnull` is distributed strictly as source code and local builds install `@anthropic-ai/claude-agent-sdk` into local `node_modules` under Anthropic's Commercial Terms, compiled local builds and `node_modules` are strictly for personal use and **must not be redistributed**.
+
+## Removed Telemetry & Cloud-Relay Dependencies
+
+Upstream telemetry, crash-reporting, Electron, and cloud-relay packages (`@sentry/*`, `electron*`, `lighthouse`, `@number0/iroh*`, `@opentunnel/*`, `@npmcli/arborist`, `pacote`, `workbox-google-analytics`, `vite-plugin-pwa`, `miniflare`) are removed from `package.json` and `bun.lock` (with `@sentry/solid` overridden to the local no-op workspace stub `packages/sentry-noop`).
+
+## Third-Party Provider OAuth & Terms of Service Notice
+
+- **User-Configured OAuth Clients (No Upstream-Registered IDs):** Upstream-registered OAuth client IDs for Poe, DigitalOcean, GitHub Copilot, and GitLab have been removed. To use browser/device OAuth for those providers in `ocgnull`, configure your own registered client ID via `OCGNULL_POE_OAUTH_CLIENT_ID`, `OCGNULL_DIGITALOCEAN_OAUTH_CLIENT_ID`, `OCGNULL_GITHUB_COPILOT_OAUTH_CLIENT_ID`, or `OCGNULL_GITLAB_OAUTH_CLIENT_ID` (or authenticate with a provider API key / personal token).
+- **Public Provider Subscription Clients (Overridable):** Public first-party CLI subscription client IDs for OpenAI Codex (`app_EMoamEEZ73f0CkXaXp7hrann`, overridable via `OCGNULL_CODEX_OAUTH_CLIENT_ID`), OpenAI ChatGPT dynamic registration (`dynamic_agent_client`, overridable via `OCGNULL_CHATGPT_OAUTH_CLIENT_ID`), and xAI (`b1a00492-073a-47ea-816f-4c329264a828`, overridable via `OCGNULL_XAI_OAUTH_CLIENT_ID`) are retained solely to support user-initiated subscription sign-in.
+- **Provider Terms of Service:** Connecting to any third-party AI provider (OpenAI, Anthropic / Claude Code, xAI, GitHub, Google, Poe, DigitalOcean, etc.) is initiated explicitly by the user and remains subject to that provider's own Terms of Service, Privacy Policy, and acceptable-use rules. `ocgnull` is an independent fork and is not affiliated with, endorsed by, or sponsored by Anomaly Innovations, Inc. or any third-party AI provider.

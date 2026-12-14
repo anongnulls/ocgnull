@@ -1,0 +1,7 @@
+{
+  "name": "external-client",
+  "version": "0.0.0",
+  "description": "Empty replacement for optional platform binaries. The provider uses an external client.",
+  "license": "MIT",
+  "private": true
+}
