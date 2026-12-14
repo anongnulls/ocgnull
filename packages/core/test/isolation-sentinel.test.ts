@@ -11,11 +11,13 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import {
   buildBareIsolatedEnv,
   isAmbientAuthAllowed,
+  resolveIsolatedMacOsKeychainPaths,
   resolveMcpPaths,
   resolveProviderPaths,
   resolvePtySocketDir,
 } from "@opencode/util/isolation"
 import { Deferred, Effect, Exit } from "effect"
+import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -334,4 +336,35 @@ describe("harness-home, stdio MCP, ambient auth, and PTY socket isolation", () =
     expect(env.GIT_CONFIG_GLOBAL).toBeUndefined()
     expect(env.USER).toBeUndefined()
   })
+
+  ;(process.platform === "darwin" ? test : test.skip)(
+    "darwin Claude isolated profile provisions isolated.keychain-db under synthetic HOME without mutating host Keychain",
+    () => {
+      const hostDefaultBefore = spawnSync("/usr/bin/security", ["default-keychain"], { encoding: "utf8" }).stdout
+      const hostListBefore = spawnSync("/usr/bin/security", ["list-keychains"], { encoding: "utf8" }).stdout
+
+      const env = ClaudeIO.clientEnv({ ...process.env, HOME: fakeHostHome, USER: "alice" }, { ensureDirs: true })
+      const canonicalHome = fs.realpathSync(env.HOME!)
+      const kcPaths = resolveIsolatedMacOsKeychainPaths(canonicalHome)
+
+      expect(fs.existsSync(kcPaths.keychainPath)).toBe(true)
+      expect(fs.existsSync(kcPaths.passFilePath)).toBe(true)
+      expect(fs.existsSync(kcPaths.securityPlistPath)).toBe(true)
+      expect(fs.statSync(kcPaths.keychainPath).mode & 0o777).toBe(0o600)
+      expect(fs.statSync(kcPaths.passFilePath).mode & 0o777).toBe(0o600)
+      expect(fs.statSync(kcPaths.securityPlistPath).mode & 0o777).toBe(0o600)
+
+      const defaultKc = spawnSync("/usr/bin/security", ["default-keychain"], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: canonicalHome },
+      })
+      expect(defaultKc.status).toBe(0)
+      expect(defaultKc.stdout).toContain(kcPaths.keychainPath)
+
+      const hostDefaultAfter = spawnSync("/usr/bin/security", ["default-keychain"], { encoding: "utf8" }).stdout
+      const hostListAfter = spawnSync("/usr/bin/security", ["list-keychains"], { encoding: "utf8" }).stdout
+      expect(hostDefaultAfter).toBe(hostDefaultBefore)
+      expect(hostListAfter).toBe(hostListBefore)
+    },
+  )
 })

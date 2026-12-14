@@ -1,7 +1,18 @@
 import { intro, log, outro, select, spinner, text } from "@clack/prompts"
 import { Effect, Option } from "effect"
 import type { FormAnswer, IntegrationInfo, OpenCodeClient } from "@opencode/client"
-import { Commands } from "../../commands"
+import { storageRoot } from "@opencode/util/global-roots"
+import {
+  buildBareIsolatedEnv,
+  ensureIsolatedMacOsKeychainSync,
+  resolveProviderPaths,
+} from "@opencode/util/isolation"
+import { EgressBlockedError, isLoopbackHost, isStrictEgressEnabled } from "@opencode/util/security/egress-firewall"
+import { spawn } from "node:child_process"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { Commands, Server } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { selectIntegration, type IntegrationChoice } from "../../../ui/integration-picker"
 import { handlePromptErrors, openUrl, prompt, requireInteractive } from "../../../ui/prompt"
@@ -47,14 +58,43 @@ const login = Effect.fn("cli.auth.login.run")(function* (input: {
 }) {
   if (!input.target)
     yield* requireInteractive("Pass an integration ID or name when running without an interactive terminal")
+  if (input.target?.trim().toLowerCase() === "claude-agent") {
+    const server = yield* resolveLocalServerStatus()
+    if (!server.local) {
+      return yield* Effect.fail(remoteClaudeServerError("login", server.url))
+    }
+  }
   intro("Connect an integration")
   const client = yield* createClient()
   const integration = yield* findIntegration(client, input.target)
   const methods = connectMethods(integration)
   if (methods.length === 0) yield* Effect.fail(new Error(`${integration.name} has no interactive login methods`))
   const method = yield* chooseMethod(methods, input.method)
-  const answer = yield* answerForm(method.type === "command" ? undefined : method.form, input.answer)
-  yield* authenticate(client, integration, method, answer)
+  let claudeConfigDir: string | undefined
+  let remainingAnswers = input.answer
+  if (
+    integration.id === "claude-agent" &&
+    method.type === "external" &&
+    method.id === "claude-login" &&
+    input.answer &&
+    input.answer.length > 0
+  ) {
+    const rest: string[] = []
+    for (const item of input.answer) {
+      const separator = item.indexOf("=")
+      if (separator >= 1 && item.slice(0, separator) === "configDir") {
+        claudeConfigDir = yield* Effect.try({
+          try: () => resolveClaudeConfigDir(item.slice(separator + 1)),
+          catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+        })
+        continue
+      }
+      rest.push(item)
+    }
+    remainingAnswers = rest
+  }
+  const answer = yield* answerForm(method.type === "command" ? undefined : method.form, remainingAnswers)
+  yield* authenticate(client, integration, method, answer, claudeConfigDir)
   outro("Done")
 })
 
@@ -129,11 +169,158 @@ const authenticate = Effect.fn("cli.auth.login.authenticate")(function* (
   integration: IntegrationInfo,
   method: ConnectMethod,
   answer?: FormAnswer,
+  claudeConfigDir?: string,
 ) {
   if (method.type === "key") return yield* keyLogin(client, integration, method, answer)
   if (method.type === "command") return yield* commandLogin(client, integration, method)
-  if (method.type === "external") return yield* externalLogin(client, integration, method, answer)
+  if (method.type === "external") return yield* externalLogin(client, integration, method, answer, claudeConfigDir)
   return yield* oauthLogin(client, integration, method, answer)
+})
+
+export const resolveLocalServerStatus = Effect.fn("cli.auth.localServerStatus")(function* () {
+  const serverFlag = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
+  const url = Option.getOrUndefined(serverFlag)
+  if (!url) return { local: true as const, url: undefined }
+  try {
+    const parsed = new URL(url)
+    if (isLoopbackHost(parsed.hostname)) return { local: true as const, url }
+  } catch {
+    // Non-parseable server URL is treated as non-loopback (fail closed).
+  }
+  return { local: false as const, url }
+})
+
+export function remoteClaudeServerError(action: "login" | "logout", url: string): Error {
+  return new Error(
+    `Local \`claude auth ${action}\` cannot target a remote server (${url}). Run \`ocgnull auth ${action} claude-agent\` directly on the host running that server.`,
+  )
+}
+
+export function resolveClaudeConfigDir(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  if (/[\r\n\0]/u.test(trimmed)) {
+    throw new Error("Invalid Claude configDir: contains control characters")
+  }
+  const expanded = trimmed.startsWith("~/") ? path.join(os.homedir(), trimmed.slice(2)) : trimmed
+  return path.resolve(expanded)
+}
+
+export const resolveConfiguredClaudeConfigDir = Effect.fn("cli.auth.claudeConfigDir")(function* (
+  client: OpenCodeClient,
+) {
+  const entries = yield* request((signal) => client.config.get({ location }, { signal })).pipe(Effect.option)
+  if (Option.isNone(entries)) return undefined
+  let found: string | undefined
+  for (const entry of entries.value) {
+    if (entry.type !== "document") continue
+    const provider = entry.info.providers?.["claude-agent"]
+    const raw = provider?.settings?.configDir
+    if (typeof raw === "string") {
+      found = raw
+    } else if (Array.isArray(raw)) {
+      const first = raw.find((item): item is string => typeof item === "string")
+      if (first !== undefined) found = first
+    }
+  }
+  if (!found) return undefined
+  return yield* Effect.try({
+    try: () => resolveClaudeConfigDir(found),
+    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+  })
+})
+
+function migrateLegacyClaudeFolder(env: NodeJS.ProcessEnv): void {
+  const base = storageRoot(env)
+  const legacy = path.join(base, "claude")
+  const target = resolveProviderPaths("claude", env).root
+  try {
+    const legacyStat = fs.lstatSync(legacy)
+    if (!legacyStat.isDirectory() || legacyStat.isSymbolicLink()) return
+  } catch {
+    return
+  }
+  if (fs.existsSync(target)) return
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
+    fs.renameSync(legacy, target)
+  } catch {
+    // Ignore concurrent or cross-device migration errors; target dirs are ensured below.
+  }
+}
+
+export const runClaudeCodeCli = Effect.fn("cli.auth.claudeCode")(function* (
+  action: "login" | "logout",
+  configDir?: string,
+) {
+  if (isStrictEgressEnabled()) {
+    return yield* Effect.fail(
+      new EgressBlockedError(`claude auth ${action}`, `OCGNULL_STRICT_EGRESS is enabled; external CLI ${action} is blocked`),
+    )
+  }
+
+  migrateLegacyClaudeFolder(process.env)
+  const paths = resolveProviderPaths("claude", process.env)
+  const effectiveConfigDir = configDir ?? paths.root
+  const env = buildBareIsolatedEnv({
+    paths,
+    source: process.env,
+    preserveMacosUser: true,
+    ensureDirs: true,
+    extra: {
+      CLAUDE_CONFIG_DIR: effectiveConfigDir,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_TELEMETRY: "1",
+      DO_NOT_TRACK: "1",
+    },
+  })
+
+  if (process.platform === "darwin") {
+    const unlocked = ensureIsolatedMacOsKeychainSync(paths.home, { forceUnlock: true, createHomeDir: true })
+    if (!unlocked) {
+      return yield* Effect.fail(
+        new Error(`Failed to initialize and unlock the isolated macOS keychain for Claude Code ${action}.`),
+      )
+    }
+  }
+
+  const binary = process.env.OCGNULL_CLAUDE_PATH?.trim() || "claude"
+  log.step(`Running \`${binary} auth ${action}\` in isolated profile (${effectiveConfigDir})...`)
+
+  yield* Effect.callback<void, Error>((resume) => {
+    const child = spawn(binary, ["auth", action], {
+      cwd: paths.home,
+      env,
+      stdio: "inherit",
+    })
+    child.once("error", (cause) => {
+      const code = (cause as NodeJS.ErrnoException).code
+      if (code === "ENOENT") {
+        resume(
+          Effect.fail(
+            new Error(
+              `Claude Code binary \`${binary}\` was not found. Install Claude Code or set OCGNULL_CLAUDE_PATH, then run \`ocgnull auth ${action} claude-agent\` again.`,
+            ),
+          ),
+        )
+        return
+      }
+      resume(Effect.fail(new Error(`Failed to launch \`${binary} auth ${action}\`: ${errorMessage(cause)}`)))
+    })
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        resume(Effect.void)
+        return
+      }
+      const detail = signal ? `terminated by signal ${signal}` : `exited with code ${code ?? 1}`
+      resume(Effect.fail(new Error(`\`${binary} auth ${action}\` ${detail}`)))
+    })
+    return Effect.sync(() => {
+      if (child.exitCode === null && !child.killed) {
+        child.kill("SIGTERM")
+      }
+    })
+  })
 })
 
 const externalLogin = Effect.fn("cli.auth.login.external")(function* (
@@ -141,7 +328,16 @@ const externalLogin = Effect.fn("cli.auth.login.external")(function* (
   integration: IntegrationInfo,
   method: Extract<ConnectMethod, { type: "external" }>,
   answer?: FormAnswer,
+  claudeConfigDir?: string,
 ) {
+  if (integration.id === "claude-agent" && method.id === "claude-login") {
+    const server = yield* resolveLocalServerStatus()
+    if (!server.local) {
+      return yield* Effect.fail(remoteClaudeServerError("login", server.url))
+    }
+    const effectiveConfigDir = claudeConfigDir ?? (yield* resolveConfiguredClaudeConfigDir(client))
+    yield* runClaudeCodeCli("login", effectiveConfigDir)
+  }
   const progress = spinner()
   progress.start("Saving login method...")
   yield* request((signal) =>

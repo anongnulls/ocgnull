@@ -2,6 +2,8 @@ export * as ClaudeProbe from "./probe.js"
 
 import type { AccountInfo, ModelInfo, Options, Query } from "@anthropic-ai/claude-agent-sdk"
 import { Effect, Schema } from "effect"
+import path from "node:path"
+import { ClaudeIO } from "./io.js"
 import { ClaudeSDK } from "./sdk.js"
 
 export interface Model extends ModelInfo {
@@ -113,12 +115,15 @@ export function isLoggedIn(account: AccountInfo) {
 }
 
 export function loginCommand(configDir?: string) {
-  if (!configDir) return "claude auth login"
-  if (process.platform === "win32") {
-    return `$env:CLAUDE_CONFIG_DIR = '${configDir.replaceAll("'", "''")}'; claude auth login`
+  if (!configDir || path.resolve(configDir) === path.resolve(ClaudeIO.defaultFolder(process.env))) {
+    return "ocgnull auth login claude-agent"
   }
-  const folder = configDir.replace(/["\\$`]/g, "\\$&")
-  return `CLAUDE_CONFIG_DIR="${folder}" claude auth login`
+  if (process.platform === "win32") {
+    return `ocgnull auth login claude-agent --answer 'configDir=${configDir.replaceAll("'", "''")}'`
+  }
+  const escape = (value: string) => value.replace(/["\\$`]/g, "\\$&")
+  const folder = escape(configDir)
+  return `ocgnull auth login claude-agent --answer configDir="${folder}"`
 }
 
 export function loginMessage(configDir?: string) {

@@ -2,6 +2,27 @@ import crypto from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { storageRoot } from "./global-roots.js"
+import {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+  ISOLATED_MACOS_KEYCHAIN_FILENAME,
+  ISOLATED_MACOS_KEYCHAIN_PASS_FILENAME,
+  resetIsolatedMacOsKeychainCache,
+  resolveIsolatedMacOsKeychainPaths,
+  type EnsureIsolatedMacOsKeychainOptions,
+  type IsolatedMacOsKeychainPaths,
+} from "./isolated-macos-keychain.js"
+
+export {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+  ISOLATED_MACOS_KEYCHAIN_FILENAME,
+  ISOLATED_MACOS_KEYCHAIN_PASS_FILENAME,
+  resetIsolatedMacOsKeychainCache,
+  resolveIsolatedMacOsKeychainPaths,
+  type EnsureIsolatedMacOsKeychainOptions,
+  type IsolatedMacOsKeychainPaths,
+}
 
 const TRUTHY_ENV = /^(?:1|true|yes|on)$/i
 
@@ -136,7 +157,12 @@ export function buildBareIsolatedEnv(options: BareIsolatedEnvOptions): Record<st
   const source = options.source ?? process.env
   const platform = options.platform ?? process.platform
   const { paths } = options
-  if (options.ensureDirs) ensureIsolatedPathsSync(paths)
+  if (options.ensureDirs) {
+    ensureIsolatedPathsSync(paths)
+    if (platform === "darwin" && options.preserveMacosUser === true) {
+      ensureIsolatedMacOsKeychainSync(paths.home, { platform })
+    }
+  }
 
   const env: Record<string, string> = {}
 

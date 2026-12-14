@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
+import { ClaudeIO } from "@opencode/core/plugin/provider/claude-agent/claude/io"
 import { ClaudeProbe } from "@opencode/core/plugin/provider/claude-agent/claude/probe"
 import { ClaudeQueryOptions } from "@opencode/core/plugin/provider/claude-agent/claude/query-options"
 import { it } from "../../../../lib/effect"
@@ -95,5 +96,14 @@ describe("compatibility and login", () => {
     expect(ClaudeProbe.isLoggedIn({ tokenSource: "none", apiProvider: "firstParty" })).toBe(false)
     expect(ClaudeProbe.isLoggedIn({ tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" })).toBe(true)
     expect(ClaudeProbe.isLoggedIn({ subscriptionType: "Claude Team", apiProvider: "firstParty" })).toBe(true)
+  })
+
+  test("loginCommand uses ocgnull auth login claude-agent for default and custom configDir profiles", () => {
+    expect(ClaudeProbe.loginCommand()).toBe("ocgnull auth login claude-agent")
+    expect(ClaudeProbe.loginCommand(ClaudeIO.defaultFolder(process.env))).toBe("ocgnull auth login claude-agent")
+    const custom = ClaudeProbe.loginCommand("/tmp/custom-claude-profile")
+    expect(custom).toContain("ocgnull auth login claude-agent --answer ")
+    expect(custom).toContain("configDir=")
+    expect(custom).toContain("/tmp/custom-claude-profile")
   })
 })

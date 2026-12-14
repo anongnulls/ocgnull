@@ -1359,10 +1359,7 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
   }
 
   function ClaudeAgentSetup(input: { body: Extract<ProviderDialogBody, { kind: "claude" }> }) {
-    const windows = platform.os ? platform.os === "windows" : /^Win/.test(navigator.platform)
-    const login = windows
-      ? '& { $previous = $env:CLAUDE_CONFIG_DIR; try { $env:CLAUDE_CONFIG_DIR = Join-Path $(if ($env:OCGNULL_HOME) { $env:OCGNULL_HOME } else { "$HOME/.ocgnull" }) claude; & $(if ($env:OCGNULL_CLAUDE_PATH) { $env:OCGNULL_CLAUDE_PATH } else { "claude" }) auth login } finally { $env:CLAUDE_CONFIG_DIR = $previous } }'
-      : 'CLAUDE_CONFIG_DIR="${OCGNULL_HOME:-$HOME/.ocgnull}/claude" "${OCGNULL_CLAUDE_PATH:-claude}" auth login'
+    const login = "ocgnull auth login claude-agent"
 
     const problem = () =>
       props.controller.claudeProblem()?.message ??

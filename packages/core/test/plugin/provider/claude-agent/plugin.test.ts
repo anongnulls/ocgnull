@@ -425,7 +425,10 @@ describe("ClaudeAgentPlugin connection", () => {
       yield* connect
       yield* Effect.promise(() => claude.reached(onConnect))
       const status = yield* eventually(connectionStatus, (status) => status !== undefined)
-      expect(status).toMatchObject({ status: "needs_auth", message: expect.stringContaining("claude auth login") })
+      expect(status).toMatchObject({
+        status: "needs_auth",
+        message: expect.stringContaining("ocgnull auth login claude-agent"),
+      })
       claude.check()
     }),
   )

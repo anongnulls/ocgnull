@@ -4,6 +4,7 @@ import type { Options } from "@anthropic-ai/claude-agent-sdk"
 import { Global } from "@opencode/util/global"
 import {
   buildBareIsolatedEnv,
+  ensureIsolatedMacOsKeychainSync,
   isAmbientAuthAllowed,
   resolveProviderPathsFromBase,
 } from "@opencode/util/isolation"
@@ -42,8 +43,8 @@ const migratedBases = new Set<string>()
  * One-time in-fork migration from legacy `<OCGNULL_HOME>/claude` to `<OCGNULL_HOME>/providers/claude`.
  * Never reads, copies, or touches host `~/.claude`.
  */
-export function migrateLegacyFolder(base?: string): boolean {
-  const root = path.resolve(base ?? path.dirname(Global.Path.data))
+export function migrateLegacyFolder(base = baseDir(process.env)): boolean {
+  const root = path.resolve(base)
   if (migratedBases.has(root)) return false
   migratedBases.add(root)
   const legacy = path.join(root, "claude")
@@ -152,7 +153,14 @@ export const real: Interface = {
   },
   env: () => {
     migrateLegacyFolder()
-    return clientEnv(process.env, { ensureDirs: true })
+    const env = clientEnv(process.env, { ensureDirs: true })
+    if (
+      process.platform === "darwin" &&
+      !ensureIsolatedMacOsKeychainSync(env.HOME, { forceUnlock: true, createHomeDir: true })
+    ) {
+      throw new Error(`Failed to provision and unlock isolated macOS keychain under ${env.HOME ?? "(missing HOME)"}`)
+    }
+    return env
   },
   sessionExists: async (sessionID, configDir) => {
     migrateLegacyFolder()
@@ -202,14 +210,21 @@ async function inFolder<Name extends keyof typeof helpers>(
 ): Promise<HelperResult<Name>> {
   const { Worker } = await import("node:worker_threads")
   const paths = resolveProviderPathsFromBase(baseDir(process.env), "claude")
+  const env = buildBareIsolatedEnv({
+    paths,
+    source: process.env,
+    preserveMacosUser: true,
+    ensureDirs: true,
+    extra: { CLAUDE_CONFIG_DIR: configDir },
+  })
+  if (
+    process.platform === "darwin" &&
+    !ensureIsolatedMacOsKeychainSync(paths.home, { forceUnlock: true, createHomeDir: true })
+  ) {
+    throw new Error(`Failed to provision and unlock isolated macOS keychain under ${paths.home}`)
+  }
   const worker = new Worker(new URL("./claude-folder-worker.js", import.meta.url), {
-    env: buildBareIsolatedEnv({
-      paths,
-      source: process.env,
-      preserveMacosUser: true,
-      ensureDirs: true,
-      extra: { CLAUDE_CONFIG_DIR: configDir },
-    }),
+    env,
     workerData: { name, args },
   })
   return new Promise<HelperResult<Name>>((resolve, reject) => {

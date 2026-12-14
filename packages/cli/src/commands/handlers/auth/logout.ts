@@ -1,10 +1,15 @@
-import { intro, outro, spinner } from "@clack/prompts"
+import { intro, log, outro, spinner } from "@clack/prompts"
 import { Effect, Option } from "effect"
 import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { handlePromptErrors, requireInteractive } from "../../../ui/prompt"
 import { createClient, loadIntegrations, request } from "./shared"
 import { chooseCredential, chooseIntegration } from "./account"
+import {
+  resolveConfiguredClaudeConfigDir,
+  resolveLocalServerStatus,
+  runClaudeCodeCli,
+} from "./login"
 
 export default Runtime.handler(
   Commands.commands.auth.commands.logout,
@@ -29,6 +34,15 @@ const logout = Effect.fn("cli.auth.logout.run")(function* (input: {
   const integrations = yield* loadIntegrations(client)
   const integration = yield* chooseIntegration(integrations, input.target)
   const credentialID = yield* chooseCredential(integration, "log out", input.credential)
+  if (integration.id === "claude-agent") {
+    const server = yield* resolveLocalServerStatus()
+    if (server.local) {
+      const configDir = yield* resolveConfiguredClaudeConfigDir(client)
+      yield* runClaudeCodeCli("logout", configDir)
+    } else {
+      log.info(`Skipped local \`claude auth logout\` for remote server (${server.url}).`)
+    }
+  }
   const progress = spinner()
   progress.start("Removing credential...")
   yield* request((signal) => client.credential.remove({ credentialID }, { signal })).pipe(

@@ -128,7 +128,44 @@ test("migrateLegacyFolder moves legacy <OCGNULL_HOME>/claude to providers/claude
     } finally {
       fs.rmSync(root2, { recursive: true, force: true })
     }
+
+    // Default argument uses current OCGNULL_HOME dynamically instead of frozen Global.Path.data.
+    const root3 = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-claude-migrate3-"))
+    const prevHome = process.env.OCGNULL_HOME
+    try {
+      fs.mkdirSync(path.join(root3, "claude"), { recursive: true })
+      fs.writeFileSync(path.join(root3, "claude", "marker.json"), '{"dynamic":true}')
+      process.env.OCGNULL_HOME = root3
+      expect(ClaudeIO.migrateLegacyFolder()).toBe(true)
+      expect(fs.readFileSync(path.join(root3, "providers", "claude", "marker.json"), "utf8")).toBe('{"dynamic":true}')
+    } finally {
+      if (prevHome === undefined) delete process.env.OCGNULL_HOME
+      else process.env.OCGNULL_HOME = prevHome
+      fs.rmSync(root3, { recursive: true, force: true })
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+;(process.platform === "darwin" ? test : test.skip)(
+  "ClaudeIO.real.env fails closed on darwin when isolated macOS keychain cannot be provisioned",
+  () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-claude-failclosed-"))
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-claude-outside-"))
+    const prevHome = process.env.OCGNULL_HOME
+    try {
+      const providerHome = path.join(tmp, "providers", "claude", "home")
+      fs.mkdirSync(path.join(providerHome, "Library"), { recursive: true, mode: 0o700 })
+      fs.symlinkSync(outside, path.join(providerHome, "Library", "Keychains"))
+      process.env.OCGNULL_HOME = tmp
+      expect(() => ClaudeIO.real.env()).toThrow("Failed to provision and unlock isolated macOS keychain")
+      expect(fs.readdirSync(outside)).toEqual([])
+    } finally {
+      if (prevHome === undefined) delete process.env.OCGNULL_HOME
+      else process.env.OCGNULL_HOME = prevHome
+      fs.rmSync(tmp, { recursive: true, force: true })
+      fs.rmSync(outside, { recursive: true, force: true })
+    }
+  },
+)

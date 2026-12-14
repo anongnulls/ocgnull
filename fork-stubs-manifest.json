@@ -262,7 +262,16 @@
     "packages/tui/src/audio.ts",
     "packages/tui/src/attention-sounds.bun.ts",
     "packages/tui/src/attention-sounds.node.ts",
-    "packages/cli/script/app-assets.ts"
+    "packages/cli/script/app-assets.ts",
+    "packages/util/src/isolated-macos-keychain.ts",
+    "packages/util/test/isolated-macos-keychain.test.ts",
+    "packages/core/src/plugin/provider/claude-agent/claude/probe.ts",
+    "packages/core/test/plugin/provider/claude-agent/claude/probe.test.ts",
+    "packages/core/test/plugin/provider/claude-agent/plugin.test.ts",
+    "packages/cli/src/commands/handlers/auth/login.ts",
+    "packages/cli/src/commands/handlers/auth/logout.ts",
+    "packages/cli/test/auth.test.ts",
+    "packages/cli/test/login-alias.test.ts"
   ],
   "themeOverrides": [
     {
