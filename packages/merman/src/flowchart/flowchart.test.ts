@@ -1477,6 +1477,20 @@ flowchart TD
     ])
   })
 
+  test("keeps the source arrowhead attached to its own edge in a compact chain", () => {
+    const diagram = parseMermaidFlowchartDiagram(`flowchart LR
+  A[<-->]<-->|both|B-->C`)
+    expect(diagram.nodes[0]?.label).toBe("<-->")
+    expect(diagram.edges).toEqual([
+      { from: "A", to: "B", label: "both", sourceArrowhead: true },
+      { from: "B", to: "C", label: "" },
+    ])
+  })
+
+  test.each(["<--!>", "--!>", "<==>", "<-.->", "< -->"])("rejects unsupported arrow %s", (arrow) => {
+    expect(() => parseMermaidFlowchartDiagram(`flowchart LR\nA ${arrow} B`)).toThrow()
+  })
+
   test("parses labeled undirected dashed and bidirectional edges", () => {
     const diagram = parseMermaidFlowchartDiagram(`flowchart LR
   DB[(Durable Object SQLite)]

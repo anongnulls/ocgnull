@@ -31,7 +31,7 @@ const EXPLICIT_NODE_SHAPE_RE = new RegExp(`^${ID_RE}(?:\\[|\\(|\\{)`)
 const CIRCLE_NODE_RE = new RegExp(`^${ID_RE}\\(\\(.+\\)\\)$`)
 const MAX_FLOWCHART_LINE_LENGTH = 10_000
 const EDGE_OPERATOR_RE =
-  /(-\.(?!->)(.+?)\.(?:->|-))|(?<![-=.])(--|==|-\.)(?![-.=>])\s*(.+?)\s*((?:--|==)>|-?\.->|\.-)|((?:<?--|==)>|-\.->|---|~~~)\s*(?:\|([^|]*)\|\s*)?/dg
+  /(-\.(?!->)(.+?)\.(?:->|-))|(?<![-=.])(--|==|-\.)(?![-.=>])\s*(.+?)\s*((?:--|==)>|-?\.->|\.-)|((?:--|==)>|-\.->|---|~~~)\s*(?:\|([^|]*)\|\s*)?/dg
 
 function normalizeDirection(value?: string): FlowchartDirection {
   const upper = value?.toUpperCase()
@@ -192,19 +192,22 @@ interface ParsedEdgeOperator {
 }
 
 function parseEdgeOperators(line: string): ParsedEdgeOperator[] {
-  return [...maskNodeLabelOperators(line).matchAll(EDGE_OPERATOR_RE)].map((match) => {
+  const masked = maskNodeLabelOperators(line)
+  return [...masked.matchAll(EDGE_OPERATOR_RE)].map((match) => {
+    // Only the plain solid arrow can carry a second arrowhead at its source.
+    const sourceArrowhead = match[6] === "-->" && masked[match.index - 1] === "<"
     const inlineDashedArrow = match[1]
     const startArrow = inlineDashedArrow ?? match[3] ?? match[6]!
     const endArrow = inlineDashedArrow ?? match[5] ?? match[6]!
     const labelGroup = match[2] ? 2 : match[4] ? 4 : match[7] ? 7 : undefined
     const labelRange = labelGroup === undefined ? undefined : match.indices?.[labelGroup]
     return {
-      index: match.index,
+      index: sourceArrowhead ? match.index - 1 : match.index,
       end: match.index + match[0].length,
       label: stripQuotes(labelRange ? line.slice(labelRange[0], labelRange[1]) : ""),
       style: edgeStyleFromArrow(startArrow, endArrow),
       arrowhead: endArrow === "~~~" || endArrow.endsWith(">"),
-      sourceArrowhead: startArrow.startsWith("<"),
+      sourceArrowhead,
       orderOnly: endArrow === "~~~",
     }
   })
