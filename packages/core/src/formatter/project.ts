@@ -52,6 +52,8 @@ function sandbox(directory: string, command: string[]) {
       (version 1)
       (deny default)
       (allow process-exec process-fork sysctl-read)
+      ; The macOS loader opens the root directory during startup.
+      (allow file-read-data (literal "/"))
       (allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/System") (subpath "/opt/homebrew") (literal "/dev/null"))
       (allow file-read* file-write* (subpath (param "STAGE")))
     `,

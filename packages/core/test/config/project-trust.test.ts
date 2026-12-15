@@ -187,7 +187,7 @@ if (process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1") {
         const result = yield* formatProject(processes, target, tmp.path, [
           "/bin/sh",
           "-c",
-          'test ! -r "$2" && test -z "$OCGNULL_REQUIRE_OS_SANDBOX" && printf after > "$1"',
+          'test ! -r "$2" && test ! -w "$2" && test -z "$OCGNULL_REQUIRE_OS_SANDBOX" && printf after > "$1"',
           "test",
           "$FILE",
           absolute,
