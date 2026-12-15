@@ -277,6 +277,8 @@
     "packages/tui/src/attention-sounds.bun.ts",
     "packages/tui/src/attention-sounds.node.ts",
     "packages/cli/script/app-assets.ts",
+    "packages/ui/LICENSE",
+    "packages/ui/src/motion/LICENSE",
     "packages/util/src/isolated-macos-keychain.ts",
     "packages/util/test/isolated-macos-keychain.test.ts",
     "packages/core/src/plugin/provider/claude-agent/claude/probe.ts",

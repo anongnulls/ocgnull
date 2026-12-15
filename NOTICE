@@ -33,6 +33,17 @@ Homebrew formulas are distributed.
 
 THIRD-PARTY NOTICES & OAUTH CREDENTIALS
 =======================================
+- The MIT-licensed motion port in packages/ui/src/motion was contributed
+  by Kit Langton to anomalyco/opencode, adapting @problems/motion. The
+  desktop voice modules include adaptations of QuietGate, VoiceSessionSearch,
+  VoiceDelegatorWorkspace, VoiceDelegator.swift and VoiceInstructions.
+  Copyright (c) 2025 opencode. The fork revised the desktop voice prompts.
+- The adapted partial-json parser and options are MIT-licensed.
+  Copyright (c) 2023 Promplate Dev Team.
+- KaTeX and its bundled math fonts are distributed with their MIT notice.
+  Copyright (c) 2013-2020 Khan Academy and other contributors.
+  See licenses/LICENSE-KATEX and the individual licenses/OFL-*.txt files
+  for math and document-preview font notices respectively.
 - Bundled local fonts include OpenMono (SIL OFL 1.1), Inter (SIL OFL 1.1),
   JetBrains Mono Nerd Font Mono (SIL OFL 1.1), Nerd Fonts icon attributions
   (MIT, CC BY 4.0, Apache-2.0, SIL OFL 1.1 including Reserved Font Name

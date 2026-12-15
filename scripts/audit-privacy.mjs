@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
-import { inspectRepository, firewallLiterals, validateSpdxMitLicense } from "./audit-repository.mjs"
+import { inspectRepository, firewallLiterals, validateSpdxMitLicense, webFontSource, verifyNoticeCopy } from "./audit-repository.mjs"
 import { auditColors } from "./audit-colors.mjs"
 import { auditLocales } from "./audit-locales.mjs"
 import fs from "node:fs"
@@ -166,6 +166,16 @@ console.log("Inspected " + packageFiles.length + " manifests and " + Object.keys
     if (!attribution.includes("Copyright (c) 2023 Promplate Dev Team") || !noticesText.includes(attribution)) {
       fail("THIRD_PARTY_LICENSES.txt must include the complete partial-json attribution and MIT license")
     }
+    for (const credit of [
+      "partial-json-options.ts", "@problems/motion", "Kit Langton", "QuietGate", "VoiceSessionSearch",
+      "VoiceDelegator.swift", "Copyright (c) 2013-2020 Khan Academy and other contributors",
+    ]) {
+      if (!noticesText.includes(credit)) fail("Missing adaptation or font credit: " + credit)
+    }
+    const openTui = noticesText.split(/\r?\n/).filter((line) => line.includes("`@opentui/core`"))
+    if (openTui.length !== 1 || !openTui[0].includes("MIT License") || openTui[0].includes("LGPL")) {
+      fail("Separate OpenTUI JavaScript MIT attribution from the native platform license")
+    }
     const mcpLines = noticesText
       .split(/\r?\n/)
       .filter((line) => /@modelcontextprotocol\/(?:client|core|server)\b/.test(line))
@@ -235,7 +245,12 @@ console.log("Inspected " + packageFiles.length + " manifests and " + Object.keys
 // Check all vendored directories have a LICENSE/COPYING file and are registered in allowedVendorDirs.
 {
   const allowedVendors = new Set(strip.allowedVendorDirs ?? [])
-  const vendorRoots = new Set()
+  // This port is under src/, outside the conventional vendor paths.
+  const vendorRoots = new Set(["packages/ui/src/motion"])
+  const uiLicense = fs.readFileSync(path.join(ROOT, "packages/ui/LICENSE"))
+  validateSpdxMitLicense(uiLicense.toString())
+  const motionLicense = fs.readFileSync(path.join(ROOT, "packages/ui/src/motion/LICENSE"))
+  verifyNoticeCopy(uiLicense, motionLicense, "packages/ui/src/motion/LICENSE")
   for (const rel of files) {
     const parts = rel.split("/")
     for (let i = 0; i < parts.length - 1; i++) {
@@ -252,14 +267,17 @@ console.log("Inspected " + packageFiles.length + " manifests and " + Object.keys
   }
   for (const vdir of [...vendorRoots].sort()) {
     const abs = path.join(ROOT, vdir)
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) continue
+    if (!fs.lstatSync(abs, { throwIfNoEntry: false })?.isDirectory()) {
+      fail("Missing vendored directory: " + vdir)
+      continue
+    }
     if (!allowedVendors.has(vdir)) {
       fail("Unregistered vendored directory missing from strip-manifest.json allowedVendorDirs: " + vdir)
     }
     const entries = fs.readdirSync(abs)
     const hasLicense = entries.some((name) => {
       const upper = name.toUpperCase()
-      return (upper.startsWith("LICENSE") || upper.startsWith("COPYING")) && fs.statSync(path.join(abs, name)).isFile()
+      return (upper.startsWith("LICENSE") || upper.startsWith("COPYING")) && fs.lstatSync(path.join(abs, name)).isFile()
     })
     if (!hasLicense) {
       fail("Vendored directory missing LICENSE/COPYING file: " + vdir)
@@ -408,13 +426,39 @@ const exe = cli + "/" + targetDirName + "/bin/ocgnull"
 const app = cli + "/ocgnull.app/Contents"
 if (!ALLOW_MISSING_DIST) {
   requireOutput(exe, true)
-  const notices = fs.readFileSync(path.join(ROOT, "THIRD_PARTY_LICENSES.txt"))
-  const copies = [cli + "/" + targetDirName, cli + "/" + targetDirName + "/licenses"]
-  if (process.platform === "darwin") copies.push(app + "/Resources", app + "/Resources/licenses")
-  for (const dir of copies) {
-    const rel = dir + "/THIRD_PARTY_LICENSES.txt"
-    if (requireOutput(rel) && !fs.readFileSync(path.join(ROOT, rel)).equals(notices)) fail("Outdated attribution: " + rel)
+  const outputs = [web, cli + "/" + targetDirName]
+  if (process.platform === "darwin") outputs.push(app + "/Resources")
+  const checkCopies = (source, name, destinations) => {
+    const original = fs.readFileSync(path.join(ROOT, source))
+    for (const dir of destinations) {
+      const rel = dir + "/" + name
+      if (requireOutput(rel)) verifyNoticeCopy(original, fs.readFileSync(path.join(ROOT, rel)), rel)
+    }
   }
+  const licenses = outputs.map((dir) => dir + "/licenses")
+  for (const name of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
+    checkCopies(name, name, [...outputs, ...licenses])
+  }
+  checkCopies("packages/ui/src/motion/LICENSE", "LICENSE-MOTION", licenses)
+  const fontSources = new Map([
+    ["LICENSE-KATEX", "packages/ui/node_modules/katex/LICENSE"],
+    ["OpenMono-OFL.txt", "packages/app/src/assets/fonts/OpenMono-OFL.txt"],
+    ["nerd-fonts-licenses.txt", "packages/app/src/settings/about/notices/nerd-fonts-licenses.txt"],
+  ])
+  const office = "packages/gui-plugins/node_modules/@betteroffice/fonts/LICENSES"
+  for (const name of fs.readdirSync(path.join(ROOT, office))) {
+    if (name.startsWith("OFL-")) fontSources.set(name, office + "/" + name)
+  }
+  const assets = web + "/_assets"
+  for (const [name, source] of fontSources) checkCopies(source, name, [...licenses, assets])
+  const fonts = fs.readdirSync(path.join(ROOT, assets)).filter((name) => fontExt.test(name))
+  for (const name of fonts) {
+    const { source, notice } = webFontSource(name)
+    if (!fontSources.has(notice)) fail("No matching font license: " + name)
+    const emitted = fs.readFileSync(path.join(ROOT, assets, name))
+    if (!emitted.equals(fs.readFileSync(path.join(ROOT, source)))) fail("Unknown font data: " + name)
+  }
+  pass(`Verified ${fonts.length} emitted web fonts against source bytes and adjacent notices`)
   requireOutput(cli + "/" + targetDirName + "/node_modules/@anthropic-ai/claude-agent-sdk/package.json")
   const verifyExternalSdkDir = (sdkRelDir) => {
     const sdkAbs = path.join(ROOT, sdkRelDir)
@@ -466,6 +510,7 @@ if (!ALLOW_MISSING_DIST) {
       "LICENSE",
       "NOTICE",
       "THIRD_PARTY_LICENSES.txt",
+      "LICENSE-OPENTUI",
       "LICENSE-FFMPEG",
       "FFMPEG-SOURCE.md",
       "OpenMono-OFL.txt",

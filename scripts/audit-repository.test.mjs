@@ -11,6 +11,8 @@ import {
   validateRecipes,
   validateSpdxMitLicense,
   validateWorkflow,
+  webFontSource,
+  verifyNoticeCopy,
 } from "./audit-repository.mjs";
 
 test("the checkout and public recipes match the manifests", () => { inspectRepository(); });
@@ -214,4 +216,24 @@ test("translations may reorder placeholders without adding, losing or duplicatin
   for (const value of ["{{name}}", "{{product}} {{name}} {{time}}", "{{time}} {{name}} {{name}}"]) {
     assert.notEqual(placeholders(value), expected);
   }
+});
+
+test("font assets resolve to the original release files and matching notices", () => {
+  const katex = webFontSource("KaTeX_Caligraphic-Regular-Di6jR-x-.woff2");
+  assert.equal(katex.notice, "LICENSE-KATEX");
+  assert.ok(katex.source.endsWith("/KaTeX_Caligraphic-Regular.woff2"));
+  assert.equal(webFontSource("OpenMono-icons-BZw0XPTJ.woff2").notice, "OpenMono-OFL.txt");
+  assert.equal(webFontSource("LiberationSerif-Regular-abcDEF12.ttf").notice, "OFL-Liberation.txt");
+  assert.equal(webFontSource("NotoNaskhArabic-Regular-abcDEF12.ttf").notice, "OFL-NotoArabic.txt");
+  assert.equal(webFontSource("SourceSans3-Italic-DEUbTBRZ.ttf").notice, "OFL-SourceSans3.txt");
+  assert.throws(() => webFontSource("../font.ttf"));
+});
+
+test("notice verification rejects missing, empty and stale copies", () => {
+  const original = Buffer.from("notice");
+  verifyNoticeCopy(original, Buffer.from("notice"), "correct");
+  for (const copy of [undefined, Buffer.alloc(0), Buffer.from("older")]) {
+    assert.throws(() => verifyNoticeCopy(original, copy, "fixture"), /missing or outdated notice: fixture/);
+  }
+  assert.throws(() => verifyNoticeCopy(Buffer.alloc(0), Buffer.alloc(0), "empty"));
 });

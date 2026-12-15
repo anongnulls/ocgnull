@@ -428,3 +428,29 @@ export function firewallLiterals(source) {
     },
   };
 }
+
+// Vite appends an eight-character digest to each emitted asset name.
+// Resolve the original source and its license independently of the build.
+export function webFontSource(file) {
+  requireThat(/^[\w-]+\.(?:ttf|woff2?|otf)$/i.test(file), "invalid font asset name");
+  const source = file.replace(/-[\w-]{8}\./, ".");
+  if (source.startsWith("KaTeX_")) {
+    return { source: "packages/ui/node_modules/katex/dist/fonts/" + source, notice: "LICENSE-KATEX" };
+  }
+  if (source.startsWith("OpenMono-")) {
+    return { source: "packages/app/src/assets/fonts/" + source, notice: "OpenMono-OFL.txt" };
+  }
+  const family = source.split("-")[0];
+  const name = ({
+    NotoSansArabic: "NotoArabic",
+    NotoNaskhArabic: "NotoArabic",
+    LiberationMono: "Liberation",
+    LiberationSans: "Liberation",
+    LiberationSerif: "Liberation",
+  })[family] ?? family;
+  return { source: "packages/gui-plugins/node_modules/@betteroffice/fonts/assets/" + source, notice: "OFL-" + name + ".txt" };
+}
+
+export function verifyNoticeCopy(original, copy, file) {
+  requireThat(original?.length > 0 && copy?.equals(original), "missing or outdated notice: " + file);
+}
