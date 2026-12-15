@@ -366,6 +366,10 @@ it.live("discovers exported specifiers from the resolved tree even when dist/ ex
     expect([...discovered.keys()].filter((specifier) => specifier.startsWith("@opencode/plugin/gui"))).toEqual([])
 
     const hostDiscovered = discoverPluginRuntimeSpecifiers()
+    expect(() => pluginRuntimeLoaderCode("effect/absent", hostDiscovered)).toThrow("Invalid runtime module")
+    for (const name of ["effect/../local", 'effect/quote"', "effect/</script>", "other/module"]) {
+      expect(() => pluginRuntimeLoaderCode(name, new Map([[name, "unused"]]))).toThrow("Invalid runtime module")
+    }
     expect(hostDiscovered.has("effect/schema/SchemaJITCompiler")).toBe(true)
     expect(hostDiscovered.has("effect/schema/SchemaJITCompiler/enable")).toBe(true)
     expect(pluginRuntimeLoaderCode("effect/Option", hostDiscovered)).toBe('() => require("effect")["Option"]')

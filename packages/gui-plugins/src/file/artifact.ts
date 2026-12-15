@@ -223,3 +223,27 @@ function readProperty(head: string, rest: string[]): FrontmatterProperty | undef
 
   return { key, value: lines.join("\n"), code: true }
 }
+
+/** Return a leading HTML doctype and its whitespace and comments, scanning each comment once. */
+export function leadingDoctype(html: string) {
+  const commentEnd = /--!?>/g
+  let offset = 0
+  while (offset < html.length) {
+    if (/\s/.test(html.charAt(offset))) {
+      offset++
+      continue
+    }
+    if (!html.startsWith("<!--", offset)) break
+    offset += 4
+    if (html[offset] === ">" || html.startsWith("->", offset)) {
+      offset += html[offset] === ">" ? 1 : 2
+      continue
+    }
+    commentEnd.lastIndex = offset
+    if (!commentEnd.test(html)) return ""
+    offset = commentEnd.lastIndex
+  }
+  if (html.slice(offset, offset + 9).toLowerCase() !== "<!doctype") return ""
+  const end = html.indexOf(">", offset + 9)
+  return end < 0 ? "" : html.slice(0, end + 1)
+}

@@ -45,7 +45,13 @@ describe("MiniMax provider", () => {
         expect(headers.authorization).toBe("Bearer fixture-key")
         expect(headers["x-api-key"]).toBeUndefined()
       }
-    }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { MINIMAX_API_KEY: "fixture-key" } })))),
+    }).pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({ env: { OCGNULL_ALLOW_AMBIENT_AUTH: "1", MINIMAX_API_KEY: "fixture-key" } }),
+        ),
+      ),
+    ),
   )
 
   it.effect("honors explicit auth and custom API bases", () =>

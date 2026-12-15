@@ -60,7 +60,10 @@ export const Plugin = define({
             ]
           : []
       const loaded: { current: Loaded } = { current: { type: "available", files: [] } }
-      const configured: { sources: string[]; remote: Map<string, InstructionDiscovery.File> } = {
+      const configured: {
+        sources: { source: string; project: boolean }[]
+        remote: Map<string, InstructionDiscovery.File>
+      } = {
         sources: [],
         remote: new Map(),
       }
@@ -100,6 +103,7 @@ export const Plugin = define({
           environment,
           start,
           stop,
+          workspace: stop,
           names,
           exclude: discovery.global ? undefined : new Set(globalFiles),
         })
@@ -134,18 +138,28 @@ export const Plugin = define({
         const files: InstructionDiscovery.File[] = []
         const watched = new Set<string>()
         let unavailable = false
-        for (const source of configured.sources) {
+        for (const { source, project: fromProject } of configured.sources) {
           if (isUrl(source)) {
             const file = configured.remote.get(source)
             if (file) files.push(file)
             continue
           }
           if (!environment.available) continue
-          for (const item of (yield* match(source)).toSorted()) {
+          if (fromProject) {
+            if (!environment.local || !containsDirectory(stop, start)) continue
+            if (source.startsWith("~/") || source.includes("..") || /[{}\\]/.test(source)) continue
+            if (path.isAbsolute(source) && !containsDirectory(stop, source)) continue
+          }
+          const items =
+            fromProject && !path.isAbsolute(source) ? yield* fs.globUp(source, start, stop) : yield* match(source)
+          for (const item of items.toSorted()) {
             const resolved = yield* fs.resolve(item)
             if (watched.has(resolved)) continue
+            const found = fromProject
+              ? yield* SessionInstructions.readProjectFile(stop, item)
+              : yield* readHost(resolved)
+            if (fromProject && !found) continue
             watched.add(resolved)
-            const found = yield* readHost(resolved)
             if (found === Instructions.unavailable) {
               unavailable = true
               continue
@@ -171,11 +185,15 @@ export const Plugin = define({
       const reconfigure = Effect.fn("ConfigInstructionPlugin.reconfigure")(
         function* () {
           const entries = yield* config.entries()
-          const sources = Array.from(
-            new Set(entries.flatMap((entry) => (entry.type === "document" ? (entry.info.instructions ?? []) : []))),
-          )
+          const sources = entries.flatMap((entry) => {
+            if (entry.type !== "document") return []
+            const project = Config.isProject(entry)
+            return (entry.info.instructions ?? [])
+              .filter((source) => !project || !isUrl(source))
+              .map((source) => ({ source, project }))
+          })
           const allowRemoteUrls = process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1"
-          const remoteUrls = sources.filter(isUrl)
+          const remoteUrls = [...new Set(sources.map(({ source }) => source).filter(isUrl))]
           const fetched = allowRemoteUrls
             ? yield* Effect.forEach(
                 remoteUrls,

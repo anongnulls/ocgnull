@@ -33,7 +33,11 @@ describe("highlights", () => {
       "Use Chrome or Edge’s Install button to install the OpenCode web app, including when it runs behind an " +
         "authenticating proxy.",
     )
-    expect(result.items.some((item) => item.body.includes("github.com") || item.body.includes("(["))).toBe(false)
+    for (const { body } of result.items) {
+      expect(body).not.toContain("github.com")
+      expect(body).not.toContain("([")
+      expect(body).not.toMatch(/https?:\/\//i)
+    }
   })
 
   test("joins wrapped lines and drops multiple trailing links", () => {

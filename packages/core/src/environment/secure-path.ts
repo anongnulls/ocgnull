@@ -1,0 +1,272 @@
+import { constants as C, type BigIntStats } from "node:fs"
+import fs from "node:fs/promises"
+import path from "node:path"
+import { FSUtil } from "@opencode/util/fs-util"
+
+const missing = (cause: unknown) => (cause as NodeJS.ErrnoException)?.code === "ENOENT"
+const changed = () => new Error("File or parent changed since resolution. Resolve and authorize the path again.")
+const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino
+const inspect = (name: string) => fs.lstat(name, { bigint: true })
+
+// Darwin checks *every* component of the path in the open syscall. Linux
+// walks from an open directory, never following an untrusted component.
+const darwin = process.platform === "darwin"
+const noFollow = darwin ? 0x20000000 /* O_NOFOLLOW_ANY */ : C.O_NOFOLLOW
+const directoryFlags = C.O_DIRECTORY | C.O_RDONLY | noFollow
+const child = (dir: fs.FileHandle, parent: string, name: string) =>
+  path.join(darwin ? parent : `/proc/self/fd/${dir.fd}`, name)
+
+// mkdir, unlink and rename have no no-follow flag. Use the directory
+// descriptor directly for these operations on Darwin.
+async function darwinAt() {
+  const { dlopen } = await import("bun:ffi")
+  return dlopen("/usr/lib/libSystem.B.dylib", {
+    mkdirat: { args: ["i32", "cstring", "u16"], returns: "i32" },
+    unlinkat: { args: ["i32", "cstring", "i32"], returns: "i32" },
+    renameat: { args: ["i32", "cstring", "i32", "cstring"], returns: "i32" },
+  })
+}
+const nameOf = (value: string) => Buffer.from(path.basename(value) + "\0")
+
+async function mkdir(dir: fs.FileHandle, parent: string, name: string) {
+  if (!darwin) return fs.mkdir(child(dir, parent, name))
+  const libc = await darwinAt()
+  try {
+    if (libc.symbols.mkdirat(dir.fd, nameOf(name), 0o777) !== 0) throw changed()
+  } finally {
+    libc.close()
+  }
+}
+
+export async function renameEntry(dir: fs.FileHandle, from: string, to: string) {
+  if (!darwin) return fs.rename(relativePath(dir, from), relativePath(dir, to))
+  const libc = await darwinAt()
+  try {
+    if (libc.symbols.renameat(dir.fd, nameOf(from), dir.fd, nameOf(to)) !== 0) throw changed()
+  } finally {
+    libc.close()
+  }
+}
+
+export async function unlinkEntry(dir: fs.FileHandle, value: string) {
+  if (!darwin) return fs.unlink(relativePath(dir, value))
+  const libc = await darwinAt()
+  try {
+    if (libc.symbols.unlinkat(dir.fd, nameOf(value), 0) !== 0) throw changed()
+  } finally {
+    libc.close()
+  }
+}
+
+export interface LocalPath {
+  readonly requested: string
+  readonly canonical: string
+  readonly anchor: string
+  readonly parent: BigIntStats
+  readonly link?: LocalPath
+  directory?: BigIntStats
+  file?: BigIntStats
+}
+
+/** Capture the actual target before asking for permission. Missing components
+ * are appended only below a real ancestor. Never treat a dangling link as a
+ * prospective regular file. */
+export async function resolveLocalPath(requested: string): Promise<LocalPath> {
+  const suffix: string[] = []
+  let current = requested
+  let original: BigIntStats | undefined
+  while (true) {
+    const info = await inspect(current).catch((cause) => {
+      if (!missing(cause) && (cause as NodeJS.ErrnoException)?.code !== "ENOTDIR") throw cause
+    })
+    if (!suffix.length) original = info || undefined
+    // A patch may delete a regular file before adding a directory in its place.
+    if (info && (!suffix.length || !info.isFile())) break
+    const parent = path.dirname(current)
+    if (parent === current) throw changed()
+    suffix.unshift(path.basename(current))
+    current = parent
+  }
+  const real = await fs.realpath(current)
+  const canonical = path.join(real, ...suffix)
+  const anchor = suffix.length ? real : path.dirname(real)
+  const parent = await inspect(anchor)
+  const file = suffix.length ? undefined : await inspect(real)
+  if (!parent.isDirectory() || file?.isSymbolicLink()) throw changed()
+  if (!original?.isSymbolicLink()) return { requested, canonical, anchor, parent, file }
+  // An unlink removes the directory entry, never the symlink's referent.
+  const source = await fs.realpath(path.dirname(requested))
+  const link = {
+    requested,
+    canonical: path.join(source, path.basename(requested)),
+    anchor: source,
+    parent: await inspect(source),
+    file: original,
+  }
+  return { requested, canonical, anchor, parent, file, link }
+}
+
+/** Stat-only requests (including zero-length reads) must not report data
+ * about a replacement at a previously authorized name. */
+export async function checkedStat(target: LocalPath, follow: boolean) {
+  const expected = (follow ? target : (target.link ?? target)).file
+  const info = follow ? await fs.stat(target.requested, { bigint: true }) : await inspect(target.requested)
+  if (!expected || !same(expected, info)) throw changed()
+  return info
+}
+
+export async function verifyEntry(dir: fs.FileHandle, target: LocalPath) {
+  const entry = await inspect(relativePath(dir, target.canonical)).catch((error) => {
+    if (!missing(error)) throw error
+  })
+  if (target.file ? !entry || !same(target.file, entry) : entry) throw changed()
+}
+
+export async function changeEntry(target: LocalPath, to?: string) {
+  const entry = target.link ?? target
+  const dir = await openParent(entry, false)
+  try {
+    await verifyEntry(dir, entry)
+    if (to !== undefined) {
+      // The patch tool uses move only to change the case of one name.
+      if (target.requested.toLowerCase() !== to.toLowerCase()) throw changed()
+      await renameEntry(dir, entry.canonical, to)
+    } else {
+      await unlinkEntry(dir, entry.canonical)
+    }
+  } finally {
+    await dir.close()
+  }
+}
+
+export function openTemporary(file: string, existing: boolean) {
+  return fs.open(file, noFollow | C.O_WRONLY | C.O_CREAT | C.O_EXCL, existing ? 0o600 : 0o666)
+}
+
+async function openDirectory(value: string) {
+  if (darwin) return fs.open(value, directoryFlags)
+  if (process.platform !== "linux") throw new Error("Secure directory access unavailable on this platform")
+  let handle = await fs.open("/", directoryFlags)
+  try {
+    for (const component of value.split("/").filter(Boolean)) {
+      const previous = handle
+      handle = await fs.open(child(previous, "", component), directoryFlags)
+      await previous.close()
+    }
+    return handle
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
+
+export async function openTargetDirectory(target: LocalPath) {
+  if (!target.file?.isDirectory()) return openParent(target, false)
+  const handle = await openDirectory(target.canonical)
+  try {
+    if (!same(await handle.stat({ bigint: true }), target.file)) throw changed()
+    return handle
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
+
+export async function openParent(target: LocalPath, create: boolean) {
+  let dir = await openDirectory(target.anchor)
+  try {
+    if (!same(await dir.stat({ bigint: true }), target.parent)) throw changed()
+    const relative = path.relative(target.anchor, path.dirname(target.canonical))
+    let parent = target.anchor
+    for (const component of relative.split(path.sep).filter(Boolean)) {
+      const previous = dir
+      const next = child(previous, parent, component)
+      dir = await fs.open(next, directoryFlags).catch(async (error) => {
+        if (!create || !missing(error)) throw error
+        await mkdir(previous, parent, component)
+        return fs.open(next, directoryFlags)
+      })
+      await previous.close()
+      parent = path.join(parent, component)
+    }
+    if (relative) {
+      // Remember the immediate parent once a prospective path has been created.
+      const current = await dir.stat({ bigint: true })
+      if (target.directory && !same(target.directory, current)) throw changed()
+      target.directory = current
+    }
+    return dir
+  } catch (error) {
+    await dir.close()
+    throw error
+  }
+}
+
+export function relativePath(dir: fs.FileHandle, value: string) {
+  return child(dir, path.dirname(value), path.basename(value))
+}
+
+export async function openFile(target: LocalPath, mode: "read" | "write" | "append") {
+  const dir = await openParent(target, mode === "write")
+  try {
+    const writing = mode !== "read"
+    const flags =
+      noFollow |
+      C.O_NONBLOCK |
+      (writing ? C.O_WRONLY : C.O_RDONLY) |
+      (mode === "append" ? C.O_APPEND : 0) |
+      (writing && !target.file ? C.O_CREAT | C.O_EXCL : 0)
+    const handle = await fs.open(relativePath(dir, target.canonical), flags)
+    try {
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || (target.file ? !same(info, target.file) : !writing)) throw changed()
+      // Do not truncate before checking the descriptor. Remember our own
+      // creation for follow-up operations such as streaming appends.
+      target.file = info
+      if (mode === "write") await handle.truncate(0)
+      return handle
+    } catch (error) {
+      await handle.close()
+      throw error
+    }
+  } finally {
+    await dir.close()
+  }
+}
+
+/** A trusted formatter may replace the file atomically. Accept only the
+ * same name in the approved directory, never a link or another destination. */
+export async function acceptFormatterReplacement(target: LocalPath) {
+  const dir = await openParent(target, false)
+  try {
+    const next = await inspect(relativePath(dir, target.canonical))
+    if (target.file && same(target.file, next)) return
+    if (!next.isFile() || next.nlink !== 1n || (await fs.realpath(target.requested)) !== target.canonical)
+      throw changed()
+    target.file = next
+  } finally {
+    await dir.close()
+  }
+}
+
+export async function readWorkspaceFile(root: string, value: string, maxBytes?: number) {
+  const requested = path.resolve(root, value)
+  if (!FSUtil.contains(root, requested)) throw new Error("Path outside workspace")
+  const workspace = await fs.realpath(root)
+  const target = await resolveLocalPath(requested)
+  if (!FSUtil.contains(workspace, target.canonical)) throw new Error("Path outside workspace")
+  const handle = await openFile(target, "read")
+  try {
+    if (maxBytes === undefined) return await handle.readFile("utf8")
+    const buffer = Buffer.alloc(maxBytes + 1)
+    let offset = 0
+    while (offset <= maxBytes) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (!bytesRead) return buffer.toString("utf8", 0, offset)
+      offset += bytesRead
+    }
+    throw new Error("File exceeds size limit")
+  } finally {
+    await handle.close()
+  }
+}

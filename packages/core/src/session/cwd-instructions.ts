@@ -86,6 +86,7 @@ const layer = Layer.effect(
             : cwd.absolute
         const discovered = yield* SessionInstructions.discoverUp({
           environment: cwd.environment,
+          workspace: cwd.environment.local ? location.project.directory : undefined,
           start: cwd.absolute,
           stop,
           names: InstructionDiscovery.filenames(discovery),

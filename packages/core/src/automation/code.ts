@@ -111,7 +111,7 @@ export const authorize = Effect.fnUntraced(function* (
   const actions = (yield* resolveCapabilities(scanned).pipe(
     Effect.mapError(({ path }) => `Unknown Code Mode tool: ${path}`),
   )).actions
-  const policy = Permission.Policy.fromRules(agent.info?.permissions ?? [], session.permissions ?? [])
+  const policy = Permission.Policy.forAgent(agent.info, session.permissions)
   // A rule scoped to some resources (`vault:*: ask`) must prompt too, not only the catch-all `*`.
   const request = (item: string) => ({
     action: item,
@@ -208,7 +208,7 @@ export const run = Effect.fnUntraced(
       return { ok: false as const, error: `${resolved.failure.path} unavailable`, unavailable: true }
 
     const actions = ["execute", ...resolved.success.actions]
-    const policy = Permission.Policy.fromRules(agent.info.permissions, session.permissions ?? [])
+    const policy = Permission.Policy.forAgent(agent.info, session.permissions)
     // Unattended rules come after the configured ones and the last match wins, so restate every scoped rule after the
     // grant: the approval stands in for the catch-all `*` only, and a scoped `ask` still needs a person.
     const unattended: Permission.Ruleset = actions.flatMap((item) => [

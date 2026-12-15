@@ -73,7 +73,7 @@ export const Plugin = {
         yield* access.authorizeExternal([source, target], context)
         yield* permission.assert({
           action: "read",
-          resources: [source.resource],
+          resources: FileAccess.resources(source),
           save: [FileAccess.always(source)],
           ...Permission.invocation(context),
         })

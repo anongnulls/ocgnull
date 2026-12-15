@@ -23,11 +23,12 @@ Install the toolchain below before cloning the repository. The CLI and macOS app
 
 ### Linux
 - GCC, `iproute2`, `util-linux`, `strace`, `python3`, `unzip`
+- Agents run local searches through `/usr/bin/bwrap` with `--ro-bind-fd`. Install a version of `bubblewrap` with that option and enable unprivileged user namespaces. If the sandbox is unavailable, use the workspace read tool.
 - Unprivileged user and network namespace support (`unshare -Urn`) for `just test-egress` (or `OCGNULL_ALLOW_SUDO_NETNS=1` on CI runners where unprivileged user namespaces are disabled and `sudo` netns is allowed)
 - On Debian or Ubuntu:
   ```sh
   sudo apt-get update
-  sudo apt-get install -y gcc iproute2 strace util-linux python3 unzip ripgrep
+  sudo apt-get install -y gcc iproute2 strace util-linux python3 unzip ripgrep bubblewrap
   ```
 
 ## 2. Building from source
@@ -158,3 +159,54 @@ OCGNULL_APP_INSTALL_DIR="$OCGNULL_APP_INSTALL_DIR" node scripts/build-macos-app.
 - **`Refusing to overwrite ...` during `just install`:** `OCGNULL_BIN_DIR` and `OCGNULL_APP_INSTALL_DIR` refuse to clobber existing targets. Remove the old symlink or `.app` bundle first, or pick an unused directory.
 - **Missing `rg` at runtime:** `just build` passes `--skip-ripgrep` so no binary is downloaded during compilation. Install `ripgrep` through your system package manager so `rg` is available on `PATH`.
 - **`just test-egress` fails on Linux with user-namespace errors:** `just test-egress` sets `OCGNULL_REQUIRE_OS_SANDBOX=1` and uses `unshare -Urn`, `iproute2`, and `strace`. On Linux environments that disallow unprivileged user namespaces, retry with `OCGNULL_ALLOW_SUDO_NETNS=1 just test-egress` if `sudo` network namespaces are permitted.
+
+## 8. Workspace configuration
+
+Workspace files may select models by ID. Define providers and identities in
+trusted configuration such as `$OCGNULL_HOME/config/ocgnull.json`. To opt in to an
+external instruction file, add its absolute path to the `instructions` array in
+that trusted file. Workspace instructions are confined to the workspace.
+
+Configure agent permissions, request headers and request bodies in trusted
+configuration. Workspace agent files can add restrictions. They cannot grant
+tools, change the default agent or override request options. A workspace
+`ask` rule is treated as `deny` to preserve trusted denials. Explore only
+offers workspace reads and searches, including when a parent session grants
+other tools.
+
+Project formatters and MCP servers require individual approval. Review the
+entire definition before adding it to `$OCGNULL_HOME/config/project-approvals.json`
+(default `~/.ocgnull/config/project-approvals.json`). Keep this file outside
+the checkout. Use the canonical absolute workspace directory, the relative
+source file, the setting name and the complete normalized definition. For example,
+
+```json
+[
+  {
+    "workspace": "/work/example",
+    "source": "ocgnull.json",
+    "kind": "formatter",
+    "name": "format-go",
+    "definition": { "command": ["gofmt", "-w", "$FILE"], "extensions": [".go"] }
+  },
+  {
+    "workspace": "/work/example",
+    "source": ".ocgnull/ocgnull.json",
+    "kind": "mcp",
+    "name": "local-tools",
+    "definition": { "type": "local", "command": ["/usr/local/bin/tools"] }
+  }
+]
+```
+
+Changing any of those fields requires a new approval. Remove an entry to
+revoke approval and restart to apply changes immediately. Trusted MCP names
+take precedence. Approve only trusted executables and arguments, since
+approval checks the definition and does not pin executable contents.
+
+Project formatters edit a disposable copy of a text file up to 8 MiB.
+Use a system command with `$FILE` and explicit extensions. Linux requires
+Bubblewrap at `/usr/bin/bwrap` with user namespaces enabled. macOS uses
+`sandbox-exec`. Only `LANG`, `LC_ALL`, `NO_COLOR` and `FORCE_COLOR` may be
+specified as environment overrides. If isolation is unavailable, the file
+is saved without the project formatter.

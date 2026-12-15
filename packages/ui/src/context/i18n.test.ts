@@ -65,6 +65,11 @@ describe("localizedListSeparator", () => {
 })
 
 describe("resolveTemplate", () => {
+  test("skips malformed placeholders and leaves unterminated text untouched", () => {
+    const tail = "{{".repeat(10_000) + " ".repeat(10_000)
+    expect(resolveTemplate("{{bad} {{name}} {{}} " + tail, { name: "Ada" })).toBe("{{bad} Ada {{}} " + tail)
+  })
+
   test("fills params with optional inner spacing and repeats", () => {
     expect(resolveTemplate("Hello {{name}}, {{ name }} and {{  other  }}", { name: "Ada", other: 2 })).toBe(
       "Hello Ada, Ada and 2",

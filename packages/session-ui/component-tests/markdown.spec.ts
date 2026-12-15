@@ -698,17 +698,23 @@ for (const theme of ["dark"]) {
 }
 
 test("keeps favicon space stable across loading and failure without fetching private hosts", async ({ page }) => {
-  const requested: string[] = []
+  const requested = new Set<string | null>()
+  const origin = new URL(page.url()).origin
   let release: () => void = () => undefined
   const loading = new Promise<void>((resolve) => (release = resolve))
-  await page.route("https://www.google.com/s2/favicons?**", async (route) => {
-    requested.push(route.request().url())
+  await page.route(
+    (url) => url.origin !== origin,
+    async (route) => {
+      const url = new URL(route.request().url())
+      expect(url.origin).toBe("https://favicon.test")
+      const domain = url.searchParams.get("domain")
+      requested.add(domain)
 
-    if (route.request().url().includes("developer.mozilla.org")) await loading
-
-    if (route.request().url().includes("broken.example.org")) return route.abort()
-    await route.fulfill({ status: 200, contentType: "image/png", body: png })
-  })
+      if (domain === "developer.mozilla.org") await loading
+      if (domain === "broken.example.org") return route.abort()
+      await route.fulfill({ status: 200, contentType: "image/png", body: png })
+    },
+  )
 
   await page.evaluate(async (fixture) => {
     const { mountMarkdown } = await import(fixture)
@@ -725,6 +731,24 @@ test("keeps favicon space stable across loading and failure without fetching pri
 
   const markdown = page.getByTestId("markdown-fixture").locator('[data-component="markdown"]')
   await expect(markdown).toHaveAttribute("data-markdown-ready", "")
+  // Markdown never requests external artwork automatically. Supply two mocked images
+  // explicitly to exercise the loading and error states independently of link discovery.
+  await expect(markdown.locator(".markdown-link-favicon img")).toHaveCount(0)
+  expect(requested.size).toBe(0)
+  for (const name of ["docs", "missing"]) {
+    await markdown.getByRole("link", { name }).evaluate((link: HTMLAnchorElement) => {
+      const url = new URL("https://favicon.test/icon")
+      url.searchParams.set("domain", link.hostname)
+      const mark = document.createElement("span")
+      mark.className = "markdown-link-favicon"
+      mark.style.setProperty("--markdown-link-favicon", `url("${url}")`)
+      const image = new Image()
+      image.dataset.markdownFavicon = ""
+      mark.append(image)
+      link.prepend(mark)
+      image.src = url.href
+    })
+  }
   const docs = markdown.getByRole("link", { name: "docs" })
   const mark = docs.locator(".markdown-link-favicon")
 
@@ -735,7 +759,7 @@ test("keeps favicon space stable across loading and failure without fetching pri
       return { mask: style.maskImage, background: style.backgroundImage }
     })
 
-  await expect.poll(() => requested.some((url) => url.includes("developer.mozilla.org"))).toBe(true)
+  await expect.poll(() => requested.has("developer.mozilla.org")).toBe(true)
   await expect(mark).not.toHaveAttribute("data-loaded", "")
   expect((await artwork(mark)).mask).toContain("data:image/svg+xml")
   expect((await mark.boundingBox())?.width).toBe(14)
@@ -746,7 +770,7 @@ test("keeps favicon space stable across loading and failure without fetching pri
   await expect(mark).toHaveAttribute("data-loaded", "")
   expect(await artwork(mark)).toEqual({
     mask: "none",
-    background: expect.stringContaining("https://www.google.com/s2/favicons?domain=developer.mozilla.org"),
+    background: expect.stringContaining("https://favicon.test/icon?domain=developer.mozilla.org"),
   })
   await expect(mark.locator("img")).toBeHidden()
   expect(await docs.evaluate((link) => link.getBoundingClientRect().width)).toBe(width)
@@ -757,13 +781,9 @@ test("keeps favicon space stable across loading and failure without fetching pri
   await expect(markdown.getByRole("link", { name: "private" }).locator(".markdown-link-favicon img")).toHaveCount(0)
   await expect(markdown.getByRole("link", { name: "GitHub" }).locator(".markdown-link-favicon img")).toHaveCount(0)
 
-  // Routing disables the browser cache, so a loaded favicon's CSS artwork requests its URL again here. That includes
-  // the page's own example.com link, whose favicon can load before this route exists and its artwork after.
-  const domains = new Set(requested.map((url) => new URL(url).searchParams.get("domain")))
-  domains.delete("example.com")
-
-  expect(domains).toEqual(new Set(["developer.mozilla.org", "broken.example.org"]))
-  expect(requested.every((url) => !url.includes("localhost") && !url.includes("github.com"))).toBe(true)
+  expect(requested).toEqual(new Set(["developer.mozilla.org", "broken.example.org"]))
+  expect(requested.has("localhost")).toBe(false)
+  expect(requested.has("github.com")).toBe(false)
 })
 
 test("keeps link icons on the same line as the start of their label", async ({ page }) => {

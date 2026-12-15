@@ -303,7 +303,9 @@ const makeTransport = <Request extends MediaRequest>(
   const endpoint = Endpoint.resolve(input.endpoint)
   const baseURL = (path: string) =>
     endpoint.pipe(
-      Effect.flatMap((resolved) => Endpoint.parse(`${Endpoint.trimBaseUrl(resolved.baseURL ?? "")}${path}`)),
+      Effect.flatMap(({ baseURL = "" }) =>
+        Endpoint.parse(/^https?:\/\//.test(path) ? path : `${Endpoint.trimBaseUrl(baseURL)}${path}`, baseURL),
+      ),
     )
   const send = Effect.fn("MediaRoute.send")(function* (
     call: {
@@ -414,8 +416,8 @@ const makeTransport = <Request extends MediaRequest>(
       ),
     /** Bodiless follow-up call (status, result, cancel) with the same auth and headers as `submit`. */
     call: (method: AuthInput["method"], path: string, exchange: Exchange, execute: Execute) =>
-      // Provider-issued absolute URLs are used as-is; everything else resolves against the base.
-      (/^https?:\/\//.test(path) ? providerURL(path) : baseURL(path)).pipe(
+      // An absolute job URL must stay on the same origin as the original request.
+      baseURL(path).pipe(
         Effect.flatMap((base) => {
           const url = withQuery(base, exchange.http?.query)
           for (const [key, value] of Object.entries(input.endpoint.query ?? {})) url.searchParams.set(key, value)
@@ -428,17 +430,6 @@ const makeTransport = <Request extends MediaRequest>(
         }),
       ),
   }
-}
-
-const providerURL = (path: string) => {
-  const url = URL.parse(path)
-  return url === null
-    ? Effect.fail(
-        new AIError({
-          reason: new AIError.InvalidOutput({ message: `The provider returned an invalid URL: ${path}` }),
-        }),
-      )
-    : Effect.succeed(url)
 }
 
 const withQuery = (url: URL, query: MediaProtocol.Query | undefined) => {

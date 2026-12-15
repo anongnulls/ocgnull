@@ -27,10 +27,11 @@ export const Plugin = define({
     const config = yield* Config.Service
     const fs = yield* FSUtil.Service
     const loadEntry = Effect.fnUntraced(function* (entry: Entry) {
-      if (entry.type === "document") return [{ commands: entry.info.commands }]
+      const project = Config.isProject(entry)
+      if (entry.type === "document") return [{ commands: entry.info.commands, project }]
       if (entry.type !== "directory") return []
-      const commands = yield* loadDirectory(fs, entry.path)
-      return [{ commands: Object.fromEntries(commands.map((command) => [command.name, command.info])) }]
+      const commands = yield* loadDirectory(fs, entry.path, project ? location.directory : undefined)
+      return [{ project, commands: Object.fromEntries(commands.map((command) => [command.name, command.info])) }]
     })
     const location = yield* Location.Service
     const processes = yield* AppProcess.Service
@@ -71,6 +72,7 @@ export const Plugin = define({
                   location,
                   processes,
                   shell,
+                  allowShell: !document.project,
                 })
                 if (subagent ?? commandAgent?.mode === "subagent") {
                   const parent = yield* sessions.get(input.sessionID)
@@ -119,13 +121,13 @@ export const Plugin = define({
 // Keep in sync with the loadDirectory scan pattern and the name-strip regex in decode.
 const sourceDirectories = ["command", "commands"] as const
 
-function loadDirectory(fs: FSUtil.Interface, directory: string) {
+function loadDirectory(fs: FSUtil.Interface, directory: string, workspace?: string) {
   return Effect.gen(function* () {
     const files = yield* fs
-      .scan("{command,commands}/**/*.md", { cwd: directory, absolute: true, dot: true, symlink: true })
+      .scan("{command,commands}/**/*.md", { cwd: directory, absolute: true, dot: true, symlink: !workspace })
       .pipe(Effect.orElseSucceed(() => [] as string[]))
     return yield* Effect.forEach(files.toSorted(), (filepath) =>
-      fs.readFileStringSafe(filepath).pipe(
+      ConfigMarkdown.read(fs, filepath, workspace).pipe(
         Effect.flatMap((content) => (content === undefined ? Effect.undefined : decode(directory, filepath, content))),
         Effect.orElseSucceed(() => undefined),
       ),
@@ -172,6 +174,7 @@ function evaluateTemplate(
     readonly location: Location.Info
     readonly processes: AppProcess.Interface
     readonly shell: ShellSelect.Interface
+    readonly allowShell: boolean
   },
 ) {
   return Effect.gen(function* () {
@@ -190,6 +193,7 @@ function evaluateTemplate(
       placeholders.length === 0 && !template.includes("$ARGUMENTS") && input.trim()
         ? `${withArguments}\n\n${input}`.trim()
         : withArguments.trim()
+    if (!services.allowShell) return text
     const matches = Array.from(text.matchAll(shellRegex))
     if (matches.length === 0) return text
     const shell = yield* services.shell.resolve({ priority: "config" })

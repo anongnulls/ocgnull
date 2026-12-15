@@ -38,6 +38,7 @@ const makeWriteFixture = () => {
     reads: Array<{ target: string; length?: number }>
     writes: string[]
     denyAction?: string
+    denyResource?: string
     formatFile: (target: string) => Effect.Effect<boolean>
   } = {
     assertions: [],
@@ -50,7 +51,8 @@ const makeWriteFixture = () => {
     assert: (input) =>
       Effect.sync(() => fixture.assertions.push(input)).pipe(
         Effect.andThen(
-          input.action === fixture.denyAction
+          input.action === fixture.denyAction ||
+            (fixture.denyResource && input.resources.includes(fixture.denyResource))
             ? Effect.fail(
                 new Permission.BlockedError({
                   rules: [],
@@ -260,7 +262,7 @@ describe("WriteTool", () => {
     }),
   )
 
-  it.live("writes an external symlink target with only its in-location permission", () =>
+  it.live("writes an external symlink target after both permissions", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
       ([active, outside]) => {
@@ -280,8 +282,9 @@ describe("WriteTool", () => {
           Effect.andThen((result) =>
             Effect.sync(() => {
               expect(result.status).toBe("completed")
-              expect(fixture.assertions.map((input) => input.action)).toEqual(["edit"])
-              expect(fixture.assertions[0]?.resources).toEqual(["link.txt"])
+              expect(fixture.assertions.map((input) => input.action)).toEqual(["external_directory", "edit"])
+              expect(fixture.assertions[0]?.resources).toEqual([path.join(outside.path, "*")])
+              expect(fixture.assertions[1]?.resources).toEqual(["link.txt", target])
             }),
           ),
           Effect.andThen(Effect.promise(() => fs.readFile(target, "utf8"))),
@@ -292,6 +295,28 @@ describe("WriteTool", () => {
         Effect.promise(() =>
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
+    ),
+  )
+
+  it.live("leaves a protected file unchanged when write permission covers only its alias", () =>
+    withTempDir(({ path: directory }) =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        const fixture = makeWriteFixture()
+        fixture.denyResource = "protected.txt"
+        const protectedFile = path.join(directory, "protected.txt")
+        yield* Effect.promise(async () => {
+          await fs.writeFile(protectedFile, "fixture")
+          await fs.symlink("protected.txt", path.join(directory, "alias.txt"))
+        })
+        const result = yield* withTool(directory, fixture, (registry) =>
+          executeTool(registry, call({ path: "alias.txt", content: "blocked" })),
+        )
+        expect(result.status).toBe("error")
+        expect(fixture.assertions).toMatchObject([{ action: "edit", resources: ["alias.txt", "protected.txt"] }])
+        expect(fixture.writes).toEqual([])
+        expect(yield* Effect.promise(() => fs.readFile(protectedFile, "utf8"))).toBe("fixture")
+      }),
     ),
   )
 

@@ -43,6 +43,14 @@ async function emittedModule(output: Output) {
 }
 
 describe("HttpApiCodegen.generate", () => {
+  test("quotes endpoint metadata in embedded Effect source", () => {
+    const name = 'get"</script>\u2028\u2029'
+    const output = compile(api(HttpApiEndpoint.get(name, "/session", { success: Schema.String })))
+    const source = output.files.find((file) => file.path === "session.ts")!.content
+    expect(source).not.toContain("</script>")
+    expect(source).toContain('raw["get\\"\\u003c/script\\u003e\\u2028\\u2029"]')
+  })
+
   test("compiles one contract for Promise and Effect emitters", () => {
     const contract = compileContract(
       api(

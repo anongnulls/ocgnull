@@ -4,6 +4,7 @@ import { makeEventListener } from "@solid-primitives/event-listener"
 import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { createKeyed, type FileContent } from "@opencode/plugin/gui"
 import { FileSearchBar } from "@opencode/session-ui/file-search"
+import { leadingDoctype } from "./artifact"
 
 const HIT = "file-preview-find"
 
@@ -241,7 +242,7 @@ export function PreviewFindBar(props: { find: ReturnType<typeof createPreviewFin
 export function findableHtml(content: FileContent): FileContent {
   if (content.type !== "text" || content.url || content.bytes) return content
   const script = `<script>(${frameFind.toString()})(${JSON.stringify(CHANNEL)})</script>`
-  const doctype = /^(?:\s|<!--[\s\S]*?-->)*<!doctype[^>]*>/i.exec(content.content)?.[0] ?? ""
+  const doctype = leadingDoctype(content.content)
 
   return { ...content, content: doctype + script + content.content.slice(doctype.length) }
 }

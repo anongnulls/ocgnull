@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Effect } from "effect"
-import { createHash } from "node:crypto"
+import { createHmac } from "node:crypto"
 import path from "node:path"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { Standalone } from "../src/services/standalone"
@@ -12,7 +12,7 @@ test("standalone gives each child a fresh credential only on its stdin pipe", as
     Effect.runPromise(
       Standalone.start({ command }).pipe(
         Effect.map(({ auth, url }) => {
-          expect(createHash("sha256").update(auth.password).digest("hex") === url).toBe(true)
+          expect(createHmac("sha256", auth.password).update("standalone-lease-v1").digest("hex") === url).toBe(true)
           return url
         }),
         Effect.timeout("5 seconds"),

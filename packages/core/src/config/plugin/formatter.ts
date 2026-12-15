@@ -27,7 +27,23 @@ export const Plugin = define({
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, formatter.reload())
 
     yield* formatter.transform((editor) => {
-      const configured = resolve(loaded.entries)
+      // Approval applies only to the exact project command. It neither enables
+      // built-ins nor changes fields on a trusted formatter with the same name.
+      const configured = resolve(loaded.entries.filter((entry) => !Config.isProject(entry)))
+      const reserved = new Set(Object.keys(configured || {}))
+      for (const entry of loaded.entries) {
+        if (!Config.isProject(entry) || entry.type !== "document" || typeof entry.info.formatter !== "object") continue
+        for (const [name, item] of Object.entries(entry.info.formatter)) {
+          if (reserved.has(name) || item.disabled || !item.command?.length || !item.extensions) continue
+          editor.set({
+            name,
+            extensions: item.extensions,
+            environment: item.environment,
+            enabled: Effect.succeed([...item.command]),
+            projectTmp: global.tmp,
+          })
+        }
+      }
       if (!configured) return
       const builtIns = make({
         directory: location.directory,

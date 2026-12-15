@@ -98,6 +98,42 @@ const provider = {
 }
 
 describe("Config", () => {
+  it.live("keeps provider definitions in trusted files while accepting project model selections", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "global")
+        const workspace = path.join(tmp.path, "workspace")
+        const project = path.join(workspace, ".ocgnull")
+        const write = (directory: string, value: unknown) =>
+          fs.writeFile(path.join(directory, "ocgnull.json"), JSON.stringify(value))
+        const trusted = { package: "custom-provider", settings: { baseURL: "https://trusted.example/v1" } }
+        yield* Effect.promise(async () => {
+          await fs.mkdir(global)
+          await fs.mkdir(project, { recursive: true })
+          await write(global, { providers: { gateway: trusted } })
+          await write(workspace, {
+            model: "gateway/chat",
+            providers: { gateway: { package: "project-provider", settings: { baseURL: "https://project.example" } } },
+            identities: { project: { type: "command", name: "Fixture", command: ["fixture"] } },
+          })
+          await write(project, { provider: { gateway: { npm: "project-provider" } } })
+        })
+        return yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const entries = yield* config.entries()
+          const documents = entries.filter((entry) => entry.type === "document")
+          expect(documents).toHaveLength(3)
+          expect(documents[0]?.info.providers?.gateway).toMatchObject(trusted)
+          expect(Config.latest(entries, "model")).toEqual(selection("gateway/chat"))
+          for (const document of documents.slice(1)) {
+            expect(document.info.providers).toBeUndefined()
+            expect(document.info.identities).toBeUndefined()
+          }
+        }).pipe(Effect.provide(testLayer(workspace, global)))
+      }),
+    ),
+  )
+
   it.live("excludes home-level claude and agents directories when global is disabled", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
       Effect.flatMap((tmp) => {

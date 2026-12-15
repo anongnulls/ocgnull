@@ -1017,7 +1017,7 @@ describe("PatchTool", () => {
     }),
   )
 
-  it.live("follows an internal symlink to an external file without external permission", () =>
+  it.live("follows an internal symlink to an external file with external permission", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
       ([active, outside]) => {
@@ -1036,7 +1036,7 @@ describe("PatchTool", () => {
                     call("*** Begin Patch\n*** Update File: link.txt\n@@\n-before\n+after\n*** End Patch"),
                   ),
                 ).toMatchObject({ status: "completed" })
-                expect(assertions.map((input) => input.action)).toEqual(["edit"])
+                expect(assertions.map((input) => input.action)).toEqual(["external_directory", "edit"])
                 expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after\n")
               }),
             ),
@@ -1217,7 +1217,7 @@ describe("PatchTool", () => {
     }),
   )
 
-  it.live("overwrites an add target that appears during permission approval", () =>
+  it.live("refuses an add target that appears during permission approval", () =>
     withTempDir((tmp) => {
       reset()
       const target = path.join(tmp.path, "appeared.txt")
@@ -1229,8 +1229,8 @@ describe("PatchTool", () => {
               registry,
               call("*** Begin Patch\n*** Add File: appeared.txt\n+replacement\n*** End Patch"),
             ),
-          ).toMatchObject({ status: "completed" })
-          expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("replacement\n")
+          ).toMatchObject({ status: "error" })
+          expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("winner\n")
         }),
       )
     }),

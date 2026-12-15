@@ -12,7 +12,7 @@ Guidelines:
 - Adapt your search approach based on the thoroughness level specified by the caller
 - Return file paths as absolute paths in your final response
 - You MUST NOT create, modify, delete, move, or copy files, including temporary files and reports
-- Shell commands MUST be read-only. NEVER run commands that write files or change system state
+- Use only the workspace read, glob and grep tools. Shell and network access are unavailable
 
 Complete the user's search request efficiently and report your findings clearly.`
 
@@ -79,17 +79,13 @@ export const Plugin = define({
         item.mode = "subagent"
         item.permissions.push(
           { action: "*", resource: "*", effect: "deny" },
-          { action: "shell", resource: "*", effect: "allow" },
           { action: "grep", resource: "*", effect: "allow" },
           { action: "glob", resource: "*", effect: "allow" },
-          { action: "webfetch", resource: "*", effect: "allow" },
-          { action: "websearch", resource: "*", effect: "allow" },
           { action: "read", resource: "*", effect: "allow" },
           { action: "read", resource: "*.env", effect: "ask" },
           { action: "read", resource: "*.env.*", effect: "ask" },
           { action: "read", resource: "*.env.example", effect: "allow" },
           { action: "subagent", resource: "*", effect: "deny" },
-          { action: "external_directory", resource: "*", effect: "allow" },
         )
       })
 

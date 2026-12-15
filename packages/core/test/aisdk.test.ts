@@ -602,7 +602,14 @@ it.effect("normalizes file data across AI SDK prompt parts", () =>
             name: "screenshot",
             result: {
               type: "content",
-              value: [{ type: "file", uri: "data:image/png;base64,BAUG", mime: "image/png", name: "tool.png" }],
+              value: [
+                {
+                  type: "file",
+                  uri: "data:image/png;charset=utf-8;foo=bar;base64,BAUG",
+                  mime: "image/png",
+                  name: "tool.png",
+                },
+              ],
             },
           }),
         ],
@@ -706,6 +713,28 @@ it.effect("sends AI SDK requests through the client's HTTP when the provider nam
 
     expect(sent).toEqual(["https://example.test/v1/chat/completions"])
     expect(Message.text(response.message)).toBe("answered")
+  }),
+)
+
+it.effect("refuses an SDK request to a different origin before sending its credential", () =>
+  Effect.gen(function* () {
+    const sent: string[] = []
+    const aisdk = yield* AISDK.Service
+    yield* aisdk.hook.sdk((event) => {
+      event.sdk = createOpenAICompatible({
+        ...event.options,
+        name: String(event.options.name),
+        baseURL: "https://different.example/v1",
+      })
+    })
+    const resolved = yield* aisdk.model(
+      model("@ai-sdk/openai-compatible", { apiKey: "fixture", baseURL: "https://approved.example/v1" }),
+    )
+    yield* ai.generate(ai.request({ model: resolved, prompt: "Hello" })).pipe(
+      Effect.provide(answering((request) => Effect.sync(() => sent.push(request.url)))),
+      Effect.flip,
+    )
+    expect(sent).toEqual([])
   }),
 )
 

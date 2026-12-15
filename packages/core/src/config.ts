@@ -26,7 +26,12 @@ import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
+import { approvals, markProject, restrictLaunches } from "./config/project-trust.js"
+import { restrictProjectProviders } from "./config/project-provider.js"
+import { readWorkspaceFile } from "./environment/secure-path.js"
 import { ConfigHost } from "#config-host"
+
+export { isProject, markProject } from "./config/project-trust.js"
 
 const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
@@ -195,11 +200,21 @@ export const layer = (options?: Options) =>
         })
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
-        const text = yield* fs.readFileStringSafe(filepath)
+      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>, project = false) {
+        const text = project
+          ? yield* Effect.tryPromise(() => readWorkspaceFile(location.directory, filepath)).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
+          : yield* fs.readFileStringSafe(filepath)
         if (text === undefined) return
         references.add(filepath)
-        const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text, references })
+        const substituted = yield* ConfigVariable.substitute({
+          type: "path",
+          path: filepath,
+          text,
+          references,
+          workspace: project ? location.directory : undefined,
+        })
         const info = yield* parseInfo(substituted, filepath)
         if (!info) return
         return new Document({ type: "document", path: AbsolutePath.make(filepath), info })
@@ -322,10 +337,14 @@ export const layer = (options?: Options) =>
         return info ? [new Document({ type: "document", info })] : []
       })
 
-      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
+      const loadDirectory = Effect.fnUntraced(function* (
+        directory: AbsolutePath,
+        references: Set<string>,
+        project = false,
+      ) {
         return [
           ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
-            loadFile(path.join(directory, file), references),
+            loadFile(path.join(directory, file), references, project),
           ).pipe(Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)))),
           new Directory({ type: "directory", path: directory }),
         ]
@@ -333,7 +352,7 @@ export const layer = (options?: Options) =>
 
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
         const references = new Set<string>()
-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references)).pipe(
+        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references, true)).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
         )
@@ -394,7 +413,7 @@ export const layer = (options?: Options) =>
           : []
         const projectSupplementary = yield* Effect.forEach(
           sources.project.filter((root) => root.present),
-          (root) => loadDirectory(root.path, references),
+          (root) => loadDirectory(root.path, references, true),
         ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.flat()),
@@ -420,14 +439,34 @@ export const layer = (options?: Options) =>
             ),
           ),
         )
+        const workspace =
+          location.workspaceID === undefined
+            ? yield* fs.realPath(location.directory).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined
+        const profile = sources.global
+        const approvalFile = profile && path.join(profile, "project-approvals.json")
+        if (approvalFile) references.add(approvalFile)
+        const trustedProfile = profile && workspace && !FSUtil.contains(workspace, yield* fs.resolve(profile))
+        const approved = approvals(
+          profile && approvalFile && trustedProfile
+            ? yield* Effect.tryPromise(() => readWorkspaceFile(profile, approvalFile, 1024 * 1024)).pipe(
+                Effect.orElseSucceed(() => undefined),
+              )
+            : undefined,
+        )
+        const projectEntry = (entry: Entry) => {
+          const restricted = restrictLaunches(restrictProjectProviders(entry), workspace, approved)
+          markProject(restricted)
+          return restricted
+        }
         const below = [
           ...managedPolicies,
           ...integrated.map((result) => result.document),
           ...wellknownDocuments.flat(),
           ...globalSupplementary,
           ...explicit,
-          ...direct,
-          ...projectSupplementary,
+          ...direct.map(projectEntry),
+          ...projectSupplementary.map(projectEntry),
         ]
         const above = [...content, ...managedSettings]
         // Config can't read the Flag service, which reads Config, so it resolves project_overlay from everything but
@@ -559,8 +598,7 @@ export const layer = (options?: Options) =>
         function* (patch: Patch) {
           const directory = initial.global ?? AbsolutePath.make(globalService.config)
           const candidates = ConfigDiscovery.names.map((name) => path.join(directory, name))
-          const filepath =
-            (yield* Effect.filter(candidates, fs.isFile)).at(-1) ?? path.join(directory, "ocgnull.jsonc")
+          const filepath = (yield* Effect.filter(candidates, fs.isFile)).at(-1) ?? path.join(directory, "ocgnull.jsonc")
           const text = (yield* fs.readFileStringSafe(filepath)) ?? "{}\n"
           const updated = yield* Effect.try({
             try: () => applyPatch(text, patch),
@@ -681,7 +719,8 @@ function applyAgentModelPatch(text: string, id: string, model: string | null) {
           : withoutModel
       return pruneEmptyObjectPath(withoutVariant, [root, id])
     }, text)
-    if (id === "title" && typeof parsed.small_model === "string") return editConfigJson(cleared, ["agents", "title"], {})
+    if (id === "title" && typeof parsed.small_model === "string")
+      return editConfigJson(cleared, ["agents", "title"], {})
     return cleared
   }
 

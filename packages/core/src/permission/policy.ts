@@ -1,5 +1,6 @@
 export * as PermissionPolicy from "./policy.js"
 
+import type { Agent } from "@opencode/schema/agent"
 import { Machine } from "@opencode/schema/machine"
 import type { Permission } from "@opencode/schema/permission"
 import { Workspace } from "@opencode/schema/workspace"
@@ -88,6 +89,20 @@ function isEmpty(policy: Policy): boolean {
 
 export function fromRules(...rulesets: Permission.Ruleset[]): Policy {
   return { _tag: "rules", rules: rulesets.flat() }
+}
+
+// A parent may pass its session grants to a child. Project the complete ordered policy
+// onto Explore's tools, preserving restrictions and the optional structured answer.
+const exploreActions = ["read", "grep", "glob", "structured_output"]
+export function forAgent(agent: Agent.Info | undefined, session: Permission.Ruleset = []): Policy {
+  const rules = [...(agent?.permissions ?? []), ...session]
+  if (agent?.id !== "explore") return { _tag: "rules", rules }
+  return fromRules(
+    [{ action: "*", resource: "*", effect: "deny" }],
+    rules.flatMap((rule) =>
+      exploreActions.filter((action) => matchesAction(rule, action)).map((action) => ({ ...rule, action })),
+    ),
+  )
 }
 
 /** Last-match-wins layer on top of `base`. */

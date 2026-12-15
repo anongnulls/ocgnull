@@ -67,6 +67,13 @@ export function discoverPluginRuntimeSpecifiers(
 }
 
 export function pluginRuntimeLoaderCode(specifier: string, entries: ReadonlyMap<string, string>) {
+  // Only emit statically resolvable imports from the host package inventory.
+  if (
+    !entries.has(specifier) ||
+    !/^(?:effect|@opencode\/plugin)(?:\/[A-Za-z0-9_$-][A-Za-z0-9_$.-]*)*$/.test(specifier)
+  ) {
+    throw new Error("Invalid runtime module specifier")
+  }
   if (specifier.startsWith("effect/")) {
     const slash = specifier.lastIndexOf("/")
     const parent = specifier.slice(0, slash)
@@ -79,10 +86,10 @@ export function pluginRuntimeLoaderCode(specifier: string, entries: ReadonlyMap<
       resolved &&
       (require(parentResolved) as Record<string, unknown>)[member] === require(resolved)
     ) {
-      return `() => require(${JSON.stringify(parent)})[${JSON.stringify(member)}]`
+      return `() => require("${parent}")["${member}"]`
     }
   }
-  return `() => require(${JSON.stringify(specifier)})`
+  return `() => require("${specifier}")`
 }
 
 export function createLoader(resolved: string): RuntimeModuleLoader {

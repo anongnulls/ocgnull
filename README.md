@@ -16,7 +16,7 @@ Requires a local macOS or Linux build toolchain:
 
 - Git, Bash, `just` 1.59.0, Bun 1.4.5, Node.js 22.24.0 or a patched 24.x/26.x release, Python 3, and ripgrep (`rg`).
 - macOS 14+ with Xcode Command Line Tools and `sandbox-exec`.
-- On Linux: GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), and user/network namespace support for `just test-egress`.
+- On Linux: GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), `bubblewrap` with `--ro-bind-fd` for local agent searches, and user/network namespace support.
 
 ```sh
 git clone https://github.com/tenignull/ocgnull.git

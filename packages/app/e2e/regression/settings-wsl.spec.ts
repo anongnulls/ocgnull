@@ -392,6 +392,15 @@ test("an open session moves to the controller a new SSH sign-in creates", async 
   await expect.poll(() => prompts).toEqual(["after sign-in"])
 })
 
+const remoteSession = (url: URL) => url.origin === REMOTE_SERVER && url.pathname === "/api/session"
+
+test("the session route matcher holds only the remote session endpoint", () => {
+  expect(remoteSession(new URL("/api/session", REMOTE_SERVER))).toBe(true)
+  expect(remoteSession(new URL("/api/session?directory=project", REMOTE_SERVER))).toBe(true)
+  expect(remoteSession(new URL("/api/session/list", REMOTE_SERVER))).toBe(false)
+  expect(remoteSession(new URL(`/api/session?next=${REMOTE_SERVER}`, "https://example.test"))).toBe(false)
+})
+
 test("a session being created on an SSH host that turns out incompatible says so", async ({ page }) => {
   const directory = "/home/box/project"
   const box = session({ id: "ses_ssh_incompatible", directory, title: "SSH incompatible session" })
@@ -413,7 +422,7 @@ test("a session being created on an SSH host that turns out incompatible says so
   await page.getByRole("button", { name: "New session", exact: true }).click()
 
   // The create request stays in flight, so the new session stays in preparation.
-  await holdRoute(page, new RegExp(`^${REMOTE_SERVER.replace(/[.]/g, "\\.")}/api/session(\\?|$)`), { method: "POST" })
+  await holdRoute(page, remoteSession, { method: "POST" })
   const editor = page.locator('[data-component="composer-editor"]')
   const send = page.getByRole("button", { name: "Send", exact: true })
   await expect(page.locator('[data-component="new-session"]')).toBeVisible()

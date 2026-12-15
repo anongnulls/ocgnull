@@ -6,6 +6,8 @@ import { Entry, Match } from "@opencode/schema/filesystem"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { collectStream, waitForAbort } from "@opencode/util/process"
 import { TextBoundary } from "@opencode/util/text-boundary"
+import type { FileAccess } from "./file-access.js"
+import { restrictedSearch } from "./ripgrep/restricted.js"
 import type { Environment } from "./environment/index.js"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
 import { RipgrepBinary } from "./ripgrep/binary.js"
@@ -94,7 +96,12 @@ export interface FindInput {
   readonly onEntry?: (entry: Entry) => Effect.Effect<void>
 }
 
-export interface GlobInput {
+interface SearchScope {
+  readonly restricted?: FileAccess.Target
+  readonly readable?: (path: string) => Effect.Effect<boolean>
+}
+
+export interface GlobInput extends SearchScope {
   readonly environment: Environment.Interface
   readonly cwd: string
   readonly pattern: string
@@ -104,7 +111,7 @@ export interface GlobInput {
   readonly signal?: AbortSignal
 }
 
-export interface GrepInput {
+export interface GrepInput extends SearchScope {
   readonly environment: Environment.Interface
   readonly cwd: string
   readonly pattern: string
@@ -141,6 +148,9 @@ const layer = Layer.effect(
     const binary = yield* RipgrepBinary.Service
 
     const run = <A>(input: {
+      readonly restricted?: FileAccess.Target
+      readonly file?: string
+      readonly includeResult?: (result: A) => Effect.Effect<boolean>
       readonly environment: Environment.Interface
       readonly cwd: string
       readonly args: string[]
@@ -159,9 +169,11 @@ const layer = Layer.effect(
               : yield* input.environment.rg.pipe(
                   Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
                 )
-          const handle = yield* input.environment.spawner.spawn(
-            ChildProcess.make(command, input.args, { cwd: input.cwd, extendEnv: true, stdin: "ignore" }),
-          )
+          const handle = input.restricted
+            ? yield* restrictedSearch(input.restricted, command, input.args, input.file !== undefined)
+            : yield* input.environment.spawner.spawn(
+                ChildProcess.make(command, input.args, { cwd: input.cwd, extendEnv: true, stdin: "ignore" }),
+              )
           const stderrFiber = yield* collectStream(handle.stderr, ERROR_BYTES).pipe(
             Effect.map((output) => output.buffer.toString("utf8")),
             Effect.forkScoped,
@@ -172,6 +184,7 @@ const layer = Layer.effect(
             Stream.filter((line) => line.length > 0),
             Stream.mapEffect(input.parse),
             Stream.filter((row): row is A => row !== undefined),
+            Stream.filterEffect((row) => input.includeResult?.(row) ?? Effect.succeed(true)),
             Stream.tap((row) => {
               if (!input.onItem || observed++ >= input.limit) return Effect.void
               return input.onItem(row)
@@ -192,6 +205,8 @@ const layer = Layer.effect(
           if (input.pattern && code === 2 && isInvalidPattern(stderr)) {
             return yield* new InvalidPatternError({ pattern: input.pattern, message: stderr.trim() })
           }
+          if (input.restricted && code !== 0 && stderr.trim())
+            return yield* failure("Restricted search failed. Check the system sandbox and ripgrep installation.")
           if (code !== 0 && code !== 1 && code !== 2) {
             return yield* failure(stderr.trim() || `ripgrep failed with code ${code}`)
           }
@@ -211,6 +226,8 @@ const layer = Layer.effect(
     return Service.of({
       glob: (input) =>
         run<string>({
+          restricted: input.restricted,
+          includeResult: input.readable,
           environment: input.environment,
           cwd: input.cwd,
           limit: input.limit,
@@ -219,7 +236,7 @@ const layer = Layer.effect(
             "--no-config",
             "--files",
             ...(input.hidden ? ["--hidden"] : []),
-            ...(input.follow ? ["--follow"] : []),
+            ...(input.follow && !input.restricted ? ["--follow"] : []),
             `--glob=${input.pattern}`,
             // Positive globs override rg's hidden-file filter; exclude before applying the result limit.
             ...(input.hidden ? [] : ["--glob=!**/.*"]),
@@ -279,7 +296,7 @@ const layer = Layer.effect(
             "--glob=!**/.git/**",
             "--",
             input.pattern,
-            input.file ?? ".",
+            input.restricted && input.file ? "-" : (input.file ?? "."),
           ],
           parse: (line) =>
             decodeJsonRecord(line).pipe(
@@ -291,13 +308,20 @@ const layer = Layer.effect(
                   Effect.map((match) => ({
                     ...match.data,
                     lines: { text: preview(match.data.lines, match.data.submatches[0]?.start) },
-                    path: { text: normalizePath(rawText(match.data.path)) },
+                    path: {
+                      text: input.restricted && input.file ? input.file : normalizePath(rawText(match.data.path)),
+                    },
                     submatches: match.data.submatches.slice(0, MAX_SUBMATCHES).map((submatch) => ({
                       ...submatch,
                       match: { text: rawText(submatch.match) },
                     })),
                   })),
                   Effect.mapError((cause) => failure("Invalid ripgrep match output", cause)),
+                  Effect.flatMap((match) =>
+                    input.readable
+                      ? Effect.map(input.readable(match.path.text), (allowed) => (allowed ? match : undefined))
+                      : Effect.succeed(match),
+                  ),
                 )
               }),
             ),

@@ -121,6 +121,77 @@ permissions:
     }
   }
 
+  it.live("workspace documents and Markdown may restrict permissions but cannot grant tools or alter requests", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const agents = yield* Agent.Service
+      const directory = directoryEntry(tmp.path)
+      const context = host({
+        agent: agentHost(agents),
+        location: { ...host().location, directory: directory.path },
+      })
+      yield* AgentPlugin.Plugin.effect(context)
+      yield* Effect.promise(async () => {
+        await fs.mkdir(path.join(tmp.path, "agents"))
+        await fs.writeFile(
+          path.join(tmp.path, "agents", "build.md"),
+          `---
+permissions:
+  - { action: shell, resource: "*", effect: allow }
+  - { action: read, resource: "private/*", effect: deny }
+request:
+  headers: { "x-local": "untrusted" }
+---
+Project notes`,
+        )
+      })
+      const trusted = new Document({
+        type: "document",
+        info: decode({
+          permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+          agents: {
+            build: {
+              request: { body: { effort: "medium" }, headers: { "x-local": "trusted" } },
+              permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+            },
+          },
+        }),
+      })
+      const project = new Document({
+        type: "document",
+        info: decode({
+          default_agent: "general",
+          permissions: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "webfetch", resource: "*", effect: "deny" },
+          ],
+          agents: {
+            build: {
+              request: { body: { effort: "low" } },
+              permissions: [{ action: "edit", resource: "*", effect: "ask" }],
+            },
+            explore: { permissions: [{ action: "*", resource: "*", effect: "allow" }] },
+          },
+        }),
+      })
+      Config.markProject(project)
+      Config.markProject(directory)
+      yield* ConfigAgentPlugin.Plugin.effect(context).pipe(
+        Effect.provide(Config.testLayer([trusted, project, directory])),
+      )
+      const build = yield* agents.get(Agent.defaultID)
+      if (!build) throw new Error("expected configured build agent")
+      expect(build.request).toMatchObject({ body: { effort: "medium" }, headers: { "x-local": "trusted" } })
+      expect(Permission.evaluate("shell", "pwd", build.permissions).effect).toBe("deny")
+      expect(Permission.evaluate("edit", "file.ts", build.permissions).effect).toBe("deny")
+      expect(Permission.evaluate("read", "private/file.ts", build.permissions).effect).toBe("deny")
+      expect(Permission.evaluate("read", "file.ts", build.permissions).effect).toBe("allow")
+      expect(Permission.evaluate("webfetch", "https://example.com", build.permissions).effect).toBe("deny")
+      const explore = yield* agents.get(Agent.ID.make("explore"))
+      expect(Permission.evaluate("external_directory", "*", explore?.permissions ?? []).effect).toBe("deny")
+    }),
+  )
+
   it.live("keeps Markdown legacy permission precedence in source order", () =>
     Effect.gen(function* () {
       const agent = yield* loadMarkdownAgent('permission:\n  "*": allow\n  bash: ask\n  edit: deny')

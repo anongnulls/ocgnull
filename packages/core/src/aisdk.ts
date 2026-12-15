@@ -96,7 +96,26 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Api.Fetch, be
     body: projected.body,
   }
 
+  // An SDK constructs its own request URL. Check it before adding an identity
+  // bearer or passing any SDK-supplied headers to the transport.
+  const approved = typeof settings.baseURL === "string" ? URL.parse(settings.baseURL) : undefined
   options.fetch = (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (approved !== undefined) {
+      const url = URL.parse(input instanceof Request ? input.url : String(input))
+      if (
+        !approved ||
+        !url ||
+        (url.protocol !== "http:" && url.protocol !== "https:") ||
+        url.username ||
+        url.password ||
+        url.origin !== approved.origin
+      ) {
+        return Promise.reject(
+          new AIError({ reason: new AIError.InvalidRequest({ message: "Invalid provider destination" }) }),
+        )
+      }
+      if (!(input instanceof Request)) input = url.href
+    }
     const opts = { ...(init ?? {}) }
     if (typeof opts.body === "string" && model.body !== undefined) {
       const decoded = Option.getOrUndefined(decodeJsonRecord(opts.body))
@@ -590,7 +609,7 @@ function toolOutput(result: ToolResultValue) {
         type: "content" as const,
         value: result.value.map((item) => {
           if (item.type === "text") return { type: "text" as const, text: item.text }
-          const data = /^data:[^;,]+(?:;[^,]*)*;base64,(.*)$/s.exec(item.uri)?.[1]
+          const data = /^data:[^;,]+(?:;[^,]*)?;base64,(.*)$/s.exec(item.uri)?.[1]
           const image = item.mime.toLowerCase().startsWith("image/")
           if (data !== undefined)
             return image

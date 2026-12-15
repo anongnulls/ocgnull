@@ -655,6 +655,7 @@ const loose = (entrypoint: unknown, modelID: string, settings: Record<string, un
   Reflect.apply(entrypoint as (...args: ReadonlyArray<unknown>) => LanguageModel, undefined, [modelID, settings])
 
 const cloudEnv = {
+  OCGNULL_ALLOW_AMBIENT_AUTH: "1",
   AWS_REGION: undefined,
   AWS_DEFAULT_REGION: undefined,
   AWS_BEARER_TOKEN_BEDROCK: undefined,
@@ -692,7 +693,13 @@ describe("provider package settings", () => {
     expect(
       await baseURL(() => converse({ credentials: { ...keys, region: "ap-south-1" } }), { AWS_REGION: "us-west-2" }),
     ).toBe(runtime("ap-south-1"))
-    // Core passes AI SDK credentials without a region and relies on AWS_REGION.
+    expect(
+      await baseURL(() => converse({ credentials: keys }), {
+        AWS_REGION: "us-west-2",
+        OCGNULL_ALLOW_AMBIENT_AUTH: undefined,
+      }),
+    ).toBe(runtime("us-east-1"))
+    // Reading AWS_REGION requires ambient auth opt-in.
     expect(await baseURL(() => converse({ credentials: keys }), { AWS_REGION: "us-west-2" })).toBe(runtime("us-west-2"))
     expect(
       await baseURL(() => loose(Mantle.model, "openai.gpt-oss-120b", { credentials: keys }), {

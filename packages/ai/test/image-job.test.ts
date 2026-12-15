@@ -53,6 +53,25 @@ describe("ai.image.start / status / result / cancel", () => {
     }),
   )
 
+  it.effect("authenticates absolute job URLs only on the provider origin", () =>
+    Effect.gen(function* () {
+      const calls: Array<Call> = []
+      const client = layer((input) => observe(calls, input).pipe(Effect.map(() => json(input, { status: "pending" }))))
+      const status = (url: string) =>
+        ai.image
+          .status(
+            queued(true, () => url),
+            "job",
+          )
+          .pipe(Effect.provide(client))
+      yield* status("https://queued.test:443/jobs/job")
+      const failure = yield* Effect.flip(status("https://different.test/jobs/job"))
+      expect(failure.reason._tag).toBe("InvalidRequest")
+      expect(calls.map((call) => call.url)).toEqual(["https://queued.test/jobs/job"])
+      expect(calls[0].headers.get("authorization")).toBe("Bearer test")
+    }),
+  )
+
   it.effect("result fails while the job is running and returns the images once it completes", () =>
     Effect.gen(function* () {
       const pending = yield* ai.image

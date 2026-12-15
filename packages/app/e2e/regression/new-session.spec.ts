@@ -954,7 +954,7 @@ test("the created session's composer keeps focus and a caret placed mid-draft", 
   await expect(editor(page)).toBeFocused()
   // Types into whatever holds focus, without focusing the editor again.
   await page.keyboard.type("Also: ")
-  await expect(editor(page)).toHaveText(followUp.replace("\n", "\nAlso: "))
+  await expect(editor(page)).toHaveText(followUp.replaceAll("\n", "\nAlso: "))
 })
 
 test("a user who leaves the pending composer keeps focus there once the session is created", async ({ page }) => {

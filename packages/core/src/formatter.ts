@@ -4,10 +4,14 @@ import { Context, Effect, Layer } from "effect"
 import { ChildProcess } from "effect/process"
 import path from "path"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
+import { localBinding } from "./environment/local.js"
+import { acceptFormatterReplacement } from "./environment/secure-path.js"
 import type { FileAccess } from "./file-access.js"
 import { Location } from "./location.js"
 import type { Info } from "./formatter/builtins.js"
+import { formatProject } from "./formatter/project.js"
 import { State } from "./state.js"
 
 type Data = {
@@ -57,13 +61,25 @@ const layer = Layer.effect(
     const file = Effect.fn("Formatter.file")(function* (target: FileAccess.Target) {
       // A formatter is the server's own child, acting on the server's own disk.
       if (!target.environment.local) return false
-      const filepath = target.absolute
+      const local = localBinding(target.environment.files)
+      const filepath = local?.canonical ?? target.absolute
       const extension = path.extname(filepath)
       const matching = state.get().formatters.filter((formatter) => formatter.extensions.includes(extension))
 
       for (const formatter of matching) {
         const enabled = yield* command(formatter)
         if (enabled === false) continue
+        if (formatter.projectTmp !== undefined) {
+          if (
+            !local ||
+            local.requested !== target.absolute ||
+            !FSUtil.contains(location.directory, target.absolute) ||
+            !FSUtil.contains(location.directory, filepath)
+          )
+            continue
+          if (yield* formatProject(processes, target, formatter.projectTmp, enabled, formatter.environment)) return true
+          continue
+        }
         const cmd = enabled.map((argument) => argument.replace("$FILE", filepath))
         yield* Effect.logInfo("formatting file", { file: filepath, command: cmd })
         const result = yield* processes
@@ -87,7 +103,10 @@ const layer = Layer.effect(
             ),
           )
         if (!result) continue
-        if (result.exitCode === 0) return true
+        if (result.exitCode === 0) {
+          if (!local) return true
+          return yield* Effect.tryPromise(() => acceptFormatterReplacement(local)).pipe(Effect.isSuccess)
+        }
         yield* Effect.logError("formatter exited unsuccessfully", {
           file: filepath,
           command: cmd,

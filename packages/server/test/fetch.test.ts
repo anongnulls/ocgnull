@@ -1,3 +1,4 @@
+import { Global } from "@opencode/util/global"
 import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import { createServer } from "node:http"
@@ -238,7 +239,7 @@ it.live("serves the HttpApi and enforces Basic auth like the Node server", () =>
       Effect.flatMap(Schema.decodeUnknownEffect(ServerInfo)),
     )
     expect(body.version).toBe("test-version")
-    expect(body.paths.tmp).toEndWith("ocgnull")
+    expect(body.paths.tmp).toBe(Global.Path.tmp)
     expect(body.capabilities?.persistentPty).toBe(true)
   }),
 )
@@ -320,7 +321,7 @@ it.live("applies custom CORS origins to HTTP responses and PTY ticket checks", (
               }),
             ),
           )
-          expect(response.status).toBe(200)
+          expect(response.status).toBe(allowed ? 200 : 403)
           expect(response.headers.get("access-control-allow-origin")).toBe(allowed ? origin : null)
 
           const ticket = yield* Effect.promise(() =>

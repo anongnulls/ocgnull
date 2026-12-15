@@ -91,6 +91,7 @@ export function notice(input: { id: string; state: string; body: string }) {
 }
 
 export interface TrackAuthorization {
+  readonly target?: FileAccess.Target
   readonly access: FileAccess.Interface
   readonly permission: Permission.Interface
   readonly context: FileAccess.Invocation
@@ -127,16 +128,20 @@ export const track = Effect.fnUntraced(function* (input: {
         const file = VideoGeneration.videoPath(input.path, index)
         const saved = auth
           ? yield* Effect.gen(function* () {
-              const actual = yield* auth.access.resolve({
-                path: file,
-                base: auth.base,
-                kind: "file",
-              })
-              if (actual.externalDirectory) {
-                yield* auth.authorizedExternal.has(actual.externalDirectory.resource)
+              const actual =
+                index === 0 && auth.target
+                  ? auth.target
+                  : yield* auth.access.resolve({
+                      path: file,
+                      base: auth.base,
+                      kind: "file",
+                    })
+              const external = FileAccess.externalDirectoryRequest([actual])
+              if (external) {
+                yield* external.resources.every((resource) => auth.authorizedExternal.has(resource))
                   ? auth.permission.assertNotDenied({
                       action: "external_directory",
-                      resources: [actual.externalDirectory.resource],
+                      resources: external.resources,
                       ...Permission.invocation(auth.context),
                     })
                   : auth.access.authorizeExternal([actual], auth.context)
@@ -149,19 +154,21 @@ export const track = Effect.fnUntraced(function* (input: {
                 ))
               const request = {
                 action: "edit",
-                resources: [actual.resource],
+                resources: FileAccess.resources(actual),
                 ...Permission.invocation(auth.context),
               }
               yield* replaces
                 ? auth.permission.assert({ ...request, save: [FileAccess.always(actual)] })
                 : auth.permission.assertNotDenied(request)
-              return actual.absolute
+              return actual
             })
-          : file
+          : undefined
         const content = yield* input.blobs.content(blob.id)
-        yield* input.files.write(saved, new Uint8Array())
-        yield* content.pipe(Stream.runForEach((chunk) => input.files.append(saved, chunk)))
-        return saved
+        const destination = saved?.environment.files ?? input.files
+        const path = saved?.absolute ?? file
+        yield* destination.write(path, new Uint8Array())
+        yield* content.pipe(Stream.runForEach((chunk) => destination.append(path, chunk)))
+        return path
       }),
     )
     return files.length === 1
@@ -371,7 +378,7 @@ export const Plugin = {
                 yield* access.authorizeExternal([target, sibling], context)
                 yield* permission.assert({
                   action: "edit",
-                  resources: [target.resource],
+                  resources: FileAccess.resources(target),
                   save: [FileAccess.always(target)],
                   ...Permission.invocation(context),
                 })
@@ -420,6 +427,7 @@ export const Plugin = {
                 ...(target && sibling && base
                   ? {
                       authorization: {
+                        target,
                         access,
                         permission,
                         context,

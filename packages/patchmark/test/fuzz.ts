@@ -189,11 +189,14 @@ export function patchmark(md: string, gfmMode: boolean): string {
 /** Normalize insignificant HTML differences between renderers (whitespace between tags, void-tag syntax, attribute order) */
 export function normalizeHtml(html: string): string {
   return html
-    .replace(/<input ([^>]*?)\s*\/?>/g, (_m, attrs: string) => `<input ${attrs.trim().split(/\s+/).sort().join(" ")}>`)
-    .replace(/(<input [^>]+>)\n/g, "$1 ")
-    .replace(/<(br|hr|img[^>]*?)\s*\/?>/g, "<$1>")
-    .replace(/\s+<\/li>/g, "</li>")
+    .replace(/<input ([^<>]*)>/g, (_, attrs: string) => {
+      const sorted = attrs.replace(/\/$/, "").trim().split(/\s+/).sort()
+      return "<input " + sorted.join(" ") + ">"
+    })
+    .replace(/(<input [^<>]+>)\n/g, "$1 ")
+    .replace(/<(br|hr)\s*\/?>/g, "<$1>")
+    .replace(/<(img[^<>]*)>/g, (_, img: string) => "<" + img.replace(/\/$/, "").trimEnd() + ">")
+    .replace(/\s+/g, (space, i, source) => (source.startsWith("</li>", i + space.length) ? "" : space))
     .replace(/>\s+</g, "><")
-    .replace(/\s+$/g, "")
-    .replace(/^\s+/g, "")
+    .trim()
 }

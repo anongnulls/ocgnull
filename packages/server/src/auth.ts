@@ -1,7 +1,7 @@
 export * as ServerAuth from "./auth"
 
 import { Context, Layer, Option, Redacted } from "effect"
-import { createHash, createHmac, timingSafeEqual } from "node:crypto"
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 
 export type DecodedCredentials = {
   readonly username: string
@@ -32,8 +32,16 @@ function passwordOf(config: Info) {
   return config.password.value
 }
 
+// Use a per-process key for fixed-size, in-memory comparisons only. Preserve all
+// UTF-16 code units, including lone surrogates that UTF-8 would replace.
+const comparisonKey = randomBytes(32)
+
+function comparisonTag(value: string) {
+  return createHmac("sha256", comparisonKey).update(value, "utf16le").digest()
+}
+
 export function equalSecret(actual: string, expected: string) {
-  return timingSafeEqual(createHash("sha256").update(actual).digest(), createHash("sha256").update(expected).digest())
+  return timingSafeEqual(comparisonTag(actual), comparisonTag(expected))
 }
 
 // Bound to this boot and this listener. Desktop cookies cannot authenticate as a

@@ -130,7 +130,7 @@ const script = (responses: Record<string, ReadonlyArray<Response>>) => {
 const harness = Effect.fnUntraced(function* () {
   const dir = yield* tmpdirScoped()
   yield* Effect.promise(() =>
-    Bun.write(path.join(dir.path, "opencode.json"), JSON.stringify({ experimental: { codemode_agents: true } })),
+    Bun.write(path.join(dir.path, "ocgnull.json"), JSON.stringify({ experimental: { codemode_agents: true } })),
   )
   const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
   const captured = yield* Ref.make<CodeModeAgents.Implementation | undefined>(undefined)
@@ -162,7 +162,7 @@ const harness = Effect.fnUntraced(function* () {
         agent.mode = "subagent"
         agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
       })
-      editor.update(Agent.ID.make("readonly"), (agent) => {
+      editor.update(Agent.ID.make("explore"), (agent) => {
         agent.mode = "subagent"
         agent.permissions.push({ action: "*", resource: "*", effect: "deny" })
       })
@@ -249,20 +249,20 @@ describe("agent()", () => {
     }),
   )
 
-  e2e.live("lets a deny-by-default subagent (like explore) call structured_output", () =>
+  e2e.live("lets Explore call structured_output", () =>
     Effect.gen(function* () {
       const h = yield* harness()
       const result = yield* h.run(
-        `return await agent("Check auth", { agent: "readonly", schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false } })`,
+        `return await agent("Check auth", { agent: "explore", schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false } })`,
         {
-          readonly: [
+          explore: [
             TestLLM.toolCall("call-ok", "structured_output", { ok: true }),
-            TestLLM.text("Done", "readonly-done"),
+            TestLLM.text("Done", "explore-done"),
           ],
         },
       )
       expect(JSON.parse(result)).toEqual({ ok: true })
-      const child = (yield* h.llm.requests()).filter((request) => request.model.id === "readonly")
+      const child = (yield* h.llm.requests()).filter((request) => request.model.id === "explore")
       expect(child).toHaveLength(1)
     }),
   )

@@ -1,9 +1,17 @@
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { App } from "@opencode/core/app"
+import { Credential } from "@opencode/core/credential"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { WellKnown } from "@opencode/core/wellknown"
+import { FSUtil } from "@opencode/util/fs-util"
+import { AppProcess } from "@opencode/util/process"
+import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
 import { LocationServiceMap } from "@opencode/core/location-services"
 import { Plugin } from "@opencode/core/plugin"
@@ -23,7 +31,31 @@ import { testEffect } from "./lib/effect"
 const it = testEffect(
   AppNodeBuilder.build(
     LayerNode.group([Database.node, Bus.node, SdkPlugins.node, LocationServiceMap.node, Global.node]),
-    [Global.node.replace(tempGlobalLayer), offlineModels],
+    [
+      Global.node.replace(tempGlobalLayer),
+      Config.node.replace(
+        makeLocationNode({
+          service: Config.Service,
+          layer: Layer.unwrap(
+            Effect.map(Location.Service, (location) =>
+              Config.layer({ file: path.join(location.directory, "explicit.json") }),
+            ),
+          ),
+          deps: [
+            Watcher.node,
+            Bus.node,
+            FSUtil.node,
+            Global.node,
+            Location.node,
+            Credential.node,
+            WellKnown.node,
+            AppProcess.node,
+            App.node,
+          ],
+        }),
+      ),
+      offlineModels,
+    ],
   ),
 )
 type ConfigInput = typeof Info.Encoded
@@ -38,7 +70,7 @@ function withFormatter<A, E, R>(
 ) {
   return withTemp((directory) =>
     Effect.promise(() =>
-      fs.writeFile(path.join(directory, "opencode.json"), JSON.stringify({ formatter: configured })),
+      fs.writeFile(path.join(directory, "explicit.json"), JSON.stringify({ formatter: configured })),
     ).pipe(
       Effect.andThen(
         Effect.gen(function* () {
@@ -71,7 +103,8 @@ function append(expression: string) {
 const markdown = { command: append("'md'"), extensions: [".md"] }
 const project = { command: append("'project'"), extensions: [".project"] }
 
-// Writes formatter config layers from lowest to highest priority: global, project, then project .opencode.
+// Only trusted documents may merge formatter fields. Exercise two profile
+// layers and the explicit config here. Project approvals have separate tests.
 function withLayers<A, E, R>(
   layers: ConfigInput["formatter"][],
   body: (formatter: Formatter.Interface, directory: string) => Effect.Effect<A, E, R>,
@@ -80,11 +113,10 @@ function withLayers<A, E, R>(
     Effect.gen(function* () {
       const global = yield* Global.Service
       yield* Effect.promise(async () => {
-        await fs.mkdir(path.join(directory, ".opencode"))
         const files = [
-          path.join(global.config, "opencode.jsonc"),
-          path.join(directory, "opencode.json"),
-          path.join(directory, ".opencode", "opencode.jsonc"),
+          path.join(global.config, "ocgnull.json"),
+          path.join(global.config, "ocgnull.jsonc"),
+          path.join(directory, "explicit.json"),
         ]
         await Promise.all(layers.map((formatter, index) => fs.writeFile(files[index], JSON.stringify({ formatter }))))
       })
@@ -189,7 +221,9 @@ describe("Formatter", () => {
         },
         (formatter, directory) =>
           Effect.gen(function* () {
-            expect(yield* format(formatter, path.join(directory, entry.file))).toBe(entry.matches)
+            const file = path.join(directory, entry.file)
+            yield* Effect.promise(() => fs.writeFile(file, ""))
+            expect(yield* format(formatter, file)).toBe(entry.matches)
           }),
       ),
     ),
@@ -208,6 +242,7 @@ describe("Formatter", () => {
           Effect.gen(function* () {
             const offFile = path.join(off, "test.isolated")
             const onFile = path.join(on, "test.isolated")
+            yield* Effect.promise(() => Promise.all([fs.writeFile(offFile, ""), fs.writeFile(onFile, "")]))
             const disabled = yield* format(disabledFormatter, offFile)
             const enabled = yield* format(enabledFormatter, onFile)
             expect(disabled).toBe(false)

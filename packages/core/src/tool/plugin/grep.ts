@@ -117,9 +117,16 @@ export const Plugin = {
               })
               const root = target.absolute
               const type = yield* ToolSearch.pathType(target.environment.files, root, input.path ?? ".")
+              if (type === "file")
+                yield* permission.assert({
+                  action: "read",
+                  resources: FileAccess.resources(target),
+                  ...Permission.invocation(context),
+                })
               const cwd = type === "directory" ? root : path.dirname(root)
               const result = yield* ToolSearch.bounded(input.limit ?? FileSystem.DEFAULT_SEARCH_LIMIT, (limit) =>
                 ripgrep.grep({
+                  ...ToolSearch.scope(target, context, permission, type === "file"),
                   environment: target.environment,
                   cwd,
                   pattern: input.pattern,

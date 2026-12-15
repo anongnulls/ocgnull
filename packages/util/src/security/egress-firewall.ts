@@ -535,7 +535,7 @@ export function guardOutboundFetch(
       ? (requestHeadersGetter?.call(normalizedInput) as Headers | undefined) ?? (normalizedInput as Request).headers
       : undefined
     const reqRedirect = extracted.isGenuineRequest
-      ? (requestRedirectGetter?.call(normalizedInput) as RequestRedirect | undefined) ??
+      ? (requestRedirectGetter?.call(normalizedInput) as Request["redirect"] | undefined) ??
         (normalizedInput as Request).redirect
       : undefined
     const reqMethod = extracted.isGenuineRequest

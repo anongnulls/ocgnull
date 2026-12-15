@@ -102,6 +102,10 @@ export const Plugin = {
               const updates = new Map<string, { target: FileAccess.Target; content: string | null }>()
               const resolveTarget = Effect.fnUntraced(function* (value: string) {
                 const target = yield* access.resolve({ path: value, kind: "file" })
+                // Repeated hunks must share the same approved file identity, including a file
+                // created by an earlier hunk of this patch.
+                const previous = updates.get(FileAccess.key(target))
+                if (previous && previous.content !== null) return previous.target
                 if (!target.externalDirectory) return target
                 yield* access.authorizeExternal([target], context, {
                   filepath: target.absolute,
@@ -200,7 +204,7 @@ export const Plugin = {
               ])
               yield* permission.assert({
                 action: "edit",
-                resources: [...new Set(targets.map((target) => target.resource))],
+                resources: [...new Set(targets.flatMap(FileAccess.resources))],
                 save: [...new Set(targets.map(FileAccess.always))],
                 metadata: {
                   filepath: targets.map((target) => target.resource).join(", "),

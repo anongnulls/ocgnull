@@ -1,6 +1,12 @@
 import { createHash } from "crypto"
 import { describe, expect, test } from "bun:test"
-import { getProjectAvatarSource } from "./project-avatar"
+import { displayName, getProjectAvatarSource } from "./project-avatar"
+
+test("project names ignore trailing path separators only", () => {
+  expect(displayName({ worktree: "/".repeat(20_000) + "project/\\/" })).toBe("project")
+  expect(displayName({ worktree: "/" })).toBe("/")
+  expect(displayName({ name: "chosen", worktree: "C:\\project\\" })).toBe("chosen")
+})
 
 describe("getProjectAvatarSource", () => {
   test("prefers a chosen image, then a chosen color, then the automatic icon", () => {

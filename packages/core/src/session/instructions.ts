@@ -8,6 +8,7 @@ import { comparablePathKey, containsDirectory, sameDirectory } from "@opencode/u
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { Environment } from "../environment/index.js"
+import { readWorkspaceFile } from "../environment/secure-path.js"
 import { EnvironmentPath } from "../environment/path.js"
 import type { FileAccess } from "../file-access.js"
 import { InstructionDiscovery } from "../instruction-discovery.js"
@@ -75,19 +76,36 @@ export const readFile = (
         }),
       )
 
+// Read and validate the same object. A realpath check followed by a normal
+// path-based read would let a concurrent directory replacement escape.
+export const readProjectFile = (workspace: string, target: string, displayPath = target) =>
+  Effect.tryPromise(() => readWorkspaceFile(workspace, target, MAX_BYTES)).pipe(
+    Effect.map((content) => new InstructionDiscovery.File({ path: displayPath, content })),
+    Effect.orElseSucceed(() => undefined),
+  )
+
 /** Reads candidate paths in priority order; returns the first found file, `unavailable`, or `undefined`. */
 export const readFirst = (
   environment: Pick<Environment.Interface, "files" | "available">,
   targets: ReadonlyArray<string>,
   formatPath: (filepath: string) => string = (filepath) => filepath,
+  workspace?: string,
 ): Effect.Effect<InstructionDiscovery.File | Instructions.Unavailable | undefined> =>
-  Effect.forEach(targets, (target) => readFile(environment, target, formatPath(target)), {
-    concurrency: "unbounded",
-  }).pipe(Effect.map((outcomes) => outcomes.find((outcome) => outcome !== undefined)))
+  Effect.forEach(
+    targets,
+    (target) =>
+      workspace && environment.files.realpath
+        ? readProjectFile(workspace, target, formatPath(target))
+        : readFile(environment, target, formatPath(target)),
+    {
+      concurrency: "unbounded",
+    },
+  ).pipe(Effect.map((outcomes) => outcomes.find((outcome) => outcome !== undefined)))
 
 /** Walks upward through `environment.files`, picking the highest-priority instruction file per directory. */
 export const discoverUp = Effect.fn("SessionInstructions.discoverUp")(function* (options: {
   readonly environment: Pick<Environment.Interface, "files" | "path" | "available">
+  readonly workspace?: string
   readonly start: string
   readonly stop?: string
   readonly names: ReadonlyArray<string>
@@ -103,6 +121,7 @@ export const discoverUp = Effect.fn("SessionInstructions.discoverUp")(function* 
           .map((name) => options.environment.path.join(dir, name))
           .filter((target) => !options.exclude?.has(target)),
         options.formatPath,
+        options.workspace,
       ),
     { concurrency: "unbounded" },
   )
@@ -199,9 +218,13 @@ const layer = Layer.effect(
           })
           .filter((targets) => targets.length > 0)
         if (pending.length === 0) return
-        const outcomes = yield* Effect.forEach(pending, (targets) => readFirst(targetEnv, targets, format), {
-          concurrency: "unbounded",
-        })
+        const outcomes = yield* Effect.forEach(
+          pending,
+          (targets) => readFirst(targetEnv, targets, format, targetEnv.local ? location.project.directory : undefined),
+          {
+            concurrency: "unbounded",
+          },
+        )
         const readable = outcomes.filter(
           (item): item is InstructionDiscovery.File => item instanceof InstructionDiscovery.File,
         )

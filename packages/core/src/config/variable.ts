@@ -1,5 +1,6 @@
 export * as ConfigVariable from "./variable.js"
 
+import { readWorkspaceFile } from "../environment/secure-path.js"
 import nodeFs from "node:fs"
 import path from "path"
 import { Effect } from "effect"
@@ -21,6 +22,7 @@ type ParseSource =
 
 type SubstituteInput = ParseSource & {
   text: string
+  workspace?: string
   env?: Record<string, string | undefined>
   /** When true, `{file:...}` may resolve paths outside `configDir` and `OCGNULL_HOME`. Defaults to false. */
   allowExternalFiles?: boolean
@@ -64,6 +66,10 @@ export function substituteEnv(text: string, env?: Record<string, string | undefi
 
 /** Apply {env:VAR} and {file:path} substitutions to config text. */
 export const substitute = Effect.fn("ConfigVariable.substitute")(function* (input: SubstituteInput) {
+  if (input.workspace) {
+    // The host's ambient credentials and profile are never project variables.
+    return yield* substituteFiles(input, input.text.replace(/\{env:[^}]+\}/g, ""))
+  }
   if (!input.text.includes("{file:")) return substituteEnv(input.text, input.env)
   // Escape only when raw values break the JSON (e.g. Windows paths), so configs that parse today keep their meaning.
   const raw = yield* substituteFiles(input, replaceEnv(input.text, input.env, false))
@@ -99,6 +105,16 @@ const substituteFiles = Effect.fnUntraced(function* (input: SubstituteInput, tex
     // Expand `~/` strictly inside OCGNULL_HOME (never host os.homedir()).
     const expandedPath = filePath.startsWith("~/") ? path.join(forkRoot, filePath.slice(2)) : filePath
     const resolvedPath = path.resolve(configDir, expandedPath)
+    const workspace = input.workspace
+    if (workspace) {
+      const content = yield* Effect.tryPromise(() => readWorkspaceFile(workspace, resolvedPath)).pipe(
+        Effect.orElseSucceed(() => ""),
+      )
+      if (content) input.references?.add(resolvedPath)
+      out += JSON.stringify(content.trim()).slice(1, -1)
+      cursor = index + token.length
+      continue
+    }
     let readPath = resolvedPath
     if (!allowExternal) {
       const realTarget = tryRealPath(resolvedPath)

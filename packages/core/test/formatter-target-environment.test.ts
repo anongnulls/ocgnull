@@ -50,7 +50,7 @@ const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 
 // Writes notes.md and then patches it, with a formatter configured that appends to the file it is given, and
 // reports every process the server started. The formatter's process still really runs, so a formatted file shows it.
-const run = (other: ReturnType<typeof elsewhere>) => {
+const run = (other: ReturnType<typeof elsewhere>, atomic = false) => {
   const started: ChildProcess.Command[] = []
   const execute = (registry: Tool.Interface, name: string, input: unknown) =>
     executeTool(registry, {
@@ -68,7 +68,9 @@ const run = (other: ReturnType<typeof elsewhere>) => {
         enabled: Effect.succeed([
           process.execPath,
           "-e",
-          "require('fs').appendFileSync(process.argv.at(-1), 'formatted\\n')",
+          atomic
+            ? "const fs = require('fs'), file = process.argv.at(-1), tmp = file + '.tmp'; fs.writeFileSync(tmp, fs.readFileSync(file, 'utf8') + 'formatted\\n'); fs.renameSync(tmp, file)"
+            : "require('fs').appendFileSync(process.argv.at(-1), 'formatted\\n')",
           "$FILE",
         ]),
       }),
@@ -117,6 +119,17 @@ describe("formatter", () => {
         expect(yield* run(other)).toEqual([])
         expect(new TextDecoder().decode((yield* other.environment.files.read(file)).bytes)).toBe("two\n")
         expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("session\n")
+      }),
+    ),
+  )
+
+  it.live("reads back the replacement from a trusted formatter that saves atomically", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const file = path.join(tmp.path, "notes.md")
+        const host = Context.get(yield* Layer.build(hostEnvironmentLayer), Environment.Service)
+        expect(yield* run(elsewhere(tmp.path, host), true)).toHaveLength(2)
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("two\nformatted\nformatted\n")
       }),
     ),
   )

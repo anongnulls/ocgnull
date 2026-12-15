@@ -8,7 +8,7 @@ const MAX_DEPTH = 6
 
 export const ignore = [...FSUtil.ignoreGlobs, "**/.*", "**/.*/**"]
 
-export const scan = Effect.fn("SkillScan.scan")(function* (root: string) {
+export const scan = Effect.fn("SkillScan.scan")(function* (root: string, followLinks = true) {
   const fs = yield* FSUtil.Service
   const files: string[] = []
   const queue = [{ directory: root, depth: 0 }]
@@ -18,7 +18,8 @@ export const scan = Effect.fn("SkillScan.scan")(function* (root: string) {
       entries.filter((entry) => !entry.name.startsWith(".") && !FSUtil.ignoredDirectories.includes(entry.name)),
       (entry) => {
         const target = path.join(item.directory, entry.name)
-        if (entry.type !== "SymbolicLink") return Effect.succeed({ name: entry.name, path: target, type: entry.type })
+        if (!followLinks || entry.type !== "SymbolicLink")
+          return Effect.succeed({ name: entry.name, path: target, type: entry.type })
         return fs.stat(target).pipe(
           Effect.map((info) => info.type),
           Effect.orElseSucceed(() => "Unknown" as const),

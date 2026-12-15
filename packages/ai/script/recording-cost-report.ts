@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
+import { providerURL } from "../src/utils/provider-url.js"
 
 const RECORDINGS_DIR = path.resolve(import.meta.dir, "..", "test", "fixtures", "recordings")
 const LOCAL_CATALOG_PATH = process.argv[2]
@@ -55,15 +56,17 @@ const walk = async (dir: string): Promise<ReadonlyArray<string>> =>
     )
 
 const providerFromUrl = (url: string) => {
-  if (url.includes("api.openai.com")) return "openai"
-  if (url.includes("api.anthropic.com")) return "anthropic"
-  if (url.includes("generativelanguage.googleapis.com")) return "google"
-  if (url.includes("bedrock")) return "amazon-bedrock"
-  if (url.includes("openrouter.ai")) return "openrouter"
-  if (url.includes("api.x.ai")) return "xai"
-  if (url.includes("api.groq.com")) return "groq"
-  if (url.includes("api.deepseek.com")) return "deepseek"
-  if (url.includes("api.together.xyz")) return "togetherai"
+  const { hostname } = providerURL(url)
+  if (hostname === "api.openai.com") return "openai"
+  if (hostname === "api.anthropic.com") return "anthropic"
+  if (hostname === "generativelanguage.googleapis.com") return "google"
+  if (/^bedrock(?:-runtime|-mantle)?(?:-fips)?\.[a-z0-9-]+\.(?:amazonaws\.com(?:\.cn)?|api\.aws)$/.test(hostname))
+    return "amazon-bedrock"
+  if (hostname === "openrouter.ai") return "openrouter"
+  if (hostname === "api.x.ai") return "xai"
+  if (hostname === "api.groq.com") return "groq"
+  if (hostname === "api.deepseek.com") return "deepseek"
+  if (hostname === "api.together.xyz") return "togetherai"
   return "unknown"
 }
 

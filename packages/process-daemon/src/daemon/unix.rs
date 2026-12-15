@@ -202,10 +202,7 @@ fn resolve_socket_root_with_default(
     let base = match directory {
         None => {
             if let Some(candidate_base) = default_base.filter(|dir| {
-                dir.is_absolute()
-                    && !dir
-                        .components()
-                        .any(|part| part == Component::ParentDir)
+                dir.is_absolute() && !dir.components().any(|part| part == Component::ParentDir)
             }) {
                 let candidate = candidate_base.join(format!("opencode-pty-{uid}"));
                 if fits_sun_path(&candidate) {

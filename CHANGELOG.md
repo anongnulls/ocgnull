@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### Added & Changed
+### Highlights
 - **Single standalone executable:** Bundles the CLI, OpenTUI client, ACP handler, HTTP/WebSocket server, and embedded SolidJS web UI.
 - **Isolated default profile:** Stores configuration, session databases, and state under `~/.ocgnull` (configurable via `OCGNULL_HOME`).
 - **Bundled model metadata:** Ships an offline catalog snapshot; models become available once a provider is configured.

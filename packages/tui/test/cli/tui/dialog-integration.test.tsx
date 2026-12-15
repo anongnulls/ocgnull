@@ -775,6 +775,7 @@ const GOOGLE_URL =
   "https://accounts.google.com/o/oauth2/v2/auth?client_id=000000000000-examplefixture.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Foauth2callback&response_type=code&scope=openid+email+profile+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgenerative-language.peruserquota&code_challenge=p9FhV2s6wQ4tY7uZ1aB3cD5eF7gH9iJkLmNoPqRsTuVwXyZ0123456789&code_challenge_method=S256&state=v1B2n3M4k5L6j7H8g9F0eDcBa98ZyxWvuTsrQpoNmlKjIh&nonce=a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXyZ0123456789"
 
 test("caps the long Google authorize link at two rows while the prompt stays whole", async () => {
+  const linkStart = new URL("/o/", GOOGLE_URL).href
   for (const newDesigns of [true, false]) {
     for (const size of [
       { width: 100, height: 40 },
@@ -790,7 +791,7 @@ test("caps the long Google authorize link at two rows while the prompt stays who
       })
       const frame = await fixture.app.waitForFrame(
         (frame) =>
-          frame.includes("https://accounts.google.com") &&
+          frame.includes(linkStart) &&
           frame.includes("human review") &&
           frame.includes("Redirect URL") &&
           /submit/i.test(frame),
@@ -798,7 +799,7 @@ test("caps the long Google authorize link at two rows while the prompt stays who
 
       expectFullNotice(frame)
       const rows = frame.split("\n")
-      const first = rows.findIndex((line) => line.includes("https://accounts.google.com"))
+      const first = rows.findIndex((line) => line.includes(linkStart))
       // The link keeps two rows, and the second carries an ellipsis because the URL is longer.
       expect(rows[first + 1]).toContain("…")
       expect(rows[first + 2]?.trim()).toBe("")

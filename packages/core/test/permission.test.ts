@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Cause, Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { Agent } from "@opencode/core/agent"
+import { AgentPlugin } from "@opencode/core/plugin/agent"
+import { agentHost, host } from "./plugin/host"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
 import { Document, Info } from "@opencode/schema/config"
@@ -129,6 +131,54 @@ function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
     return { service, fiber, request }
   })
 }
+
+it.effect("keeps Explore read-only even with a custom prompt and inherited grants", () =>
+  Effect.gen(function* () {
+    yield* setup()
+    const agents = yield* Agent.Service
+    yield* AgentPlugin.Plugin.effect(host({ agent: agentHost(agents) }))
+    const agent = Agent.ID.make("explore")
+    yield* agents.transform((editor) =>
+      editor.update(agent, (item) => {
+        item.system = "Use whichever tools you want"
+        item.permissions.push({ action: "shell", resource: "*", effect: "allow" })
+      }),
+    )
+    const { db } = yield* Database.Service
+    yield* db
+      .update(SessionTable)
+      .set({
+        agent,
+        permission: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "read", resource: "private/*", effect: "deny" },
+          { action: "structured_output", resource: "*", effect: "allow" },
+        ],
+      })
+      .where(eq(SessionTable.id, Session.ID.make("ses_test")))
+      .run()
+      .pipe(Effect.orDie)
+    const service = yield* Permission.Service
+    for (const [action, resource] of [
+      ["shell", "git log -5"],
+      ["bash", "pwd"],
+      ["edit", "src/index.ts"],
+      ["write", "src/new.ts"],
+      ["execute", "*"],
+      ["subagent", "general"],
+      ["external_directory", "/outside/*"],
+      ["webfetch", "https://example.com"],
+      ["read", "private/file"],
+    ]) {
+      const input = assertion({ action, resources: [resource] })
+      expect(yield* service.allows(input)).toBe(false)
+      expect(yield* service.assert(input).pipe(Effect.flip)).toBeInstanceOf(Permission.BlockedError)
+    }
+    for (const action of ["read", "glob", "grep", "structured_output"]) {
+      expect(yield* service.allows(assertion({ action }))).toBe(true)
+    }
+  }),
+)
 
 test("Permission.site saves a web URL's site as written, and only the URL itself when its site isn't plain", () => {
   expect(Permission.site("https://opencode.ai/docs/x?y#z")).toEqual(["https://opencode.ai", "https://opencode.ai/*"])

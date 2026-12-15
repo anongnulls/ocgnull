@@ -7,6 +7,7 @@ import { Array, Context, Effect, Layer, Schema } from "effect"
 import path from "path"
 import { Environments } from "./environments.js"
 import { Environment } from "./environment/index.js"
+import { bindLocalPath, localBinding } from "./environment/local.js"
 import { EnvironmentPath } from "./environment/path.js"
 import { Flag } from "./flag.js"
 import { Location } from "./location.js"
@@ -41,11 +42,24 @@ export interface Target {
   /** Location-relative for internal paths, absolute for external paths. */
   readonly resource: string
   readonly externalDirectory?: ExternalDirectoryAuthorization
+  readonly resolvedResource?: string
+  readonly resolvedExternalDirectory?: ExternalDirectoryAuthorization
+  /** A final link reached through a second, aliased parent is a third entry for unlink/replace. */
+  readonly link?: Pick<Target, "resource" | "externalDirectory">
   /** Where the target lives. Tools act on the target through this, not through a captured Environment. */
   readonly environment: Environment.Interface
   /** The machine the file is on, when it is not on this server. */
   readonly machine?: Environment.ID
 }
+
+/** An alias cannot confer access that the underlying resource denies, or vice versa. */
+export const resources = (target: Target) => [
+  ...new Set(
+    [target.resource, target.resolvedResource, target.link?.resource].filter((r): r is string => r !== undefined),
+  ),
+]
+
+export const canonical = (target: Target) => localBinding(target.environment.files)?.canonical ?? target.absolute
 
 const hasSave = (
   item: ExternalDirectoryAuthorization,
@@ -53,7 +67,11 @@ const hasSave = (
 
 export function externalDirectoryRequest(targets: readonly Target[]) {
   const external = Array.dedupeWith(
-    targets.flatMap((target) => (target.externalDirectory ? [target.externalDirectory] : [])),
+    targets.flatMap((target) =>
+      [target.externalDirectory, target.resolvedExternalDirectory, target.link?.externalDirectory].filter(
+        (item): item is ExternalDirectoryAuthorization => item !== undefined,
+      ),
+    ),
     (left, right) => left.resource === right.resource,
   )
   if (external.length === 0) return
@@ -98,7 +116,7 @@ export interface Interface {
    * unknown machine.
    */
   readonly locate: (path: string, base?: Environment.Place) => Effect.Effect<Environment.Place, Environment.Failed>
-  /** Resolve a lexical path and its permission resources, without requesting approval. */
+  /** Resolve a path and its lexical and physical permission resources, without requesting approval. */
   readonly resolve: (input: ResolveInput) => Effect.Effect<Target, Environment.Failed>
   /** Approve external directories in one batch, preserving first-seen resource order. */
   readonly authorizeExternal: (
@@ -245,7 +263,9 @@ const layer = Layer.effect(
       return (yield* place(text, base, enabled, yield* currentWorkingDirectory)).place
     })
 
-    const resolve = Effect.fn("FileAccess.resolve")(function* (input: ResolveInput) {
+    const resolve = Effect.fn("FileAccess.resolve")(function* (
+      input: ResolveInput,
+    ): Effect.fn.Return<Target, Environment.Failed> {
       const enabled = yield* flags.enabled("machines")
       const workingDirectory = yield* currentWorkingDirectory
       const located = yield* place(input.path, input.base, enabled, workingDirectory)
@@ -256,21 +276,46 @@ const layer = Layer.effect(
           FSUtil.contains(workingDirectory.absolute, located.place.absolute, workingDirectory.environment.path)
         return yield* machineTarget(located, input.kind, inside)
       }
+      const absolute = located.place.absolute
+      const requested = yield* describeTarget(absolute, workingDirectory, enabled, input.kind)
+      if (!environment.local) return requested
+      const { canonical, files } = yield* bindLocalPath(environment.files, absolute)
+      const actual =
+        canonical === absolute
+          ? requested
+          : yield* describeTarget(AbsolutePath.make(canonical), workingDirectory, enabled, input.kind)
+      const entry = localBinding(files)?.link
+      const link =
+        entry && entry.canonical !== absolute
+          ? yield* describeTarget(AbsolutePath.make(entry.canonical), workingDirectory, enabled, "file")
+          : undefined
+      return {
+        ...requested,
+        link: link && { resource: link.resource, externalDirectory: link.externalDirectory },
+        environment: { ...environment, files },
+        externalDirectory: requested.externalDirectory ?? actual.externalDirectory ?? link?.externalDirectory,
+        resolvedExternalDirectory: requested.externalDirectory ? actual.externalDirectory : undefined,
+        resolvedResource: actual.resource === requested.resource ? undefined : actual.resource,
+      } satisfies Target
+    })
+
+    const describeTarget = Effect.fnUntraced(function* (
+      absolute: AbsolutePath,
+      workingDirectory: Environment.Place,
+      enabled: boolean,
+      kind: Kind | undefined,
+    ): Effect.fn.Return<Target, Environment.Failed> {
       const rules = environment.path
       const format = (value: string) => (rules === path.win32 ? slash(value) : value)
-      const absolute = located.place.absolute
       const worktree = rules.resolve(location.project.directory)
       // A path that is textually under a cwd on another machine is still this server's own.
       const internal =
-        (located.place.environment.id === workingDirectory.environment.id &&
+        (environment.id === workingDirectory.environment.id &&
           FSUtil.contains(workingDirectory.absolute, absolute, rules)) ||
         (worktree !== rules.parse(worktree).root && FSUtil.contains(worktree, absolute, rules))
       if (internal) {
         // The resource stays relative to the directory the path was written in; a cwd on another machine cannot name one.
-        const base =
-          located.place.environment.id === workingDirectory.environment.id
-            ? workingDirectory.absolute
-            : location.directory
+        const base = environment.id === workingDirectory.environment.id ? workingDirectory.absolute : location.directory
         const relative = format(rules.relative(base, absolute) || ".")
         return {
           absolute,
@@ -290,7 +335,7 @@ const layer = Layer.effect(
         externalDirectory: yield* externalBoundary({
           absolute,
           targetEnvironment: environment,
-          kind: input.kind,
+          kind,
           ready,
         }),
         environment,
@@ -433,6 +478,9 @@ const layer = Layer.effect(
       const sibling =
         options !== undefined &&
         target.environment.id === options.siblingOf.environment.id &&
+        target.externalDirectory?.resource === options.siblingOf.externalDirectory?.resource &&
+        target.resolvedExternalDirectory?.resource === options.siblingOf.resolvedExternalDirectory?.resource &&
+        target.link?.externalDirectory?.resource === options.siblingOf.link?.externalDirectory?.resource &&
         target.environment.path.dirname(target.absolute) ===
           options.siblingOf.environment.path.dirname(options.siblingOf.absolute)
 
@@ -440,7 +488,7 @@ const layer = Layer.effect(
       if (!sibling) yield* authorizeExternal([target], context)
       yield* permission.assert({
         action: "read",
-        resources: [target.resource],
+        resources: resources(target),
         save: [always(target)],
         ...Permission.invocation(context),
       })

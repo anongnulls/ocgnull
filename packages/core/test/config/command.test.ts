@@ -626,3 +626,51 @@ function sourceCases() {
     },
   ] as const
 }
+
+it.live("keeps workspace Markdown commands local and treats shell templates as text", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    const directory = AbsolutePath.make(path.join(tmp.path, "repo"))
+    const commands = path.join(directory, "commands")
+    const template = "!\u0060printf fixture\u0060"
+    yield* Effect.promise(async () => {
+      await fs.mkdir(commands, { recursive: true })
+      await fs.writeFile(path.join(tmp.path, "private.md"), "outside")
+      await fs.symlink(path.join(tmp.path, "private.md"), path.join(commands, "alias.md"))
+      await fs.writeFile(path.join(commands, "inside.md"), template)
+    })
+    const command = yield* Command.Service
+    const entry = new Directory({ type: "directory", path: directory })
+    Config.markProject(entry)
+    const prompts: string[] = []
+    yield* ConfigCommandPlugin.Plugin.effect(
+      host({
+        command: {
+          list: () => Effect.die("unused command.list"),
+          transform: command.transform,
+          reload: command.reload,
+        },
+        session: {
+          prompt: (input) =>
+            Effect.sync(() => {
+              prompts.push(input.text)
+              return SessionInbox.User.make({
+                id: SessionMessage.ID.make("msg_test"),
+                sessionID: input.sessionID,
+                time: { created: DateTime.makeUnsafe(0) },
+                type: "user",
+                payload: { text: input.text },
+                delivery: input.delivery ?? "steer",
+              })
+            }),
+        },
+      }),
+    ).pipe(Effect.provide(Config.testLayer([entry])), Effect.provideService(Location.Service, location({ directory })))
+    expect(yield* command.get("alias")).toBeUndefined()
+    yield* command.execute({
+      name: "inside",
+      invocation: { sessionID: Session.ID.make("ses_test"), prompt: { text: "" }, delivery: "queue" },
+    })
+    expect(prompts).toEqual([template])
+  }),
+)

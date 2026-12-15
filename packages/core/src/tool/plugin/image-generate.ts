@@ -298,7 +298,7 @@ export const Plugin = {
                 yield* access.authorizeExternal([target, stemProbe], context)
                 yield* permission.assert({
                   action: "edit",
-                  resources: [target.resource],
+                  resources: FileAccess.resources(target),
                   save: [FileAccess.always(target)],
                   ...Permission.invocation(context),
                 })
@@ -338,12 +338,16 @@ export const Plugin = {
                       const changed = file !== target.absolute
                       const actual =
                         changed && base ? yield* access.resolve({ path: file, base, kind: "file" }) : target
-                      if (actual.externalDirectory) {
-                        yield* permission.assertNotDenied({
-                          action: "external_directory",
-                          resources: [actual.externalDirectory.resource],
-                          ...Permission.invocation(context),
-                        })
+                      const external = FileAccess.externalDirectoryRequest([actual])
+                      if (external) {
+                        const granted = FileAccess.externalDirectoryRequest(stemProbe ? [target, stemProbe] : [target])
+                        yield* external.resources.every((resource) => granted?.resources.includes(resource))
+                          ? permission.assertNotDenied({
+                              action: "external_directory",
+                              resources: external.resources,
+                              ...Permission.invocation(context),
+                            })
+                          : access.authorizeExternal([actual], context)
                       }
                       const replaces =
                         changed &&
@@ -353,18 +357,18 @@ export const Plugin = {
                         ))
                       const request = {
                         action: "edit",
-                        resources: [actual.resource],
+                        resources: FileAccess.resources(actual),
                         ...Permission.invocation(context),
                       }
                       yield* replaces
                         ? permission.assert({ ...request, save: [FileAccess.always(actual)] })
                         : permission.assertNotDenied(request)
-                      return actual.absolute
+                      return actual
                     })
-                  : file
-                yield* files.write(saved, bytes)
+                  : undefined
+                yield* (saved?.environment.files ?? files).write(saved?.absolute ?? file, bytes)
                 return [
-                  `Image request finished. Saved image: ${saved} (${ref}).`,
+                  `Image request finished. Saved image: ${saved?.absolute ?? file} (${ref}).`,
                   ...(result.warnings ?? []).map((warning) => `Note: ${warning}.`),
                   "Use the read tool on this path to view the image.",
                 ].join("\n")

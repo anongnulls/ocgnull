@@ -5,12 +5,14 @@ import { timelinePresets } from "../../timeline/detail"
 import { createNextTimelineProjection } from "../projection"
 import { laneGap } from "../spacing"
 import { timelineStatus, timelineThinking } from "../status"
+import { comparePage } from "./compare-page"
 import { replayScript, replaySession, scenarios, sessionSteps, ticks } from "./session-replay"
 
 /**
  * Compares the same session drawn two ways, side by side. On its own it shows this build's current timeline beside its
  * New timeline, which is the page to share with the team: `?id=timeline-compare--compare`. With `?base=` set to another
- * checkout's Lab server it compares that build with this one instead, such as dev with the New timeline off.
+ * checkout's Lab server it compares that build with this one instead. For cross-origin comparisons, set
+ * VITE_TIMELINE_COMPARE_PEER on each build to the other Lab's URL before starting the servers.
  *
  * Every control drives both sides, so the only difference between them is the timeline. The controls live in the
  * address, so a link opens on the same session, setting and step.
@@ -92,10 +94,8 @@ export const Compare = {
   }) => {
     const query = new URLSearchParams(location.search)
     // Without another build to compare, the page compares this build's two timelines.
-    const other = query.get("base")
-    // This build's own page, wherever it is hosted, and the other build's Lab server.
-    const self = location.href.split("?")[0]!
-    const base = other ? `${other.replace(/\/$/, "")}/` : self
+    const other = comparePage(query.get("base"), import.meta.env.VITE_TIMELINE_COMPARE_PEER)
+    const origin = (side: Side) => (side === "base" && other ? other.origin : location.origin)
     const baseLabel = query.get("baseLabel") ?? (other ? "base" : "Current timeline")
     const headLabel = query.get("headLabel") ?? (other ? "head" : "New timeline")
     const number = (key: string) => (query.has(key) ? Number(query.get(key)) : undefined)
@@ -246,7 +246,7 @@ export const Compare = {
           hint: blocking(),
           hintDelay: next(side) ? 300 : 0,
         },
-        "*",
+        origin(side),
       )
 
     createEffect(() => {
@@ -263,16 +263,17 @@ export const Compare = {
             ? "head"
             : undefined
 
-      if (!side) return
+      if (!side || event.origin !== origin(side)) return
 
       if (event.data?.type === "timeline-compare:ready") return send(side)
 
       if (event.data?.type !== "timeline-compare:scroll") return
+      const target = side === "base" ? "head" : "base"
       frames
-        .get(side === "base" ? "head" : "base")
+        .get(target)
         ?.contentWindow?.postMessage(
           { type: "timeline-compare:scroll-to", anchor: event.data.anchor, offset: event.data.offset },
-          "*",
+          origin(target),
         )
     }
 
@@ -290,15 +291,18 @@ export const Compare = {
       onCleanup(() => clearInterval(timer))
     })
 
-    const src = (page: string) => `${page}?id=timeline-compare-renderer--renderer&globals=theme:${state.theme}`
+    const src = (side: Side) => {
+      const params = new URLSearchParams({ id: "timeline-compare-renderer--renderer", globals: `theme:${state.theme}` })
+      return side === "base" && other ? new URL(`?${params}`, other).href : `?${params}`
+    }
 
-    const frame = (side: Side, origin: string, style?: JSX.CSSProperties) => (
+    const frame = (side: Side, style?: JSX.CSSProperties) => (
       <Show when={state.theme} keyed>
         {(_) => (
           <iframe
             ref={(element) => frames.set(side, element)}
             title={side === "base" ? baseLabel : headLabel}
-            src={src(origin)}
+            src={src(side)}
             class="absolute inset-0 h-full w-full border-0"
             style={style}
           />
@@ -409,10 +413,9 @@ export const Compare = {
           when={state.view === "side"}
           fallback={
             <div class="relative min-h-0 flex-1">
-              {frame("base", base)}
+              {frame("base")}
               {frame(
                 "head",
-                self,
                 state.view === "swipe" ? { "clip-path": `inset(0 0 0 ${state.mix}%)` } : { opacity: state.mix / 100 },
               )}
               <Show when={state.view === "swipe"}>
@@ -428,20 +431,13 @@ export const Compare = {
           }
         >
           <div class="grid min-h-0 flex-1 grid-cols-2 divide-x divide-v2-border-border-base">
-            <For
-              each={
-                [
-                  ["base", base],
-                  ["head", self],
-                ] as const
-              }
-            >
-              {([side, address]) => (
+            <For each={["base", "head"] as const}>
+              {(side) => (
                 <div class="flex min-h-0 flex-col">
                   <div class="border-b border-v2-border-border-base px-4 py-1.5 text-12-medium text-v2-text-text-muted">
                     {side === "base" ? baseLabel : headLabel}
                   </div>
-                  <div class="relative min-h-0 flex-1">{frame(side, address)}</div>
+                  <div class="relative min-h-0 flex-1">{frame(side)}</div>
                 </div>
               )}
             </For>
