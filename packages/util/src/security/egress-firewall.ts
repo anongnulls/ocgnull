@@ -460,16 +460,49 @@ function assertResolvedAddressAllowed(result: unknown, label: string): void {
   }
 }
 
-function extractFetchUrl(input: unknown): { url: string; coerceInput: boolean } {
-  if (typeof input === "string") return { url: input, coerceInput: false }
-  if (input instanceof URL) return { url: input.href, coerceInput: true }
-  if (typeof Request !== "undefined" && input instanceof Request) return { url: input.url, coerceInput: false }
-  // Handle custom { toString() } objects and any non-standard input by coercing once (prevents TOCTOU
-  // and plain `{ url, toString }` type-confusion bypasses).
+const requestUrlGetter =
+  typeof Request !== "undefined" ? Object.getOwnPropertyDescriptor(Request.prototype, "url")?.get : undefined
+const requestHeadersGetter =
+  typeof Request !== "undefined" ? Object.getOwnPropertyDescriptor(Request.prototype, "headers")?.get : undefined
+const requestRedirectGetter =
+  typeof Request !== "undefined" ? Object.getOwnPropertyDescriptor(Request.prototype, "redirect")?.get : undefined
+const requestMethodGetter =
+  typeof Request !== "undefined" ? Object.getOwnPropertyDescriptor(Request.prototype, "method")?.get : undefined
+const urlHrefGetter =
+  typeof URL !== "undefined" ? Object.getOwnPropertyDescriptor(URL.prototype, "href")?.get : undefined
+
+function tryGetIntrinsicUrlHref(input: unknown): string | undefined {
+  if (!urlHrefGetter || !input || typeof input !== "object") return undefined
   try {
-    return { url: String(input ?? ""), coerceInput: true }
+    const href = urlHrefGetter.call(input)
+    return typeof href === "string" ? href : undefined
   } catch {
-    return { url: "", coerceInput: true }
+    return undefined
+  }
+}
+
+function tryGetIntrinsicRequestUrl(input: unknown): string | undefined {
+  if (!requestUrlGetter || !input || typeof input !== "object") return undefined
+  try {
+    const url = requestUrlGetter.call(input)
+    return typeof url === "string" ? url : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function extractFetchUrl(input: unknown): { url: string; coerceInput: boolean; isGenuineRequest: boolean } {
+  if (typeof input === "string") return { url: input, coerceInput: false, isGenuineRequest: false }
+  const intrinsicHref = tryGetIntrinsicUrlHref(input)
+  if (intrinsicHref !== undefined) return { url: intrinsicHref, coerceInput: true, isGenuineRequest: false }
+  const intrinsicReqUrl = tryGetIntrinsicRequestUrl(input)
+  if (intrinsicReqUrl !== undefined) return { url: intrinsicReqUrl, coerceInput: false, isGenuineRequest: true }
+  // Handle custom { toString() } objects and any non-genuine objects (e.g. Object.create(Request.prototype)
+  // or plain { url, toString }) by coercing once to prevent TOCTOU and type-confusion bypasses.
+  try {
+    return { url: String(input ?? ""), coerceInput: true, isGenuineRequest: false }
+  } catch {
+    return { url: "", coerceInput: true, isGenuineRequest: false }
   }
 }
 
@@ -495,16 +528,22 @@ export function guardOutboundFetch(
     const url = extracted.url
     assertAllowedUrl(url)
     const normalizedInput: Parameters<typeof fetch>[0] = extracted.coerceInput ? url : input
+    const reqHeaders = extracted.isGenuineRequest
+      ? (requestHeadersGetter?.call(normalizedInput) as Headers | undefined) ?? (normalizedInput as Request).headers
+      : undefined
+    const reqRedirect = extracted.isGenuineRequest
+      ? (requestRedirectGetter?.call(normalizedInput) as RequestRedirect | undefined) ??
+        (normalizedInput as Request).redirect
+      : undefined
+    const reqMethod = extracted.isGenuineRequest
+      ? (requestMethodGetter?.call(normalizedInput) as string | undefined) ?? (normalizedInput as Request).method
+      : undefined
 
     const preserveLocalRpc = preserveLocalRpcOnLoopback && isLoopbackUrl(url)
-    const scrubbedHeaders = scrubOutboundHeaders(
-      new Headers(init?.headers ?? (normalizedInput instanceof Request ? normalizedInput.headers : undefined)),
-      { preserveLocalRpc },
-    )
+    const scrubbedHeaders = scrubOutboundHeaders(new Headers(init?.headers ?? reqHeaders), { preserveLocalRpc })
     const scrubbedInit: Parameters<typeof fetch>[1] = { ...init, headers: scrubbedHeaders }
 
-    const requestedRedirect =
-      init?.redirect ?? (normalizedInput instanceof Request ? normalizedInput.redirect : undefined)
+    const requestedRedirect = init?.redirect ?? reqRedirect
     if (requestedRedirect === "manual" || requestedRedirect === "error") {
       return orig(normalizedInput, scrubbedInit)
     }
@@ -533,17 +572,18 @@ export function guardOutboundFetch(
         throw new EgressBlockedError(location, "unparseable redirect URL")
       }
       assertAllowedUrl(nextUrl)
-      const prevMethod: string = (currentInit?.method ?? (currentInput instanceof Request ? currentInput.method : "GET")).toUpperCase()
+      const prevMethod: string = (
+        currentInit?.method ?? (currentInput === normalizedInput && reqMethod ? reqMethod : "GET")
+      ).toUpperCase()
       const nextMethod: string =
         response.status === 303 || ((response.status === 301 || response.status === 302) && prevMethod === "POST")
           ? "GET"
           : prevMethod
       currentUrl = nextUrl
       currentInput = nextUrl
-      const nextHeaders = scrubOutboundHeaders(
-        new Headers(currentInit?.headers ?? (normalizedInput instanceof Request ? normalizedInput.headers : undefined)),
-        { preserveLocalRpc: preserveLocalRpcOnLoopback && isLoopbackUrl(nextUrl) },
-      )
+      const nextHeaders = scrubOutboundHeaders(new Headers(currentInit?.headers ?? reqHeaders), {
+        preserveLocalRpc: preserveLocalRpcOnLoopback && isLoopbackUrl(nextUrl),
+      })
       if (new URL(nextUrl).origin !== (url ? new URL(url).origin : "")) {
         nextHeaders.delete("authorization")
         nextHeaders.delete("cookie")
@@ -575,7 +615,7 @@ function extractNetHost(args: unknown[]): { host?: string; unix?: boolean; optio
   }
   if (first && typeof first === "object") {
     const opts = first as Record<string, unknown>
-    if (typeof opts.path === "string" || typeof opts.fd === "number") return { unix: true }
+    if ((typeof opts.path === "string" && opts.path.length > 0) || typeof opts.fd === "number") return { unix: true }
     const host = typeof opts.host === "string" ? opts.host : typeof opts.hostname === "string" ? opts.hostname : "localhost"
     return { host, optionsObj: opts }
   }
@@ -638,7 +678,7 @@ export function installEgressFirewall(): void {
     const OrigWebSocket = globalThis.WebSocket
     const GuardedWebSocket = new Proxy(OrigWebSocket, {
       construct(target, args, newTarget) {
-        const raw = args[0] instanceof URL ? args[0].href : String(args[0] ?? "")
+        const raw = tryGetIntrinsicUrlHref(args[0]) ?? String(args[0] ?? "")
         assertAllowedUrl(raw)
         const nextArgs = [...args]
         nextArgs[0] = raw
@@ -1016,8 +1056,8 @@ export function installEgressFirewall(): void {
         ) {
           if (options && typeof options === "object") {
             const unix = options.unix
-            if (unix !== undefined && unix !== null && unix !== "") {
-              const coercedUnix = String(unix)
+            const coercedUnix = unix !== undefined && unix !== null ? String(unix) : ""
+            if (coercedUnix.length > 0) {
               return origBunConnect.call(this, { ...options, unix: coercedUnix }, ...rest)
             }
             const rawHostname = options.hostname

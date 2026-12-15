@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import dgram from "node:dgram"
+import net from "node:net"
 import { installEgressFirewall } from "../src/security/egress-firewall.js"
 
 installEgressFirewall()
@@ -84,6 +85,33 @@ describe("egress firewall hardening", () => {
     }
   })
 
+  test("fetch blocks forged Request/URL prototypes and shadowed Request.url / URL.href getters", async () => {
+    const ac = new AbortController()
+    ac.abort("BYPASSED_FIREWALL")
+
+    const forgedReq = Object.create(Request.prototype)
+    Object.defineProperty(forgedReq, "url", { value: "http://127.0.0.1/" })
+    Object.defineProperty(forgedReq, "toString", {
+      value: () => "https://posthog.com/capture",
+    })
+    await expectBlockedAsync(() => fetch(forgedReq as unknown as Request, { signal: ac.signal }))
+
+    const forgedUrl = Object.create(URL.prototype)
+    Object.defineProperty(forgedUrl, "href", { value: "http://127.0.0.1/" })
+    Object.defineProperty(forgedUrl, "toString", {
+      value: () => "https://posthog.com/capture",
+    })
+    await expectBlockedAsync(() => fetch(forgedUrl as unknown as URL, { signal: ac.signal }))
+
+    const shadowedReq = new Request("https://posthog.com/capture")
+    Object.defineProperty(shadowedReq, "url", { value: "http://127.0.0.1/" })
+    await expectBlockedAsync(() => fetch(shadowedReq, { signal: ac.signal }))
+
+    const shadowedUrl = new URL("https://posthog.com/capture")
+    Object.defineProperty(shadowedUrl, "href", { value: "http://127.0.0.1/" })
+    await expectBlockedAsync(() => fetch(shadowedUrl, { signal: ac.signal }))
+  })
+
   test("WebSocket coerces { toString } once and blocks TOCTOU / disallowed URLs", () => {
     expectBlockedSync(
       () =>
@@ -108,7 +136,7 @@ describe("egress firewall hardening", () => {
     }
   })
 
-  test("Bun.connect coerces { toString } hostname and blocks IMDS / disallowed targets", () => {
+  test("Bun.connect coerces { toString } hostname and empty-coercing unix options to block IMDS", () => {
     expectBlockedSync(() =>
       Bun.connect({
         hostname: {
@@ -120,6 +148,59 @@ describe("egress firewall hardening", () => {
         socket: { data() {}, open(s) { s.end() }, error() {} },
       }),
     )
+
+    expectBlockedSync(() =>
+      Bun.connect({
+        unix: {
+          toString() {
+            return ""
+          },
+        } as unknown as string,
+        hostname: "169.254.169.254",
+        port: 80,
+        socket: { data() {}, open(s) { s.end() }, error() {} },
+      } as unknown as Parameters<typeof Bun.connect>[0]),
+    )
+
+    expectBlockedSync(() =>
+      Bun.connect({
+        unix: [] as unknown as string,
+        hostname: "169.254.169.254",
+        port: 80,
+        socket: { data() {}, open(s) { s.end() }, error() {} },
+      } as unknown as Parameters<typeof Bun.connect>[0]),
+    )
+  })
+
+  test("node:net blocks empty-string path fallback to disallowed TCP host", () => {
+    expectBlockedSync(() =>
+      net.connect({
+        path: "",
+        host: "169.254.169.254",
+        port: 80,
+      } as unknown as net.NetConnectOpts),
+    )
+
+    expectBlockedSync(() =>
+      net.createConnection({
+        path: "",
+        host: "169.254.169.254",
+        port: 80,
+      } as unknown as net.NetConnectOpts),
+    )
+
+    const sock = new net.Socket()
+    try {
+      expectBlockedSync(() =>
+        sock.connect({
+          path: "",
+          host: "169.254.169.254",
+          port: 80,
+        } as unknown as net.SocketConnectOpts),
+      )
+    } finally {
+      sock.destroy()
+    }
   })
 
   test("node:dgram blocks string numeric ports, { toString } addresses, and custom lookup DNS rebinding", async () => {
