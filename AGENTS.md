@@ -2,7 +2,7 @@
 
 ## Build and verify
 
-Prerequisites: Git, Bash, `just` 1.59.0, Bun 1.4.4, Node.js 22.19.0+, Python 3, ripgrep (`rg`).
+Prerequisites: Git, Bash, `just` 1.59.0, Bun 1.4.5, Node.js 22.24.0 or a patched 24.x/26.x release, Python 3, ripgrep (`rg`).
 macOS 14+ requires Xcode Command Line Tools and `sandbox-exec`.
 Linux verification requires GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), and user/network namespaces.
 

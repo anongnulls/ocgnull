@@ -14,7 +14,7 @@ Before building, [verify the baseline tag and current commit](SECURITY.md#verify
 
 Requires a local macOS or Linux build toolchain:
 
-- Git, Bash, `just` 1.59.0, Bun 1.4.4, Node.js 22.19.0+, Python 3, and ripgrep (`rg`).
+- Git, Bash, `just` 1.59.0, Bun 1.4.5, Node.js 22.24.0 or a patched 24.x/26.x release, Python 3, and ripgrep (`rg`).
 - macOS 14+ with Xcode Command Line Tools and `sandbox-exec`.
 - On Linux: GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), and user/network namespace support for `just test-egress`.
 

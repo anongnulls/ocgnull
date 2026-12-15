@@ -24,7 +24,7 @@ Because the compiled executable is self-contained, neither `bun` nor `node` need
 
 ## Remote build prerequisites
 
-- **Linux and macOS:** Git, Bash, `just` 1.59.0, Bun 1.4.4, Node.js 22.19.0+, Python 3, and ripgrep (`rg`).
+- **Linux and macOS:** Git, Bash, `just` 1.59.0, Bun 1.4.5, Node.js 22.24.0 or a patched 24.x/26.x release, Python 3, and ripgrep (`rg`).
 - **Linux:** Install `unzip` on Debian or Ubuntu. Running `just check` also requires GCC, `iproute2`, `util-linux`, `strace`, and unprivileged user/network namespaces.
 - **macOS:** macOS 14+, Xcode Command Line Tools, and `sandbox-exec`.
 

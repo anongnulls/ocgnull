@@ -7,7 +7,7 @@
   "baselineTag": "ocgnull-baseline",
   "baselineCommit": "96dd994c395f0114bf8bc1509f845e81d6ccb494",
   "historyMode": "scrubbed-baseline",
-  "stack": "TypeScript / Bun 1.4.4 + Effect 4 Server + OpenTUI + SolidJS Web UI",
+  "stack": "TypeScript / Bun 1.4.5 + Effect 4 Server + OpenTUI + SolidJS Web UI",
   "distributionPolicy": "source-only",
   "tagFormat": "v<upstream>-ocgnull.<n>",
   "refPolicy": {

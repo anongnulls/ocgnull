@@ -26,7 +26,7 @@
         "headers": {
           "content-type": "application/json"
         },
-        "body": "{\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":[{\"image\":\"https://dashscope-f4de.oss-accelerate.aliyuncs.com/7d/1b/20261023/885e41f3/36ed2398-cde9-467b-bb52-29a2bf5afafd.png?Expires=1793347499&OSSAccessKeyId=LTAI5tRcsWJEymQaTsKbKqGf&Signature=wu0WexYqYBN15UXBRy8Qq2SyNiM%3D\"}],\"role\":\"assistant\"}}]},\"usage\":{\"height\":512,\"image_count\":1,\"width\":512},\"request_id\":\"7124c099-ccf7-96fa-ab5d-099477b7666e\"}"
+        "body": "{\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":[{\"image\":\"https://images.example.invalid/output-1.png\"}],\"role\":\"assistant\"}}]},\"usage\":{\"height\":512,\"image_count\":1,\"width\":512},\"request_id\":\"7124c099-ccf7-96fa-ab5d-099477b7666e\"}"
       }
     }
   ]

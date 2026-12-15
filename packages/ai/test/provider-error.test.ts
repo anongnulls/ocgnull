@@ -346,7 +346,7 @@ describe("provider error classification", () => {
   })
 
   test("classifies NewAPI word-filter rejections reported as HTTP 500", () => {
-    const message = "Internal server error. Please try again later. (request id: 2026120116251656541766aDkhDqmh)"
+    const message = "Internal server error. Please try again later. (request id: fixture-request)"
     const newapi = {
       error: { message, type: "api_error", param: "", code: "sensitive_words_detected" },
       id: 33712,

@@ -42,9 +42,9 @@
     "@effect/platform-node-shared": "catalog:",
     "cross-spawn": "catalog:",
     "effect": "catalog:",
-    "glob": "13.0.5",
+    "glob": "14.0.9",
     "mime-types": "3.0.2",
-    "minimatch": "10.2.5",
+    "minimatch": "11.0.12",
     "npm-package-arg": "13.0.2",
     "open": "11.0.4"
   },

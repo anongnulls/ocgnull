@@ -6,13 +6,13 @@ The build produces a single standalone Bun executable bundling the OpenTUI termi
 
 ## 1. Prerequisites
 
-Install the toolchain below before cloning the repository.
+Install the toolchain below before cloning the repository. The CLI and macOS app embed the Bun runtime. After a [Bun security update](https://bun.com/blog/bun-v1.4.5), rerun `just install` and replace any installed copies with the newly built versions.
 
 ### All platforms
 - Git and Bash
 - `just` **1.59.0**
-- Bun **1.4.4**
-- Node.js **22.19.0** or later
+- Bun **1.4.5**
+- Node.js **22.24.0** (CI), **24.24.0**, or **26.15.0**. Use these versions or newer security patches on the same release line.
 - Python 3
 - ripgrep (`rg`) on `PATH` (builds pass `--skip-ripgrep` and never download binaries)
 - Network access during `just install` for `bun install --frozen-lockfile --ignore-scripts`
@@ -154,7 +154,7 @@ OCGNULL_APP_INSTALL_DIR="$OCGNULL_APP_INSTALL_DIR" node scripts/build-macos-app.
 ## 7. Troubleshooting
 
 - **`Missing workspace dependencies. Run 'just install' first.`:** `just build` expects `packages/app/node_modules/.bin/vite`. Run `just install` first on a fresh clone.
-- **Bun version mismatch:** `packageManager` is pinned to `bun@1.4.4`. Confirm `bun --version` prints `1.4.4`.
+- **Bun version mismatch:** `packageManager` is pinned to `bun@1.4.5`. Confirm `bun --version` prints `1.4.5`.
 - **`Refusing to overwrite ...` during `just install`:** `OCGNULL_BIN_DIR` and `OCGNULL_APP_INSTALL_DIR` refuse to clobber existing targets. Remove the old symlink or `.app` bundle first, or pick an unused directory.
 - **Missing `rg` at runtime:** `just build` passes `--skip-ripgrep` so no binary is downloaded during compilation. Install `ripgrep` through your system package manager so `rg` is available on `PATH`.
 - **`just test-egress` fails on Linux with user-namespace errors:** `just test-egress` sets `OCGNULL_REQUIRE_OS_SANDBOX=1` and uses `unshare -Urn`, `iproute2`, and `strace`. On Linux environments that disallow unprivileged user namespaces, retry with `OCGNULL_ALLOW_SUDO_NETNS=1 just test-egress` if `sudo` network namespaces are permitted.
