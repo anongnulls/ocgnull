@@ -1,0 +1,52 @@
+ocgnull
+Copyright (c) 2025 opencode
+Copyright (c) 2026 ocgnull contributors
+
+This software is an independent MIT-licensed fork of anomalyco/opencode
+(https://github.com/anomalyco/opencode). It is not affiliated with, endorsed
+by, or sponsored by Anomaly Innovations, Inc. or any third-party AI provider.
+
+NON-REDISTRIBUTABLE LOCAL BUILD NOTICE
+======================================
+`ocgnull` is distributed strictly as source code. No official prebuilt
+binaries, installers, npm packages, PyPI packages, crates.io packages, or
+Homebrew formulas are distributed.
+
+1. `@anthropic-ai/claude-agent-sdk` (Local Source Builds Only):
+   Local builds install the unmodified official `@anthropic-ai/claude-agent-sdk`
+   package from npm under Anthropic's Commercial Terms of Service (with bundled
+   platform binary optional dependencies replaced by the empty stub
+   `vendor/external-client`, and the package externalized from compiled JS/Bun
+   bundles in `packages/cli/script/build.ts`). Do NOT redistribute compiled
+   local builds or bundled `node_modules` containing Anthropic SDK files.
+
+2. `@opentui/core-*` / Embedded Decode-Only FFmpeg 9.0.2 (LGPL-2.1-or-later):
+   The prebuilt `@opentui/core-*` native platform libraries statically link an
+   unmodified, decode-only build of FFmpeg 9.0.2 (MOV/MP4 demuxing, H.264 video
+   decoding, AAC audio decoding; GPL and nonfree components disabled) under
+   LGPL-2.1-or-later. Source code and relinking instructions are provided via
+   OpenTUI (https://github.com/anomalyco/opentui, tag `v0.9.13`) and the
+   bundled `licenses/FFMPEG-SOURCE.md` and `licenses/LICENSE-FFMPEG` notices.
+   H.264/AVC and AAC decoding may be covered by third-party patents in certain
+   jurisdictions; local builds are strictly for personal use and are NOT
+   licensed for redistribution.
+
+THIRD-PARTY NOTICES & OAUTH CREDENTIALS
+=======================================
+- Bundled local fonts include OpenMono (SIL OFL 1.1), Inter (SIL OFL 1.1),
+  JetBrains Mono Nerd Font Mono (SIL OFL 1.1), Nerd Fonts icon attributions
+  (MIT, CC BY 4.0, Apache-2.0, SIL OFL 1.1 including Reserved Font Name
+  `Pomicons`, The Unlicense), and BetterOffice preview fonts (Apache-2.0 and
+  SIL OFL 1.1, including `betteroffice-notice.txt` under Apache-2.0 §4(d)).
+  See `THIRD_PARTY_LICENSES.txt` and `licenses/` for full attributions and
+  license texts.
+- Apache-2.0 §4(b)/(d) notices: local `patches/` modify Apache-2.0 packages
+  `@ai-sdk/openai-compatible@2.0.41`, `@modelcontextprotocol/client@2.4.0`,
+  `@pierre/trees@1.0.0-beta.6`, `@silvia-odwyer/photon-node@0.3.4`, and
+  `gcp-metadata@8.1.2`. `@pierre/trees` (`NOTICE.md`) includes code derived
+  from `@headless-tree/core` (MIT License, Copyright (c) 2023 Lukas Bach).
+  See `THIRD_PARTY_LICENSES.txt` for details.
+- Upstream-registered OAuth client credentials are not reused or distributed
+  with `ocgnull`. Optional public first-party CLI subscription clients are
+  overridable via `OCGNULL_*_OAUTH_CLIENT_ID` environment variables and remain
+  subject to the respective provider's Terms of Service.

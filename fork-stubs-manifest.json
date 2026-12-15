@@ -1,0 +1,611 @@
+{
+  "version": 1,
+  "description": "Protected security modules, isolated-profile stubs, monochrome theme assets, and build scripts restored automatically during `just sync-upstream`.",
+  "protectedStubs": [
+    "AGENTS.md",
+    "packages/sentry-noop/package.json",
+    "packages/sentry-noop/src/index.ts",
+    "packages/util/src/security/egress-firewall.ts",
+    "packages/util/src/effect/app-node-platform.ts",
+    "packages/util/src/global-roots.ts",
+    "packages/util/src/global.ts",
+    "packages/util/src/observability.ts",
+    "packages/util/src/npm.ts",
+    "packages/util/src/npm-config.ts",
+    "packages/util/src/session-turn.ts",
+    "packages/cli/src/index.ts",
+    "packages/cli/src/photon-worker.ts",
+    "packages/cli/src/claude-folder-worker.ts",
+    "packages/cli/src/server-process.ts",
+    "packages/cli/src/commands/commands.ts",
+    "packages/cli/src/commands/handlers/upgrade.ts",
+    "packages/cli/src/commands/handlers/uninstall.ts",
+    "packages/cli/src/commands/handlers/pair.ts",
+    "packages/cli/src/commands/handlers/plugin/add.ts",
+    "packages/cli/src/ui/integration-picker.ts",
+    "packages/cli/src/services/updater.ts",
+    "packages/cli/src/services/remote-tunnel.ts",
+    "packages/cli/src/services/web-ui.ts",
+    "packages/cli/script/build.ts",
+    "packages/cli/script/ripgrep.ts",
+    "packages/script/src/index.ts",
+    "packages/core/script/models-snapshot.ts",
+    "packages/core/src/app.ts",
+    "packages/core/src/models-dev.ts",
+    "packages/core/src/effect/app-node-platform.ts",
+    "packages/core/src/session/model-request.ts",
+    "packages/core/src/generate.ts",
+    "packages/core/src/ripgrep/binary.ts",
+    "packages/core/src/machine/iroh-binding.ts",
+    "packages/core/src/wellknown.ts",
+    "packages/core/src/console-access.ts",
+    "packages/core/src/mcp/oauth.ts",
+    "packages/core/src/push/sender.ts",
+    "packages/core/src/usage-limits.ts",
+    "packages/core/src/config/discovery.ts",
+    "packages/core/src/config/host.bun.ts",
+    "packages/core/src/config/plugin/source.ts",
+    "packages/core/src/config/plugin/instruction.ts",
+    "packages/core/src/config/plugin/skill.ts",
+    "packages/core/src/skill/discovery.ts",
+    "packages/core/src/experimental/browser-tunnel.ts",
+    "packages/core/src/plugin/internal.ts",
+    "packages/core/src/plugin/home-memory.ts",
+    "packages/core/src/plugin/plan.ts",
+    "packages/core/src/plugin/provider/refresh.ts",
+    "packages/core/src/plugin/provider/opencode.ts",
+    "packages/core/src/plugin/provider/opencode-artifacts.ts",
+    "packages/core/src/plugin/provider/opencode-watches.ts",
+    "packages/core/src/plugin/provider/attribution.ts",
+    "packages/core/src/plugin/provider/openrouter.ts",
+    "packages/core/src/plugin/provider/gitlab.ts",
+    "packages/core/src/plugin/provider/azure.ts",
+    "packages/core/src/plugin/provider/google-ai-plan.ts",
+    "packages/core/src/plugin/provider/local.ts",
+    "packages/core/src/plugin/provider/claude-agent/index.ts",
+    "packages/core/src/plugin/provider/amazon-bedrock.ts",
+    "packages/core/src/plugin/provider/google-vertex.ts",
+    "packages/core/src/plugin/websearch/index.ts",
+    "packages/core/src/plugin/websearch/exa.ts",
+    "packages/core/src/plugin/websearch/firecrawl.ts",
+    "packages/core/src/plugin/websearch/parallel.ts",
+    "packages/core/src/plugin/websearch/tavily.ts",
+    "packages/core/src/plugin/websearch/tinyfish.ts",
+    "packages/core/src/tool/plugin/webfetch.ts",
+    "packages/core/src/tool/plugin/image-generate.ts",
+    "packages/client/src/service-probe.ts",
+    "packages/nav-menus/src/index.ts",
+    "packages/server/src/cors.ts",
+    "packages/server/src/routes.ts",
+    "packages/tui/src/parsers-config.ts",
+    "packages/tui/src/editor.ts",
+    "packages/tui/src/app.tsx",
+    "packages/tui/src/attention.ts",
+    "packages/tui/src/config/index.tsx",
+    "packages/tui/src/context/theme.tsx",
+    "packages/tui/src/component/dialog-config.tsx",
+    "packages/tui/src/component/prompt/index.tsx",
+    "packages/tui/src/ui/dialog-select.tsx",
+    "packages/tui/src/util/renderer.ts",
+    "packages/tui/src/util/terminal-canvas.ts",
+    "packages/tui/src/mini/runtime.lifecycle.ts",
+    "packages/tui/src/routes/session/index.tsx",
+    "packages/tui/src/routes/session/permission.tsx",
+    "packages/tui/src/util/config-directories.ts",
+    "packages/tui/src/theme/index.ts",
+    "packages/tui/src/theme/assets/opencode.json",
+    "packages/tui/src/theme/assets/v2/ocgnull.json",
+    "packages/tui/src/theme/assets/v2/opencode.json",
+    "packages/tui/src/theme/assets/v2/opencode-classic.json",
+    "packages/tui/src/ui/spinner.ts",
+    "packages/tui/src/component/error-component.tsx",
+    "packages/tui/src/util/usage-limits.ts",
+    "packages/schema/src/go-refusal.ts",
+    "packages/ai/src/providers/opencode.ts",
+    "packages/ai/script/catalog.ts",
+    "packages/ai/script/recording-cost-report.ts",
+    "packages/gui-plugins/src/main.ts",
+    "packages/gui-plugins/src/renderer.ts",
+    "packages/gui-plugins/src/terminal/terminal.tsx",
+    "packages/gui-plugins/src/microsoft-office/document.tsx",
+    "packages/session-ui/src/components/markdown.tsx",
+    "packages/session-ui/src/components/line-comment-styles.ts",
+    "packages/ui/vite.config.ts",
+    "packages/ui/src/theme/themes/oc-2.json",
+    "packages/ui/src/theme/swatch.ts",
+    "packages/ui/src/styles/colors.css",
+    "packages/ui/src/styles/theme.css",
+    "packages/ui/src/styles/tokens/colors.css",
+    "packages/ui/src/styles/tokens/theme.css",
+    "packages/ui/src/styles/file-tree.css",
+    "packages/ui/src/styles/tailwind/index.css",
+    "packages/ui/src/data-display/project-avatar/project-avatar.tsx",
+    "packages/app/index.html",
+    "packages/app/public/oc-theme-preload.js",
+    "packages/app/vite.config.ts",
+    "packages/app/vite.icons.ts",
+    "packages/app/src/app.tsx",
+    "packages/app/src/entry.tsx",
+    "packages/app/src/index.css",
+    "packages/app/src/runtime/platform/web.ts",
+    "packages/app/src/settings/about/contributors.ts",
+    "packages/app/src/shell/errors/error.tsx",
+    "packages/app/src/shell/titlebar/titlebar.tsx",
+    "packages/app/src/shell/titlebar/windows-menu.tsx",
+    "packages/app/src/shell/commands/desktop-menu.ts",
+    "packages/app/src/home/projects/controller.tsx",
+    "packages/app/src/providers/connect/dialog.tsx",
+    "packages/app/src/settings/providers/console-extensions.ts",
+    "packages/app/src/settings/general/general.tsx",
+    "packages/app/src/settings/model.tsx",
+    "packages/app/src/shell/shell.tsx",
+    "packages/app/src/composer/editor/editor.css",
+    "packages/app/src/new-session/view.tsx",
+    "packages/app/src/session/composer/go-limit-tray.tsx",
+    "README.md",
+    "PRIVACY_AUDIT.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE",
+    "NOTICE",
+    "Justfile",
+    "gnull-contract.json",
+    "fork-stubs-manifest.json",
+    "strip-manifest.json",
+    "scripts/audit-privacy.mjs",
+    "scripts/test-egress.mjs",
+    "scripts/sync-upstream.mjs",
+    "packages/ui/src/theme/themes/studio.json",
+    "scripts/build-macos-app.mjs",
+    "scripts/audit-colors.mjs",
+    "scripts/audit-repository.mjs",
+    "scripts/sync-upstream.test.mjs",
+    "scripts/audit-repository.test.mjs",
+    "packages/util/src/database-path.ts",
+    "packages/cli/src/database-path.ts",
+    "packages/util/src/tool-network.ts",
+    "packages/server/src/desktop-handoff.ts",
+    "packages/server/src/process-backend.ts",
+    "packages/cli/src/services/server-bootstrap.ts",
+    "packages/core/test/oauth-page.test.ts",
+    "packages/app/src/tips/queue.ts",
+    "packages/app/src/tips/queue.test.ts",
+    "packages/app/test-browser/browser-links.test.ts",
+    "packages/app/component-testing",
+    "packages/core/src/tool/aliases.ts",
+    "packages/util/src/effect/outbound-headers.ts",
+    "packages/util/src/effect/tool-network.ts",
+    "packages/util/test/tool-network.test.ts",
+    "packages/session-ui/src/timeline/turn-network.tsx",
+    "packages/session-ui/src/timeline-next/turn-network.test.ts",
+    "packages/tui/src/parser-assets.d.ts",
+    "packages/core/test/plugin/provider/claude-agent/claude/profiles.test.ts",
+    "packages/core/src/plugin/provider/claude-agent/claude/io.ts",
+    "packages/tui/test/os-appearance.test.ts",
+    "packages/core/src/plugin/skill/report.md",
+    "packages/core/src/plugin/skill.ts",
+    "macos/main.m",
+    "packages/tui/test/cli/tui/dialog-select.test.tsx",
+    "packages/tui/test/mini/footer.view.test.tsx",
+    "packages/tui/test/mini/scrollback.surface.test.ts",
+    "packages/app/src/disabled-contrast.test.ts",
+    "packages/cli/src/commands/handlers/default.ts",
+    "packages/cli/test/update-preflight.test.tsx",
+    "packages/tui/package.json",
+    "packages/tui/test/ansi-monochrome.test.ts",
+    "packages/tui/test/app-lifecycle.test.tsx",
+    "packages/tui/test/util/presentation.test.ts",
+    "scripts/audit-locales.mjs",
+    "docs/INSTALL.md",
+    "docs/SSH.md",
+    "scripts/runtime_fixture.py",
+    "scripts/test_runtime_fixture.py",
+    "packages/core/src/filesystem/linux-watch.ts",
+    "packages/core/test/filesystem/linux-watch.test.ts",
+    "macos/resources/ocgnull.icon",
+    "macos/resources/ocgnull.svg",
+    "packages/app/manifest.json",
+    "packages/ui/src/components/favicon.tsx",
+    "packages/ui/src/assets/favicon",
+    "packages/util/src/isolation.ts",
+    "packages/util/src/global-roots.workerd.ts",
+    "packages/ai/src/protocols/utils/ambient-auth.ts",
+    "packages/ai/src/protocols/utils/bedrock-auth.ts",
+    "packages/ai/src/protocols/utils/google-adc.ts",
+    "packages/ai/src/providers/google-vertex.ts",
+    "packages/core/src/integration.ts",
+    "packages/core/src/model-resolver.ts",
+    "packages/core/src/mcp/stdio.ts",
+    "packages/core/src/persistent-pty/index.ts",
+    "packages/core/src/persistent-pty/daemon.ts",
+    "packages/core/src/plugin/provider/claude-agent/claude/query-options.ts",
+    "packages/core/src/plugin/provider/claude-agent/aisdk.ts",
+    "packages/core/src/plugin/provider/claude-agent/integration.ts",
+    "packages/core/src/plugin/provider/snowflake-cortex.ts",
+    "packages/core/src/plugin/provider/sap-ai-core.ts",
+    "packages/core/src/plugin/provider/modal.ts",
+    "packages/core/src/plugin/provider/kong.ts",
+    "packages/core/src/plugin/provider/litellm.ts",
+    "packages/core/src/plugin/provider/portkey.ts",
+    "packages/core/src/plugin/provider/cloudflare-ai-gateway.ts",
+    "packages/core/src/plugin/provider/cloudflare-workers-ai.ts",
+    "packages/core/src/plugin/provider/databricks.ts",
+    "packages/core/src/plugin/websearch/provider.ts",
+    "packages/process-daemon/src/daemon/unix.rs",
+    "packages/core/test/isolation-sentinel.test.ts",
+    "packages/core/test/integration.test.ts",
+    "packages/util/test/global-roots.test.ts",
+    "THIRD_PARTY_LICENSES.txt",
+    "packages/app/src/assets/fonts/OpenMono-OFL.txt",
+    "packages/app/public/assets/Inter-OFL.txt",
+    "packages/ui/src/assets/fonts/Inter-OFL.txt",
+    "packages/ui/src/assets/fonts/JetBrainsMono-OFL.txt",
+    "packages/core/src/plugin/provider/claude-agent/claude/agent-sdk.ts",
+    "packages/core/src/plugin/provider/claude-agent/claude/agent-sdk.workerd.ts",
+    "packages/core/src/plugin/provider/claude-agent/claude/sdk.ts",
+    "packages/core/src/plugin/provider/chatgpt.ts",
+    "packages/core/src/plugin/provider/poe.ts",
+    "packages/core/src/plugin/provider/digitalocean.ts",
+    "packages/core/src/plugin/provider/github-copilot.ts",
+    "packages/core/src/plugin/provider/openai.ts",
+    "packages/core/src/plugin/provider/xai.ts",
+    "vendor/external-client/package.json",
+    "vendor/external-client/LICENSE",
+    "packages/ui/src/components/app-icon.tsx",
+    "packages/ui/src/assets/icons/app/finder.svg",
+    "packages/ui/src/assets/icons/app/terminal.svg",
+    "packages/ui/src/assets/icons/app/textmate.svg",
+    "packages/ui/src/assets/icons/app/warp.svg",
+    "packages/ui/src/assets/icons/app/xcode.svg",
+    "packages/app/src/shell/notifications/sound.ts",
+    "packages/app/src/settings/about/notices/notices.ts",
+    "packages/tui/src/audio.ts",
+    "packages/tui/src/attention-sounds.bun.ts",
+    "packages/tui/src/attention-sounds.node.ts",
+    "packages/cli/script/app-assets.ts",
+    "packages/util/src/isolated-macos-keychain.ts",
+    "packages/util/test/isolated-macos-keychain.test.ts",
+    "packages/core/src/plugin/provider/claude-agent/claude/probe.ts",
+    "packages/core/test/plugin/provider/claude-agent/claude/probe.test.ts",
+    "packages/core/test/plugin/provider/claude-agent/plugin.test.ts",
+    "packages/cli/src/commands/handlers/auth/login.ts",
+    "packages/cli/src/commands/handlers/auth/logout.ts",
+    "packages/cli/test/auth.test.ts",
+    "packages/cli/test/login-alias.test.ts",
+    "packages/ui/src/theme/desktop-theme.schema.json",
+    "packages/util/src/observability/otlp.ts",
+    "script/oxlint/anti-slop/LICENSE"
+  ],
+  "themeOverrides": [
+    {
+      "path": "packages/app/src/index.css",
+      "reason": "Scopes pure #000000/#FFFFFF zero-hue and zero-border overrides strictly to default oc-2 theme.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/app/src/composer/editor/editor.css",
+      "reason": "Scopes borderless new-session composer styling strictly to default oc-2 theme.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/app/public/oc-theme-preload.js",
+      "reason": "Renders pure #000000/#FFFFFF preload ground for default oc-2 theme before bundle mount.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/theme/resolve.ts",
+      "reason": "Resolves neutral grayscale tokens for oc-2 while keeping alternate themes intact.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/theme/themes/oc-2.json",
+      "reason": "Default pure monochrome light/dark theme definition for Web UI.",
+      "scope": "default-theme"
+    },
+    {
+      "path": "packages/tui/src/theme/assets/v2/ocgnull.json",
+      "reason": "Default pure monochrome light/dark theme definition for OpenTUI.",
+      "scope": "default-theme"
+    },
+    {
+      "path": "packages/tui/src/theme/system.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/util/terminal-canvas.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/context/theme.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/util/ansi-monochrome.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "macos/main.m",
+      "reason": "Synchronizes NSWindow ground and error HTML appearance with pure #000000/#FFFFFF light/dark mode.",
+      "scope": "macos-shell"
+    },
+    {
+      "path": "packages/core/src/oauth/page.ts",
+      "reason": "Scope the neutral callback screen to :root[data-palette=\"oc-2\"].",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/tui/src/util/os-appearance.ts",
+      "reason": "Follow system changes when appearance is automatic.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/app/src/shell/titlebar/tab-groups.css",
+      "reason": "Use tonal separation in neutral tab groups and file lists without changing alternate themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/styles/file-tree.css",
+      "reason": "Use tonal separation in neutral tab groups and file lists without changing alternate themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/tui/src/app.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/error-component.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/media/pip.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/media/seek-bar.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/media/viewer.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/migration-overlay.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/prompt/autocomplete.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/prompt/index.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/terminal-pane.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/component/usage.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.command.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.form.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.menu.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.permission.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.prompt.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/footer.view.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/runtime.lifecycle.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/scrollback.shared.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/scrollback.surface.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/scrollback.writer.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/mini/theme.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/composer/index.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/find-view.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/form.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/group-view.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/index.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/message-parts.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/routes/session/permission.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/theme/index.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/ui/border.ts",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/ui/dialog-select.tsx",
+      "reason": "Use the active terminal palette to paint and restore the canvas, including dialogs and embedded tool output.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/ui/src/theme/context.tsx",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/app/src/workspaces/selection/dialog.tsx",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/components/image-preview.css",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/components/text-field.css",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/forms/switch/switch.css",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/context/focus-rescue.tsx",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/session-ui/src/components/message-nav.css",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/app/src/shell/titlebar/pinned-area.css",
+      "reason": "Respect the active appearance while restoring the previous palette when switching themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/tui/src/ui/dialog-prompt.tsx",
+      "reason": "Keep the text cursor visible against the prompt background in either appearance.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/cli/src/services/update-preflight.tsx",
+      "reason": "Use the active terminal palette while replacing a local service.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/util/presentation.ts",
+      "reason": "Preserve terminal transcript contrast after leaving fullscreen while keeping custom colors.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/tui/src/util/status-theme.ts",
+      "reason": "Resolve local service status colors without changing the saved terminal theme.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/ui/src/styles/theme.css",
+      "reason": "Scopes zero box-shadow token resets strictly to default oc-2 theme while preserving alternate theme shadows.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/styles/colors.css",
+      "reason": "Scopes legacy v1 named hue scale monochrome flattening strictly to default oc-2 theme.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/session-ui/src/components/line-comment-styles.ts",
+      "reason": "Uses CSS custom properties to zero Shadow DOM borders, outlines, and shadows strictly under oc-2.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/gui-plugins/src/file/tree-focus.css",
+      "reason": "Uses CSS custom properties to replace Shadow DOM focus outlines with high-contrast inverted focus under oc-2.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/gui-plugins/src/terminal/terminal.tsx",
+      "reason": "Applies pure monochrome ANSI 0-15 palette overrides strictly when default oc-2 theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/gui-plugins/src/microsoft-office/sheet-paint.ts",
+      "reason": "Replaces hardcoded Excel-green spreadsheet chrome with neutral monochrome accents.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/tui/src/ui/toast.tsx",
+      "reason": "Uses minimal single left accent bar under default monochrome TUI theme while preserving SplitBorder on alternate themes.",
+      "scope": "tui-theme"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+sst-env.d.ts
+packages/client/src/generated/
+packages/client/src/generated-effect/
+packages/core/src/plugin/skill/opencode/

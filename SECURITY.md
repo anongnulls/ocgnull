@@ -1,0 +1,25 @@
+# Security Policy
+
+## Reporting a vulnerability or unexpected network activity
+
+Report security issues, unintended data disclosure, or unexpected outbound connections privately via GitHub's [Private Vulnerability Reporting (PVR)](https://github.com/tenignull/ocgnull/security/advisories/new) form. Public issues and pull requests are disabled on this repository.
+
+**Text-only reporting rule:** Submit plain text only. Reports containing external links, images, file attachments, or binaries will not be opened.
+
+Include:
+- Exact Git commit SHA (verify with `git verify-commit HEAD` against SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`), operating system, and affected surface (CLI, TUI, server, web UI, or macOS app)
+- Minimal reproduction steps using a synthetic workspace
+- Expected vs. observed behavior
+
+Omit real API keys, session transcripts, personal filesystem paths, or raw packet captures from reports. If credentials may have been exposed, rotate them immediately with the relevant provider.
+
+## Source verification
+
+`ocgnull` is distributed strictly as source code from `https://github.com/tenignull/ocgnull`. Always verify commits and tags with `git verify-commit` / `git verify-tag` against `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs` rather than downloading unsigned `/archive/*.tar.gz` tarballs.
+
+## Operational guidance
+
+- **Profile isolation:** Use a dedicated `OCGNULL_HOME` for untrusted experiments and protect permissions on your default `~/.ocgnull` directory, which holds configuration, history, and credentials.
+- **Untrusted repositories:** Treat workspace files, tool output, and model responses as untrusted input. Keep `OCGNULL_ALLOW_PROJECT_PLUGINS` and `OCGNULL_ALLOW_REMOTE_CONFIG_URLS` disabled unless you have audited the workspace.
+- **Local servers and pairing links:** Keep HTTP/WebSocket listeners bound to `127.0.0.1` and treat pairing URLs and session cookies as short-lived credentials. Use `ssh -L` rather than exposing listeners directly on a LAN or public interface.
+- **Subprocess and provider scope:** Built-in egress filtering covers instrumented runtime transports; external CLIs, tools, and MCP servers may open their own connections. See [PRIVACY_AUDIT.md](PRIVACY_AUDIT.md) for details.

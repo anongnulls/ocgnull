@@ -1,0 +1,10 @@
+{
+  "name": "@sentry/solid",
+  "version": "0.0.0-ocgnull-noop",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

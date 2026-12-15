@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 2,
+  "name": "ocgnull",
+  "envPrefix": "OCGNULL",
+  "upstreamRepo": "anomalyco/opencode",
+  "upstreamUrl": "https://github.com/anomalyco/opencode.git",
+  "baselineTag": "ocgnull-baseline",
+  "baselineCommit": "96dd994c395f0114bf8bc1509f845e81d6ccb494",
+  "historyMode": "scrubbed-baseline",
+  "stack": "TypeScript / Bun 1.4.4 + Effect 4 Server + OpenTUI + SolidJS Web UI",
+  "distributionPolicy": "source-only",
+  "tagFormat": "v<upstream>-ocgnull.<n>",
+  "refPolicy": {
+    "tagRegex": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$",
+    "shaRegex": "^[0-9a-fA-F]{40}$",
+    "allowSha": true
+  },
+  "securityModules": [
+    "packages/util/src/security/egress-firewall.ts",
+    "packages/util/src/effect/app-node-platform.ts",
+    "packages/util/src/global-roots.ts",
+    "packages/util/src/isolation.ts",
+    "packages/core/src/config/discovery.ts",
+    "scripts/audit-privacy.mjs",
+    "scripts/test-egress.mjs"
+  ],
+  "commands": {
+    "install": "just install",
+    "build": "just build",
+    "auditPrivacy": "just audit-privacy",
+    "testEgress": "just test-egress",
+    "syncUpstream": "just sync-upstream <ref>",
+    "check": "just check"
+  }
+}
