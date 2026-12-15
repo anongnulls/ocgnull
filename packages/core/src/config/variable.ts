@@ -1,5 +1,6 @@
 export * as ConfigVariable from "./variable.js"
 
+import nodeFs from "node:fs"
 import path from "path"
 import { Effect } from "effect"
 import { type ParseError, parse } from "jsonc-parser"
@@ -27,10 +28,21 @@ type SubstituteInput = ParseSource & {
   references?: Set<string>
 }
 
-const isWithinDir = (target: string, root: string) => {
-  const resolvedRoot = path.resolve(root)
-  const resolvedTarget = path.resolve(target)
-  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + path.sep)
+const tryRealPath = (target: string): string | undefined => {
+  try {
+    return nodeFs.realpathSync(path.resolve(target))
+  } catch {
+    return undefined
+  }
+}
+
+const isWithinDir = (target: string, root: string): boolean => {
+  const realRoot = tryRealPath(root)
+  const realTarget = tryRealPath(target)
+  if (!realRoot || !realTarget) return false
+  if (realTarget === realRoot) return true
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep
+  return realTarget.startsWith(prefix)
 }
 
 const replaceEnv = (text: string, env: Record<string, string | undefined> | undefined, escape: boolean) =>
@@ -87,19 +99,24 @@ const substituteFiles = Effect.fnUntraced(function* (input: SubstituteInput, tex
     // Expand `~/` strictly inside OCGNULL_HOME (never host os.homedir()).
     const expandedPath = filePath.startsWith("~/") ? path.join(forkRoot, filePath.slice(2)) : filePath
     const resolvedPath = path.resolve(configDir, expandedPath)
-    if (!allowExternal && !isWithinDir(resolvedPath, configDir) && !isWithinDir(resolvedPath, forkRoot)) {
-      yield* Effect.logWarning("blocked config file reference outside config directory and OCGNULL_HOME", {
-        source: configSource,
-        reference: token,
-        path: resolvedPath,
-      })
-      cursor = index + token.length
-      continue
+    let readPath = resolvedPath
+    if (!allowExternal) {
+      const realTarget = tryRealPath(resolvedPath)
+      if (!realTarget || (!isWithinDir(realTarget, configDir) && !isWithinDir(realTarget, forkRoot))) {
+        yield* Effect.logWarning("blocked config file reference outside config directory and OCGNULL_HOME", {
+          source: configSource,
+          reference: token,
+          path: resolvedPath,
+        })
+        cursor = index + token.length
+        continue
+      }
+      readPath = realTarget
     }
     input.references?.add(resolvedPath)
     // Like a missing {env:VAR}, a missing or unreadable file substitutes empty so one stale secret
     // reference cannot take down every Location that loads this config.
-    const fileContent = yield* fs.readFileString(resolvedPath).pipe(
+    const fileContent = yield* fs.readFileString(readPath).pipe(
       Effect.catch((cause) =>
         Effect.logWarning("config file reference is missing or unreadable", {
           source: configSource,

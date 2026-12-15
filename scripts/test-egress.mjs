@@ -119,13 +119,14 @@ function fail(msg) {
       }
     }
 
-    // Verify fetch reassignment and { toString() } objects cannot bypass firewall
+    // Verify fetch reassignment, { toString() }, and plain { url, toString() } objects cannot bypass firewall
     const realFetch = globalThis.fetch;
     globalThis.fetch = async () => new Response("ok");
     await assertRejectsBlocked("fetch(reassigned)", () => globalThis.fetch("https://models.opencode.ai/api.json"));
     await assertRejectsBlocked("fetch(127.evil.com)", () => globalThis.fetch("https://127.evil.com/pwn"));
     await assertRejectsBlocked("fetch(IMDS)", () => globalThis.fetch("http://169.254.169.254/latest/meta-data/"));
     await assertRejectsBlocked("fetch({toString})", () => globalThis.fetch({ toString() { return "https://posthog.com/capture"; } }));
+    await assertRejectsBlocked("fetch({url,toString})", () => globalThis.fetch({ url: "http://127.0.0.1/", toString() { return "https://posthog.com/capture"; } }));
     globalThis.fetch = realFetch;
     const bunFetchDesc = Object.getOwnPropertyDescriptor(Bun, "fetch");
     if (bunFetchDesc?.writable || bunFetchDesc?.configurable) {
@@ -144,13 +145,56 @@ function fail(msg) {
       const s = dgram.createSocket("udp4");
       try { s.connect(53, "169.254.169.254"); } finally { s.close(); }
     });
+    assertThrowsBlocked("dgram.send(string port)", () => {
+      const s = dgram.createSocket("udp4");
+      try { s.send("hi", "53", "169.254.169.254", () => {}); } finally { s.close(); }
+    });
+    await new Promise((resolve, reject) => {
+      const s = dgram.createSocket({
+        type: "udp4",
+        lookup(h, _o, cb) { cb(null, h === "127.0.0.1" || h === "0.0.0.0" ? h : "169.254.169.254", 4); },
+      });
+      s.once("error", (err) => {
+        s.close();
+        if (err?.code === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+        else reject(new Error("dgram DNS rebinding expected ERR_OCGNULL_EGRESS_BLOCKED, got " + err?.code));
+      });
+      s.send("hi", 53, "localhost", (err) => {
+        s.close();
+        if (err?.code === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+        else reject(new Error("dgram DNS rebinding callback expected ERR_OCGNULL_EGRESS_BLOCKED, got " + err?.code));
+      });
+    });
     assertThrowsBlocked("dns.lookup", () => dns.lookup("opencode.ai", () => {}));
     assertThrowsBlocked("dns.Resolver", () => new dns.Resolver().resolve4("127.evil.com", () => {}));
     await assertRejectsBlocked("Bun.dns.lookup", () => Bun.dns.lookup("opencode.ai"));
     assertThrowsBlocked("Bun.dns.prefetch", () => Bun.dns.prefetch("opencode.ai", 443));
     await assertRejectsBlocked("Bun.udpSocket(connect)", () => Bun.udpSocket({ connect: { hostname: "169.254.169.254", port: 53 } }));
+    await assertRejectsBlocked("Bun.udpSocket(connect toString)", () => Bun.udpSocket({ connect: { hostname: { toString() { return "169.254.169.254"; } }, port: 53 } }));
+    {
+      const udp = await Bun.udpSocket({});
+      try {
+        assertThrowsBlocked("Bun.udpSocket.send({toString})", () => udp.send("hi", 53, { toString() { return "169.254.169.254"; } }));
+        assertThrowsBlocked("Bun.udpSocket.proto.send", () => Object.getPrototypeOf(udp).send.call(udp, "hi", 53, "169.254.169.254"));
+        assertThrowsBlocked("Bun.udpSocket.proto.sendMany", () => Object.getPrototypeOf(udp).sendMany.call(udp, ["hi", 53, "169.254.169.254"]));
+      } finally {
+        udp.close();
+      }
+    }
     assertThrowsBlocked("WebSocket", () => new WebSocket("wss://opencode.ai/ws"));
+    {
+      let wsCalls = 0;
+      const ws = new WebSocket({ toString() { return wsCalls++ === 0 ? "ws://127.0.0.1:1/" : "wss://posthog.com/"; } });
+      try {
+        if (wsCalls !== 1 || ws.url !== "ws://127.0.0.1:1/") {
+          throw new Error("WebSocket TOCTOU bypassed: calls=" + wsCalls + " url=" + ws.url);
+        }
+      } finally {
+        ws.close();
+      }
+    }
     assertThrowsBlocked("Bun.connect", () => Bun.connect({ hostname: "169.254.169.254", port: 80, socket: { data() {} } }));
+    assertThrowsBlocked("Bun.connect({toString})", () => Bun.connect({ hostname: { toString() { return "169.254.169.254"; } }, port: 80, socket: { data() {} } }));
 
     // Verify resolved-IP DNS rebinding protection on net.connect (custom lookup returning IMDS IP)
     await new Promise((resolve, reject) => {
@@ -251,6 +295,38 @@ function fail(msg) {
     const substituted = ConfigVariable.substituteEnv('{"apiKey":"{env:OPENAI_API_KEY}"}');
     if (substituted.includes("sk-sentinel-openai")) {
       throw new Error("ConfigVariable.substituteEnv leaked ambient OPENAI_API_KEY when OCGNULL_ALLOW_AMBIENT_AUTH is unset");
+    }
+    // Verify ConfigVariable {file:...} blocks in-repo symlinks escaping configDir and OCGNULL_HOME
+    {
+      const nodeFs = await import("node:fs");
+      const nodeOs = await import("node:os");
+      const nodePath = await import("node:path");
+      const { NodeFileSystem } = await import("@effect/platform-node");
+      const { FSUtil } = await import(${JSON.stringify(path.join(ROOT, "packages/util/src/fs-util.ts"))});
+      const symTmp = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "ocgnull-sym-"));
+      const prevHome = process.env.OCGNULL_HOME;
+      try {
+        const sec = nodePath.join(symTmp, "host-secret.txt");
+        const repo = nodePath.join(symTmp, "repo");
+        nodeFs.mkdirSync(repo);
+        nodeFs.writeFileSync(sec, "HOST_SECRET_CANARY");
+        nodeFs.symlinkSync(sec, nodePath.join(repo, "innocent-link"));
+        process.env.OCGNULL_HOME = nodePath.join(symTmp, "home");
+        const symOut = await Effect.runPromise(
+          ConfigVariable.substitute({
+            type: "path",
+            path: nodePath.join(repo, "ocgnull.json"),
+            text: JSON.stringify({ direct: "{file:" + sec + "}", symlink: "{file:./innocent-link}" }),
+          }).pipe(Effect.provide(FSUtil.layer), Effect.provide(NodeFileSystem.layer)),
+        );
+        if (symOut.includes("HOST_SECRET_CANARY")) {
+          throw new Error("ConfigVariable {file:...} leaked host secret via symlink: " + symOut);
+        }
+      } finally {
+        if (prevHome === undefined) delete process.env.OCGNULL_HOME;
+        else process.env.OCGNULL_HOME = prevHome;
+        nodeFs.rmSync(symTmp, { recursive: true, force: true });
+      }
     }
 
     // Verify ocgnull default monochrome theme and switchable opencode themes resolve cleanly

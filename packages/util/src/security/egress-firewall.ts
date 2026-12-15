@@ -462,12 +462,10 @@ function assertResolvedAddressAllowed(result: unknown, label: string): void {
 
 function extractFetchUrl(input: unknown): { url: string; coerceInput: boolean } {
   if (typeof input === "string") return { url: input, coerceInput: false }
-  if (input instanceof URL) return { url: input.href, coerceInput: false }
+  if (input instanceof URL) return { url: input.href, coerceInput: true }
   if (typeof Request !== "undefined" && input instanceof Request) return { url: input.url, coerceInput: false }
-  if (typeof input === "object" && input !== null && "url" in input && typeof (input as { url?: unknown }).url === "string") {
-    return { url: (input as { url: string }).url, coerceInput: false }
-  }
-  // Handle custom { toString() } objects and any non-standard input by coercing once (prevents TOCTOU).
+  // Handle custom { toString() } objects and any non-standard input by coercing once (prevents TOCTOU
+  // and plain `{ url, toString }` type-confusion bypasses).
   try {
     return { url: String(input ?? ""), coerceInput: true }
   } catch {
@@ -596,8 +594,9 @@ export function installEgressFirewall(): void {
 
   const wrapLookup = (origLookup: Function) => {
     if ((origLookup as unknown as Record<symbol, unknown>)[GUARDED_LOOKUP]) return origLookup
-    const guardedLookup = function guardedLookup(this: unknown, hostname: string, options: unknown, callback?: unknown) {
-      assertAllowedHost(hostname, "net.lookup")
+    const guardedLookup = function guardedLookup(this: unknown, hostname: unknown, options: unknown, callback?: unknown) {
+      const coercedHost = typeof hostname === "string" ? hostname : String(hostname ?? "")
+      assertAllowedHost(coercedHost, "net.lookup")
       const cb = typeof options === "function" ? options : callback
       const wrappedCb =
         typeof cb === "function"
@@ -612,8 +611,8 @@ export function installEgressFirewall(): void {
               return (cb as Function)(err, address, family)
             }
           : cb
-      if (typeof options === "function") return origLookup.call(this, hostname, wrappedCb)
-      return origLookup.call(this, hostname, options, wrappedCb)
+      if (typeof options === "function") return origLookup.call(this, coercedHost, wrappedCb)
+      return origLookup.call(this, coercedHost, options, wrappedCb)
     }
     ;(guardedLookup as unknown as Record<symbol, unknown>)[GUARDED_LOOKUP] = true
     return guardedLookup
@@ -642,6 +641,7 @@ export function installEgressFirewall(): void {
         const raw = args[0] instanceof URL ? args[0].href : String(args[0] ?? "")
         assertAllowedUrl(raw)
         const nextArgs = [...args]
+        nextArgs[0] = raw
         const preserveLocalRpc = isLoopbackUrl(raw)
         for (const idx of [1, 2]) {
           const opt = nextArgs[idx]
@@ -771,26 +771,146 @@ export function installEgressFirewall(): void {
     // ignore
   }
 
-  // 6. Patch node:dgram (Socket.prototype.connect & send)
+  // 6. Patch node:dgram (createSocket, Socket constructor, Socket.prototype.bind, connect & send)
   try {
-    const origDgramConnect = dgram.Socket.prototype.connect
-    dgram.Socket.prototype.connect = function guardedDgramConnect(this: unknown, ...args: unknown[]) {
-      const addr = typeof args[1] === "string" ? args[1] : "localhost"
-      assertAllowedHost(addr, "dgram")
-      return (origDgramConnect as (...a: unknown[]) => unknown).apply(this, args)
+    let dgramBindDepth = 0
+    const isWildcardBindResult = (result: unknown): boolean => {
+      if (result === "0.0.0.0" || result === "::") return true
+      if (Array.isArray(result) && result.length > 0) {
+        return result.every(
+          (item) =>
+            item === "0.0.0.0" ||
+            item === "::" ||
+            (Boolean(item) &&
+              typeof item === "object" &&
+              ((item as { address?: unknown }).address === "0.0.0.0" ||
+                (item as { address?: unknown }).address === "::")),
+        )
+      }
+      if (result && typeof result === "object" && "address" in result) {
+        const addr = (result as { address?: unknown }).address
+        return addr === "0.0.0.0" || addr === "::"
+      }
+      return false
+    }
+
+    const wrapDgramLookup = (origLookup: Function) => {
+      if ((origLookup as unknown as Record<symbol, unknown>)[GUARDED_LOOKUP]) return origLookup
+      const guarded = function guardedDgramLookup(
+        this: unknown,
+        hostname: unknown,
+        options: unknown,
+        callback?: unknown,
+      ) {
+        const allowWildcardBind = dgramBindDepth > 0
+        const coercedHost = typeof hostname === "string" ? hostname : String(hostname ?? "")
+        if (!(allowWildcardBind && (coercedHost === "0.0.0.0" || coercedHost === "::"))) {
+          assertAllowedHost(coercedHost, "net.lookup")
+        }
+        const cb = typeof options === "function" ? options : callback
+        const wrappedCb =
+          typeof cb === "function"
+            ? (err: unknown, address: unknown, family: unknown) => {
+                if (!err && !(allowWildcardBind && isWildcardBindResult(address))) {
+                  try {
+                    assertResolvedAddressAllowed(address, "net.lookup")
+                  } catch (blocked) {
+                    return (cb as Function)(blocked)
+                  }
+                }
+                return (cb as Function)(err, address, family)
+              }
+            : cb
+        if (typeof options === "function") return origLookup.call(this, coercedHost, wrappedCb)
+        return origLookup.call(this, coercedHost, options, wrappedCb)
+      }
+      ;(guarded as unknown as Record<symbol, unknown>)[GUARDED_LOOKUP] = true
+      return guarded
+    }
+
+    const wrapDgramOptions = (first: unknown): unknown => {
+      if (typeof first === "string") {
+        return { type: first, lookup: wrapDgramLookup(origDnsLookup) }
+      }
+      if (first && typeof first === "object") {
+        const opts = first as Record<string, unknown>
+        const baseLookup = typeof opts.lookup === "function" ? (opts.lookup as Function) : origDnsLookup
+        return { ...opts, lookup: wrapDgramLookup(baseLookup) }
+      }
+      return first
+    }
+
+    const origDgramCreateSocket = dgram.createSocket
+    dgram.createSocket = function guardedDgramCreateSocket(this: unknown, ...args: unknown[]) {
+      const nextArgs = [...args]
+      if (nextArgs.length > 0) nextArgs[0] = wrapDgramOptions(nextArgs[0])
+      return (origDgramCreateSocket as (...a: unknown[]) => unknown).apply(this, nextArgs)
+    } as typeof dgram.createSocket
+
+    const OrigDgramSocket = dgram.Socket
+    const GuardedDgramSocket = new Proxy(OrigDgramSocket, {
+      construct(target, args, newTarget) {
+        const nextArgs = [...args]
+        if (nextArgs.length > 0) nextArgs[0] = wrapDgramOptions(nextArgs[0])
+        return Reflect.construct(target, nextArgs, newTarget)
+      },
+    })
+    dgram.Socket = GuardedDgramSocket as typeof dgram.Socket
+
+    const origDgramBind = OrigDgramSocket.prototype.bind
+    OrigDgramSocket.prototype.bind = function guardedDgramBind(this: unknown, ...args: unknown[]) {
+      dgramBindDepth += 1
+      try {
+        return (origDgramBind as (...a: unknown[]) => unknown).apply(this, args)
+      } finally {
+        dgramBindDepth -= 1
+      }
+    } as typeof dgram.Socket.prototype.bind
+
+    const origDgramConnect = OrigDgramSocket.prototype.connect
+    OrigDgramSocket.prototype.connect = function guardedDgramConnect(this: unknown, ...args: unknown[]) {
+      const nextArgs = [...args]
+      if (
+        nextArgs.length >= 2 &&
+        typeof nextArgs[1] !== "function" &&
+        nextArgs[1] !== undefined &&
+        nextArgs[1] !== null
+      ) {
+        const coercedAddr = String(nextArgs[1])
+        if (coercedAddr) assertAllowedHost(coercedAddr, "dgram")
+        else assertAllowedHost("localhost", "dgram")
+        nextArgs[1] = coercedAddr
+      } else {
+        assertAllowedHost("localhost", "dgram")
+      }
+      return (origDgramConnect as (...a: unknown[]) => unknown).apply(this, nextArgs)
     } as typeof dgram.Socket.prototype.connect
 
-    const origDgramSend = dgram.Socket.prototype.send
-    dgram.Socket.prototype.send = function guardedDgramSend(this: unknown, ...args: unknown[]) {
+    const origDgramSend = OrigDgramSocket.prototype.send
+    OrigDgramSocket.prototype.send = function guardedDgramSend(this: unknown, ...args: unknown[]) {
       // send(msg, [offset, length,] [port,] [address,] [callback])
-      let address: string | undefined
-      if (typeof args[1] === "number" && typeof args[2] === "number" && typeof args[3] === "number") {
-        if (typeof args[4] === "string") address = args[4]
-      } else if (typeof args[1] === "number") {
-        if (typeof args[2] === "string") address = args[2]
+      const nextArgs = [...args]
+      let addrIdx = -1
+      const hasSixArgForm = Boolean(nextArgs[4]) || (Boolean(nextArgs[3]) && typeof nextArgs[3] !== "function")
+      if (hasSixArgForm) {
+        if (nextArgs[4] !== undefined && nextArgs[4] !== null && typeof nextArgs[4] !== "function") {
+          addrIdx = 4
+        }
+      } else if (
+        nextArgs.length >= 3 &&
+        nextArgs[2] !== undefined &&
+        nextArgs[2] !== null &&
+        typeof nextArgs[2] !== "function" &&
+        typeof nextArgs[2] !== "number"
+      ) {
+        addrIdx = 2
       }
-      if (address) assertAllowedHost(address, "dgram")
-      return (origDgramSend as (...a: unknown[]) => unknown).apply(this, args)
+      if (addrIdx !== -1) {
+        const coercedAddr = String(nextArgs[addrIdx])
+        if (coercedAddr) assertAllowedHost(coercedAddr, "dgram")
+        nextArgs[addrIdx] = coercedAddr
+      }
+      return (origDgramSend as (...a: unknown[]) => unknown).apply(this, nextArgs)
     } as typeof dgram.Socket.prototype.send
   } catch {
     // ignore
@@ -894,9 +1014,19 @@ export function installEgressFirewall(): void {
           options: Record<string, unknown>,
           ...rest: unknown[]
         ) {
-          if (options && typeof options === "object" && !options.unix) {
-            const host = typeof options.hostname === "string" ? options.hostname : "localhost"
-            assertAllowedHost(host, "bun.connect")
+          if (options && typeof options === "object") {
+            const unix = options.unix
+            if (unix !== undefined && unix !== null && unix !== "") {
+              const coercedUnix = String(unix)
+              return origBunConnect.call(this, { ...options, unix: coercedUnix }, ...rest)
+            }
+            const rawHostname = options.hostname
+            const coercedHost =
+              rawHostname !== undefined && rawHostname !== null ? String(rawHostname) : "localhost"
+            assertAllowedHost(coercedHost, "bun.connect")
+            const nextOptions: Record<string, unknown> = { ...options, hostname: coercedHost }
+            if ("unix" in nextOptions) delete nextOptions.unix
+            return origBunConnect.call(this, nextOptions, ...rest)
           }
           return origBunConnect.call(this, options, ...rest)
         }
@@ -946,44 +1076,100 @@ export function installEgressFirewall(): void {
     }
     if (typeof bunGlobal.udpSocket === "function") {
       const origBunUdpSocket = bunGlobal.udpSocket
+      const GUARDED_BUN_UDP_PROTO = Symbol("ocgnull.guardedBunUdpProto")
+      const connectedUdpSockets = new WeakSet<object>()
+      const wrapBunUdpSend = (origSend: Function) =>
+        function guardedBunUdpSend(this: unknown, ...sendArgs: unknown[]) {
+          // send(data, port, address) or connected send(data)
+          const nextSendArgs = [...sendArgs]
+          if (nextSendArgs.length >= 3 && nextSendArgs[2] !== undefined && nextSendArgs[2] !== null) {
+            const coercedAddr = String(nextSendArgs[2])
+            assertAllowedHost(coercedAddr, "bun.udpSocket")
+            nextSendArgs[2] = coercedAddr
+          }
+          return origSend.apply(this, nextSendArgs)
+        }
+      const wrapBunUdpSendMany = (origSendMany: Function) =>
+        function guardedBunUdpSendMany(this: unknown, packets: unknown, ...rest: unknown[]) {
+          // Unconnected sendMany takes [data, port, address, data, port, address, ...].
+          const isConnected = Boolean(this && typeof this === "object" && connectedUdpSockets.has(this as object))
+          if (!isConnected && Array.isArray(packets)) {
+            const nextPackets = [...packets]
+            for (let i = 2; i < nextPackets.length; i += 3) {
+              if (nextPackets[i] !== undefined && nextPackets[i] !== null) {
+                const coercedAddr = String(nextPackets[i])
+                assertAllowedHost(coercedAddr, "bun.udpSocket")
+                nextPackets[i] = coercedAddr
+              }
+            }
+            return origSendMany.call(this, nextPackets, ...rest)
+          }
+          return origSendMany.call(this, packets, ...rest)
+        }
+      const guardBunUdpSocketPrototype = (sock: Record<string, unknown>) => {
+        const proto = Object.getPrototypeOf(sock) as Record<string | symbol, unknown> | null
+        if (proto && proto !== Object.prototype) {
+          if (proto[GUARDED_BUN_UDP_PROTO]) return true
+          let patchedProto = true
+          if (typeof proto.send === "function") {
+            try {
+              proto.send = wrapBunUdpSend(proto.send as Function)
+            } catch {
+              patchedProto = false
+            }
+          }
+          if (typeof proto.sendMany === "function") {
+            try {
+              proto.sendMany = wrapBunUdpSendMany(proto.sendMany as Function)
+            } catch {
+              patchedProto = false
+            }
+          }
+          if (patchedProto) {
+            try {
+              proto[GUARDED_BUN_UDP_PROTO] = true
+            } catch {
+              // ignore if proto is non-extensible
+            }
+            return true
+          }
+        }
+        return false
+      }
       try {
         bunGlobal.udpSocket = async function guardedBunUdpSocket(
           this: unknown,
           options?: Record<string, unknown>,
           ...rest: unknown[]
         ) {
+          let nextOptions = options
+          let isConnected = false
           if (options && typeof options === "object") {
             const connect = options.connect as Record<string, unknown> | undefined
-            if (connect && typeof connect === "object" && typeof connect.hostname === "string") {
-              assertAllowedHost(connect.hostname, "bun.udpSocket")
+            if (connect && typeof connect === "object") {
+              isConnected = true
+              const rawHostname = connect.hostname
+              if (rawHostname !== undefined && rawHostname !== null) {
+                const coercedHost = String(rawHostname)
+                assertAllowedHost(coercedHost, "bun.udpSocket")
+                nextOptions = { ...options, connect: { ...connect, hostname: coercedHost } }
+              } else {
+                nextOptions = { ...options, connect: { ...connect } }
+              }
             }
           }
-          const sock = (await origBunUdpSocket.call(this, options, ...rest)) as
+          const sock = (await origBunUdpSocket.call(this, nextOptions, ...rest)) as
             | (Record<string, unknown> & { send?: Function; sendMany?: Function })
             | undefined
           if (sock && typeof sock === "object") {
-            if (typeof sock.send === "function") {
-              const origSend = sock.send.bind(sock)
-              sock.send = (...sendArgs: unknown[]) => {
-                // send(data, port, address) or connected send(data)
-                if (typeof sendArgs[2] === "string") {
-                  assertAllowedHost(sendArgs[2], "bun.udpSocket")
-                }
-                return origSend(...sendArgs)
+            if (isConnected) connectedUdpSockets.add(sock)
+            const patchedProto = guardBunUdpSocketPrototype(sock)
+            if (!patchedProto) {
+              if (typeof sock.send === "function") {
+                sock.send = wrapBunUdpSend(sock.send)
               }
-            }
-            if (typeof sock.sendMany === "function") {
-              const origSendMany = sock.sendMany.bind(sock)
-              sock.sendMany = (packets: unknown[]) => {
-                if (Array.isArray(packets)) {
-                  // Unconnected sendMany takes [data, port, address, data, port, address, ...]
-                  for (let i = 2; i < packets.length; i += 3) {
-                    if (typeof packets[i] === "string") {
-                      assertAllowedHost(packets[i] as string, "bun.udpSocket")
-                    }
-                  }
-                }
-                return origSendMany(packets)
+              if (typeof sock.sendMany === "function") {
+                sock.sendMany = wrapBunUdpSendMany(sock.sendMany)
               }
             }
           }
