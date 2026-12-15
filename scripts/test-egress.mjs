@@ -26,7 +26,8 @@ if (!fs.existsSync(BIN)) {
   process.exit(1)
 }
 
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-egress-test-"))
+// Exercise the /tmp -> /private/tmp alias in the macOS SDK scenario.
+const TMP = fs.mkdtempSync(path.join(IS_DARWIN ? "/tmp" : os.tmpdir(), "ocgnull-egress-test-"))
 const failures = []
 const passes = []
 
@@ -986,10 +987,13 @@ if "--version" in sys.argv:
 profile = root / "profile" / "providers" / "claude"
 if Path(os.environ["HOME"]).resolve() != (profile / "home").resolve():
     sys.exit(2)
-if Path(os.environ["CLAUDE_CONFIG_DIR"]).resolve() != profile.resolve():
+if Path(os.environ["CLAUDE_CONFIG_DIR"]) != (profile.resolve() if sys.platform == "darwin" else profile):
     sys.exit(3)
 if any(k in os.environ for k in ("GITHUB_TOKEN", "ANTHROPIC_AUTH_TOKEN", "AWS_SECRET_ACCESS_KEY")):
     sys.exit(4)
+if sys.argv[1:] == ["auth", "login"]:
+    (root / "signed-in-fixture").touch()
+    sys.exit(0)
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["type"] != "control_request":
@@ -1003,9 +1007,17 @@ for line in sys.stdin:
 `,
     { mode: 0o700 },
   )
-  const r = runSandboxed(name, '"$FIXTURE_BINARY" --standalone run --model claude-agent/sonnet "hi"', {
+  // Sign in through the physical spelling and run a turn through its alias.
+  // The fake CLI validates the literal string used for macOS keychain lookup.
+  const r = runSandboxed(name, `
+    OCGNULL_HOME="$PHYSICAL_PROFILE" "$FIXTURE_BINARY" --standalone auth login claude-agent >/dev/null || exit 5
+    rm -f -- "$TURN_MARKER" || exit 6
+    "$FIXTURE_BINARY" --standalone run --model claude-agent/sonnet "hi"
+  `, {
     extraEnv: {
       FIXTURE_BINARY: binary,
+      TURN_MARKER: path.join(dir, "initialized"),
+      PHYSICAL_PROFILE: fs.realpathSync(profile),
       OCGNULL_HOME: profile,
       OCGNULL_CLAUDE_PATH: fakeClaude,
       GITHUB_TOKEN: "fixture",
@@ -1013,12 +1025,13 @@ for line in sys.stdin:
       AWS_SECRET_ACCESS_KEY: "fixture",
     },
   })
+  const login = fs.existsSync(path.join(dir, "signed-in-fixture"))
   const initialized = fs.existsSync(path.join(dir, "initialized"))
   const signedOut = (r.stdout + r.stderr).includes("ocgnull auth login claude-agent")
-  if (r.rc === 1 && initialized && signedOut) {
+  if (r.rc === 1 && login && initialized && signedOut) {
     pass(`Compiled ${label} loaded its external SDK, initialized the isolated CLI and reported the signed-out state`)
   } else {
-    fail(`Compiled ${label} SDK check failed: rc=${r.rc} initialized=${initialized} signedOut=${signedOut}`)
+    fail(`Compiled ${label} SDK check failed: rc=${r.rc} login=${login} initialized=${initialized} signedOut=${signedOut}`)
   }
 }
 

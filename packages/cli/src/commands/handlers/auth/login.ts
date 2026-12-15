@@ -4,12 +4,13 @@ import type { FormAnswer, IntegrationInfo, OpenCodeClient } from "@opencode/clie
 import { storageRoot } from "@opencode/util/global-roots"
 import {
   buildBareIsolatedEnv,
+  canonicalClaudeConfigDir,
+  migrateLegacyClaudeProfile,
   ensureIsolatedMacOsKeychainSync,
   resolveProviderPaths,
 } from "@opencode/util/isolation"
 import { EgressBlockedError, isLoopbackHost, isStrictEgressEnabled } from "@opencode/util/security/egress-firewall"
 import { spawn } from "node:child_process"
-import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Commands, Server } from "../../commands"
@@ -230,25 +231,6 @@ export const resolveConfiguredClaudeConfigDir = Effect.fn("cli.auth.claudeConfig
   })
 })
 
-function migrateLegacyClaudeFolder(env: NodeJS.ProcessEnv): void {
-  const base = storageRoot(env)
-  const legacy = path.join(base, "claude")
-  const target = resolveProviderPaths("claude", env).root
-  try {
-    const legacyStat = fs.lstatSync(legacy)
-    if (!legacyStat.isDirectory() || legacyStat.isSymbolicLink()) return
-  } catch {
-    return
-  }
-  if (fs.existsSync(target)) return
-  try {
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
-    fs.renameSync(legacy, target)
-  } catch {
-    // Ignore concurrent or cross-device migration errors; target dirs are ensured below.
-  }
-}
-
 export const runClaudeCodeCli = Effect.fn("cli.auth.claudeCode")(function* (
   action: "login" | "logout",
   configDir?: string,
@@ -259,21 +241,21 @@ export const runClaudeCodeCli = Effect.fn("cli.auth.claudeCode")(function* (
     )
   }
 
-  migrateLegacyClaudeFolder(process.env)
+  migrateLegacyClaudeProfile(storageRoot(process.env))
   const paths = resolveProviderPaths("claude", process.env)
-  const effectiveConfigDir = configDir ?? paths.root
   const env = buildBareIsolatedEnv({
     paths,
     source: process.env,
     preserveMacosUser: true,
     ensureDirs: true,
     extra: {
-      CLAUDE_CONFIG_DIR: effectiveConfigDir,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_TELEMETRY: "1",
       DO_NOT_TRACK: "1",
     },
   })
+
+  env.CLAUDE_CONFIG_DIR = canonicalClaudeConfigDir(configDir ?? paths.root)
 
   if (process.platform === "darwin") {
     const unlocked = ensureIsolatedMacOsKeychainSync(paths.home, { forceUnlock: true, createHomeDir: true })
@@ -285,7 +267,7 @@ export const runClaudeCodeCli = Effect.fn("cli.auth.claudeCode")(function* (
   }
 
   const binary = process.env.OCGNULL_CLAUDE_PATH?.trim() || "claude"
-  log.step(`Running \`${binary} auth ${action}\` in isolated profile (${effectiveConfigDir})...`)
+  log.step(`Running \`${binary} auth ${action}\` in isolated profile (${env.CLAUDE_CONFIG_DIR})...`)
 
   yield* Effect.callback<void, Error>((resume) => {
     const child = spawn(binary, ["auth", action], {

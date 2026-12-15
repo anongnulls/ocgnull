@@ -169,3 +169,52 @@ test("migrateLegacyFolder moves legacy <OCGNULL_HOME>/claude to providers/claude
     }
   },
 )
+
+;(process.platform === "darwin" ? test : test.skip)(
+  "system path aliases use one Claude credential scope for status and model turns",
+  async () => {
+    const alias = fs.mkdtempSync("/tmp/ocgnull-profile-alias-")
+    try {
+      const physical = fs.realpathSync(alias)
+      const expected = path.join(physical, "providers", "claude")
+      for (const base of [physical, alias]) {
+        const env = ClaudeIO.clientEnv({ OCGNULL_HOME: base }, { ensureDirs: true })
+        expect(env.CLAUDE_CONFIG_DIR).toBe(expected)
+        expect(env.HOME).toBe(path.join(base, "providers", "claude", "home"))
+        const io = { ...ClaudeIO.real, env: () => env }
+        const connection = { CLAUDE_CONFIG_DIR: path.join(base, "providers", "claude") }
+        const input = { executable: "claude", io, connection }
+        expect(ClaudeQueryOptions.base(input).env?.CLAUDE_CONFIG_DIR).toBe(expected)
+        const session = await ClaudeQueryOptions.session({
+          ...input, directory: base, model: "sonnet", system: "test", tools: [], pending: PendingTools.make(), persist: true,
+        })
+        expect(session.env?.CLAUDE_CONFIG_DIR).toBe(expected)
+      }
+    } finally {
+      fs.rmSync(alias, { recursive: true, force: true })
+    }
+  },
+)
+
+test("linked profile directories cannot redirect Claude migration or child state", () => {
+  for (const link of ["providers", "providers/claude", "providers/claude/home", "providers/claude/xdg", "tmp"]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-linked-profile-"))
+    try {
+      const outside = path.join(root, "outside")
+      const base = path.join(root, "profile")
+      const target = path.join(base, link)
+      fs.mkdirSync(outside)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.symlinkSync(outside, target, "dir")
+      if (link === "providers" || link === "providers/claude") {
+        fs.mkdirSync(path.join(base, "claude"))
+        expect(() => ClaudeIO.migrateLegacyFolder(base)).toThrow("symlink")
+        expect(fs.existsSync(path.join(base, "claude"))).toBe(true)
+      }
+      expect(() => ClaudeIO.clientEnv({ OCGNULL_HOME: base }, { ensureDirs: true })).toThrow("symlink")
+      expect(fs.readdirSync(outside)).toEqual([])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+})

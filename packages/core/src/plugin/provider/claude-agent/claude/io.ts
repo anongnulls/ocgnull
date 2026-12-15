@@ -4,11 +4,12 @@ import type { Options } from "@anthropic-ai/claude-agent-sdk"
 import { Global } from "@opencode/util/global"
 import {
   buildBareIsolatedEnv,
+  canonicalClaudeConfigDir,
+  migrateLegacyClaudeProfile,
   ensureIsolatedMacOsKeychainSync,
   isAmbientAuthAllowed,
   resolveProviderPathsFromBase,
 } from "@opencode/util/isolation"
-import fs from "node:fs"
 import { readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import { which } from "../../../../util/which.js"
@@ -21,6 +22,7 @@ export interface Interface {
   readonly spawn?: Options["spawnClaudeCodeProcess"]
   readonly which: () => string | undefined
   readonly allowBackgroundRefresh?: boolean
+  readonly canonicalConfigDir?: (directory: string) => string
   // Before our isolation settings
   readonly env: () => Record<string, string | undefined>
   readonly sessionExists: (sessionID: string, configDir?: string) => Promise<boolean>
@@ -47,22 +49,7 @@ export function migrateLegacyFolder(base = baseDir(process.env)): boolean {
   const root = path.resolve(base)
   if (migratedBases.has(root)) return false
   migratedBases.add(root)
-  const legacy = path.join(root, "claude")
-  const target = resolveProviderPathsFromBase(root, "claude").root
-  try {
-    const legacyStat = fs.lstatSync(legacy)
-    if (!legacyStat.isDirectory() || legacyStat.isSymbolicLink()) return false
-  } catch {
-    return false
-  }
-  if (fs.existsSync(target)) return false
-  try {
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
-    fs.renameSync(legacy, target)
-    return true
-  } catch {
-    return false
-  }
+  return migrateLegacyClaudeProfile(root)
 }
 
 const AMBIENT_ANTHROPIC_KEYS = [
@@ -133,7 +120,7 @@ export function clientEnv(
   options?: { readonly platform?: NodeJS.Platform; readonly ensureDirs?: boolean },
 ): Record<string, string> {
   const paths = resolveProviderPathsFromBase(baseDir(source), "claude")
-  return buildBareIsolatedEnv({
+  const env = buildBareIsolatedEnv({
     paths,
     source,
     platform: options?.platform,
@@ -141,12 +128,14 @@ export function clientEnv(
     ensureDirs: options?.ensureDirs,
     extra: {
       ...selectAmbientAuth(source),
-      CLAUDE_CONFIG_DIR: paths.root,
     },
   })
+  env.CLAUDE_CONFIG_DIR = options?.ensureDirs ? canonicalClaudeConfigDir(paths.root, options.platform) : paths.root
+  return env
 }
 
 export const real: Interface = {
+  canonicalConfigDir: canonicalClaudeConfigDir,
   which: () => process.env.OCGNULL_CLAUDE_PATH || which("claude") || undefined,
   get allowBackgroundRefresh() {
     return process.env.OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH === "1"
@@ -215,8 +204,8 @@ async function inFolder<Name extends keyof typeof helpers>(
     source: process.env,
     preserveMacosUser: true,
     ensureDirs: true,
-    extra: { CLAUDE_CONFIG_DIR: configDir },
   })
+  env.CLAUDE_CONFIG_DIR = canonicalClaudeConfigDir(configDir)
   if (
     process.platform === "darwin" &&
     !ensureIsolatedMacOsKeychainSync(paths.home, { forceUnlock: true, createHomeDir: true })

@@ -408,7 +408,7 @@ fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
       expect(captured.argv).toEqual(["auth", "login"])
       expect(fs.realpathSync(captured.cwd)).toBe(fs.realpathSync(expectedHome))
       expect(captured.HOME).toBe(expectedHome)
-      expect(captured.CLAUDE_CONFIG_DIR).toBe(expectedRoot)
+      expect(captured.CLAUDE_CONFIG_DIR).toBe(process.platform === "darwin" ? fs.realpathSync(expectedRoot) : expectedRoot)
       expect(captured.XDG_CONFIG_HOME).toBe(path.join(expectedRoot, "xdg", "config"))
       expect(captured.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1")
       expect(captured.DISABLE_TELEMETRY).toBe("1")
@@ -564,7 +564,8 @@ fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
       const capturedAnswer = JSON.parse(fs.readFileSync(capturePath, "utf8"))
       expect(capturedAnswer.argv).toEqual(["auth", "login"])
       expect(capturedAnswer.HOME).toBe(path.join(forkHome, "providers", "claude", "home"))
-      expect(capturedAnswer.CLAUDE_CONFIG_DIR).toBe(path.resolve(answerDir))
+      const physical = process.platform === "darwin" ? fs.realpathSync(tmp) : tmp
+      expect(capturedAnswer.CLAUDE_CONFIG_DIR).toBe(path.join(physical, "custom-answer-dir"))
 
       // 3. Configured configDir from /api/config is used when --answer configDir is omitted.
       const withConfigured = await cli(["auth", "login", "claude-agent", "--server", server.url.toString()], {
@@ -573,7 +574,7 @@ fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
       })
       expect({ exitCode: withConfigured.exitCode, stderr: withConfigured.stderr }).toEqual({ exitCode: 0, stderr: "" })
       const capturedConfigured = JSON.parse(fs.readFileSync(capturePath, "utf8"))
-      expect(capturedConfigured.CLAUDE_CONFIG_DIR).toBe(path.resolve(configuredDir))
+      expect(capturedConfigured.CLAUDE_CONFIG_DIR).toBe(path.join(physical, "custom-configured-dir"))
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
@@ -658,7 +659,7 @@ fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
       const expectedHome = path.join(expectedRoot, "home")
       expect(captured.argv).toEqual(["auth", "logout"])
       expect(captured.HOME).toBe(expectedHome)
-      expect(captured.CLAUDE_CONFIG_DIR).toBe(expectedRoot)
+      expect(captured.CLAUDE_CONFIG_DIR).toBe(process.platform === "darwin" ? fs.realpathSync(expectedRoot) : expectedRoot)
       expect(captured.ANTHROPIC_API_KEY).toBeUndefined()
 
       // 3. On darwin, poisoned keychain symlink fails closed before spawning claude or removing credential.
