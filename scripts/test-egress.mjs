@@ -2,7 +2,7 @@
 /**
  * Isolated CLI, TUI, local server and model transport checks for ocgnull.
  *
- * Linux:  unshare -Urn or isolated network namespace with privilege drop
+ * Linux:  unshare -Urmn or isolated network namespace with privilege drop
  *         (loopback only, 1.1.1.1:443 -> ENETUNREACH negative control)
  *         + inline-compiled LD_PRELOAD libc socket/DNS/FS tracer (libegress_trace.so)
  * macOS:  sandbox-exec deny network-outbound outside localhost (with 1.1.1.1:443 negative control)
@@ -26,7 +26,8 @@ if (!fs.existsSync(BIN)) {
   process.exit(1)
 }
 
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-egress-test-"))
+// Exercise the /tmp -> /private/tmp alias in the macOS SDK scenario.
+const TMP = fs.mkdtempSync(path.join(IS_DARWIN ? "/tmp" : os.tmpdir(), "ocgnull-egress-test-"))
 const failures = []
 const passes = []
 
@@ -98,7 +99,13 @@ function fail(msg) {
 
     // Strict egress truthy parsing ("true", "yes", "on", "1") & 127.evil.com non-loopback rejection
     process.env.OCGNULL_STRICT_EGRESS = "true";
-    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "api.example-llm.invalid";
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "api.example-llm.invalid, *.wild.invalid, .suffix.invalid";
+    for (const host of ["api.wild.invalid", "api.suffix.invalid", "suffix.invalid", "wild.invalid"]) {
+      if (!checkHostAllowed(host).allowed) throw new Error("Rejected configured host: " + host)
+    }
+    for (const host of ["notwild.invalid", "notsuffix.invalid", "wild.invalid.example", "suffix.invalid.example"]) {
+      if (checkHostAllowed(host).allowed) throw new Error("Accepted unlisted host: " + host)
+    }
     if (!checkUrlAllowed("https://api.example-llm.invalid/v1/messages").allowed) throw new Error("Allowed host rejected");
     if (checkUrlAllowed("https://127.evil.com/exfil").allowed) throw new Error("127.evil.com bypassed strict egress!");
     if (checkHostAllowed("127.evil.com").allowed) throw new Error("127.evil.com bypassed checkHostAllowed!");
@@ -353,14 +360,15 @@ function fail(msg) {
 }
 
 // =========================================================================
-// Helper: OS Sandbox Negative Control (Linux unshare -Urn / macOS sandbox-exec)
+// Helper: OS Sandbox Negative Control (Linux unshare -Urmn / macOS sandbox-exec)
 //         + LD_PRELOAD libc socket/DNS/FS tracer on Linux
 // =========================================================================
+let stracePath = null
 let PRELOAD_SO = null
 let netns = null
 let HAS_MACOS_SANDBOX = false
 const MACOS_SB_PROFILE =
-  '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-outbound (literal "/var/run/mDNSResponder"))(deny network-outbound (literal "/private/var/run/mDNSResponder"))(allow network-outbound (remote ip "localhost:*"))'
+  '(version 1)(allow default)(deny mach-lookup (global-name "com.apple.dnssd.service"))(deny mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))(deny network-outbound (remote ip))(deny network-outbound (remote unix-socket (regex #"/mDNSResponder$")))(allow network-outbound (remote ip "localhost:*"))'
 
 function stopSandboxTest(reason) {
   fail(reason)
@@ -378,15 +386,25 @@ function runInNamespace(command, program) {
 }
 
 if (IS_LINUX) {
+  stracePath = spawnSync("/bin/sh", ["-c", "command -v strace"], { encoding: "utf8" }).stdout?.trim()
+  if (!stracePath || !path.isAbsolute(stracePath)) stopSandboxTest("strace is required for Linux egress checks")
   // Some runners disallow unprivileged user namespaces. In that case the
   // optional privileged operation ends after network setup, before Python.
+  // A new network namespace alone still exposes host DNS services over
+  // Unix sockets. Mount over their directories in a private mount namespace.
+  const setup = `
+    for dir in /run/systemd/resolve /run/systemd-resolved /run/nscd /var/run/nscd; do
+      if [ -d "$dir" ]; then mount -n -t tmpfs -o ro,size=4k,nosuid,nodev,noexec tmpfs "$dir"; fi
+    done
+    ip link set lo up
+  `
   const commands = [
-    ["unshare", "-Urn", "--", "/bin/sh", "-ec", 'ip link set lo up && exec "$@"', "setup"],
+    ["unshare", "-Urmn", "--propagation", "private", "--", "/bin/sh", "-ec", setup + 'exec "$@"', "setup"],
   ]
   if (process.env.OCGNULL_ALLOW_SUDO_NETNS === "1" && process.getuid() !== 0) {
     commands.push([
-      "sudo", "-n", "/usr/bin/unshare", "-n", "--", "/bin/sh", "-ec",
-      'user="$1"; shift; /usr/sbin/ip link set lo up && exec /usr/sbin/runuser -u "$user" -- "$@"',
+      "sudo", "-n", "/usr/bin/unshare", "-mn", "--propagation", "private", "--", "/bin/sh", "-ec",
+      setup + 'user="$1"; shift; exec /usr/sbin/runuser -u "$user" -- "$@"',
       "setup", os.userInfo().username,
     ])
   }
@@ -400,10 +418,17 @@ with socket.socket() as s:
     s.settimeout(2)
     if s.connect_ex(("1.1.1.1", 443)) != errno.ENETUNREACH:
         raise SystemExit(1)
+socket.getaddrinfo("localhost", 443)
+try:
+    socket.getaddrinfo("example.com", 443)
+except socket.gaierror:
+    pass
+else:
+    raise SystemExit(2)
 `,
   )
-  if (probe.status !== 0) stopSandboxTest("Linux sandbox negative control did not return ENETUNREACH")
-  pass("Linux network namespace verified (1.1.1.1:443 -> ENETUNREACH)")
+  if (probe.status !== 0) stopSandboxTest("Linux sandbox network or DNS controls failed")
+  pass("Linux namespace verified (1.1.1.1:443 -> ENETUNREACH, localhost resolves, external DNS blocked)")
 
   const cSrc = path.join(TMP, "libegress_trace.c")
   PRELOAD_SO = path.join(TMP, "libegress_trace.so")
@@ -434,8 +459,8 @@ static void log_event(const char *fn, const char *family, const char *target, in
   int saved = errno;
   char line[1024];
   int len = snprintf(line, sizeof(line), "{\\"fn\\":\\"%s\\",\\"family\\":\\"%s\\",\\"target\\":\\"%s\\",\\"port\\":%d}\\n", fn, family, target ? target : "", port);
-  if (len > 0) {
-    int fd = (int)syscall(SYS_openat, AT_FDCWD, log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (len > 0 && (size_t)len < sizeof(line)) {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd >= 0) { ssize_t _ig = write(fd, line, (size_t)len); (void)_ig; close(fd); }
   }
   errno = saved;
@@ -516,6 +541,7 @@ int openat(int dirfd, const char *p, int flags, ...) {
 s = socket.socket(); s.settimeout(2)
 if s.connect_ex(("1.1.1.1", 443)) not in (errno.EPERM, errno.EACCES):
     raise SystemExit(1)
+socket.getaddrinfo("localhost", 443)
 try:
     socket.getaddrinfo("example.com", 443)
     raise SystemExit(2)
@@ -576,7 +602,8 @@ srv.serve_forever()
 )
 
 function parseTrace(traceFile) {
-  if (!fs.existsSync(traceFile)) return { nonLoopDns: [], nonLoopConn: [], llmProbes: [], unixDns: [], fsEscapes: [] }
+  if (!PRELOAD_SO) return { nonLoopDns: [], nonLoopConn: [], llmProbes: [], unixDns: [], fsEscapes: [] }
+  if (!fs.existsSync(traceFile)) stopSandboxTest("Missing Linux trace")
   const rows = fs
     .readFileSync(traceFile, "utf-8")
     .split("\n")
@@ -585,10 +612,12 @@ function parseTrace(traceFile) {
       try {
         return JSON.parse(l)
       } catch {
-        return null
+        stopSandboxTest("Invalid Linux trace record")
       }
     })
-    .filter(Boolean)
+  if (!rows.some((r) => r.fn === "getaddrinfo" && r.target === "127.0.0.1" && r.port === 18123)) {
+    stopSandboxTest("Linux trace missed its loopback DNS control")
+  }
   const nonLoopDns = rows.filter((r) => r.fn === "getaddrinfo" && !["127.0.0.1", "localhost", "::1"].includes(r.target))
   const nonLoopConn = rows.filter(
     (r) =>
@@ -650,7 +679,18 @@ if ${opts.withWsCanary ? "True" : "False"}:
     threading.Thread(target=accept_loop, daemon=True).start()
 try:
     run_fixture = runpy.run_path(${JSON.stringify(path.join(ROOT, "scripts", "runtime_fixture.py"))})["run_fixture"]
-    result = run_fixture(["/bin/bash", "-c", ${JSON.stringify(scriptBody)}], env, ${JSON.stringify(opts.cwd || path.join(dir, "ws"))}, mock.pid if mock else None)
+    command = ["/bin/bash", "-c", ${JSON.stringify(scriptBody)}]
+    if "LD_PRELOAD" in env:
+        command = [${JSON.stringify(stracePath ?? "")}, "-f", "-s", "0", "-e", "trace=connect,sendto,sendmsg,sendmmsg",
+                   "-o", ${JSON.stringify(path.join(dir, "syscalls"))},
+                   "python3", "-I", "-c", """
+import os, socket, sys
+socket.getaddrinfo("127.0.0.1", 18123)
+with socket.socket() as s:
+    s.connect_ex(("127.0.0.1", 18123))
+os.execv(sys.argv[1], sys.argv[1:])
+""", *command]
+    result = run_fixture(command, env, ${JSON.stringify(opts.cwd || path.join(dir, "ws"))}, mock.pid if mock else None)
     time.sleep(0.6)
     print(json.dumps(result))
 finally:
@@ -680,7 +720,25 @@ finally:
     ? fs.readFileSync(mockLog, "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
     : []
   const wsHits = fs.existsSync(wsLog) ? fs.readFileSync(wsLog, "utf-8").trim() : ""
-  return { ...res, dir, trace: parseTrace(traceFile), mockReqs, wsHits }
+  const trace = parseTrace(traceFile)
+  if (PRELOAD_SO) {
+    const file = path.join(dir, "syscalls")
+    const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : []
+    if (!lines.some((line) => /connect\(.*htons\(18123\).*127\.0\.0\.1/.test(line))) {
+      stopSandboxTest(`${name}: strace missed its loopback connection control`)
+    }
+    for (const line of lines) {
+      if (/sa_family=AF_UNIX/.test(line) && /systemd\/resolve|io\.systemd\.Resolve|nscd\/socket/.test(line) &&
+          !/nscd\/socket.*ENOENT/.test(line)) trace.unixDns.push("resolver socket")
+      for (const addr of line.matchAll(/sa_family=AF_INET6?[^}]+/g)) {
+        if (!/"(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)"/.test(addr[0])) trace.nonLoopConn.push("non-loopback syscall")
+      }
+    }
+  }
+  if (trace.nonLoopDns.length || trace.nonLoopConn.length || trace.unixDns.length) {
+    fail(`${name}: unexpected non-loopback or resolver activity`)
+  }
+  return { ...res, dir, trace, mockReqs, wsHits }
 }
 
 const LOCAL_MOCK_CONFIG = JSON.stringify({
@@ -896,90 +954,84 @@ wait $SPID 2>/dev/null || true
   }
 }
 
-// Compiled binary externalized @anthropic-ai/claude-agent-sdk runtime resolution check
-{
-  const dir = path.join(TMP, "claude_sdk_resolve")
+// A successful HTTP response alone doesn't prove the SDK ran. Require the
+// actual SDK to initialize a signed-out, offline Claude Code test process.
+const sdkTargets = [["cli", BIN]]
+if (IS_DARWIN) sdkTargets.push(["app", path.join(ROOT, "packages/cli/dist/ocgnull.app/Contents/Helpers/ocgnull")])
+for (const [label, binary] of sdkTargets) {
+  const name = "claude_sdk_" + label
+  const dir = path.join(TMP, name)
   const fakeClaude = path.join(dir, "fake-claude")
-  fs.mkdirSync(dir, { recursive: true })
+  const profile = path.join(dir, "profile")
+  const config = path.join(profile, "config")
+  fs.mkdirSync(config, { recursive: true })
+  const sonnet = {
+    modelID: "sonnet",
+    name: "Sonnet",
+    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    limit: { context: 128000, output: 4096 },
+  }
+  fs.writeFileSync(
+    path.join(config, "ocgnull.json"),
+    JSON.stringify({ model: "claude-agent/sonnet", providers: { "claude-agent": { models: { sonnet } } } }),
+  )
   fs.writeFileSync(
     fakeClaude,
-    `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "2.1.248 (Claude Code)"; exit 0; fi
-exit 0
+    `#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).parent
+if "--version" in sys.argv:
+    print("2.1.248 (Claude Code)")
+    sys.exit(0)
+profile = root / "profile" / "providers" / "claude"
+if Path(os.environ["HOME"]).resolve() != (profile / "home").resolve():
+    sys.exit(2)
+if Path(os.environ["CLAUDE_CONFIG_DIR"]) != (profile.resolve() if sys.platform == "darwin" else profile):
+    sys.exit(3)
+if any(k in os.environ for k in ("GITHUB_TOKEN", "ANTHROPIC_AUTH_TOKEN", "AWS_SECRET_ACCESS_KEY")):
+    sys.exit(4)
+if sys.argv[1:] == ["auth", "login"]:
+    (root / "signed-in-fixture").touch()
+    sys.exit(0)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] != "control_request":
+        continue
+    if msg["request"]["subtype"] == "initialize":
+        (root / "initialized").touch()
+    response = {"claude_code_version": "2.1.248", "models": [], "account": {"tokenSource": "none"}, "commands": []}
+    print(json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": msg["request_id"], "response": response,
+    }}), flush=True)
 `,
-    { mode: 0o755 },
+    { mode: 0o700 },
   )
-  const cmd = `
-python3 - <<'PY'
-import base64, json, os, secrets, subprocess, urllib.request
-secret = secrets.token_hex(64)
-r_in, w_in = os.pipe()
-r_out, w_out = os.pipe()
-os.set_inheritable(r_in, True)
-os.set_inheritable(w_out, True)
-os.write(w_in, (secret + "\\n").encode())
-os.close(w_in)
-proc = subprocess.Popen(
-    [${JSON.stringify(BIN)}, "serve", "--hostname", "127.0.0.1", "--port", "0", "--bootstrap-fd", str(r_in), "--ready-fd", str(w_out)],
-    pass_fds=(r_in, w_out),
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-)
-os.close(r_in)
-os.close(w_out)
-try:
-    buf = b""
-    while b"\\n" not in buf:
-        chunk = os.read(r_out, 4096)
-        if not chunk:
-            break
-        buf += chunk
-    os.close(r_out)
-    raw = buf.decode("utf-8", "replace").strip()
-    info = json.loads(raw.splitlines()[0])
-    base = f"http://127.0.0.1:{info}" if isinstance(info, int) else info["url"].rstrip("/")
-    auth = "Basic " + base64.b64encode((f"ocgnull:{secret}").encode()).decode()
-    req = urllib.request.Request(
-        f"{base}/api/integration/claude-agent/connect/external",
-        data=json.dumps({"methodID": "claude-login"}).encode(),
-        headers={"Authorization": auth, "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = resp.read().decode("utf-8", "replace")
-            status = resp.status
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        status = e.code
-    print(json.dumps({"status": status, "body": body}))
-finally:
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        proc.kill()
-PY
-`
-  const r = runSandboxed("claude_sdk_resolve", cmd, {
-    extraEnv: { OCGNULL_CLAUDE_PATH: fakeClaude },
+  // Sign in through the physical spelling and run a turn through its alias.
+  // The fake CLI validates the literal string used for macOS keychain lookup.
+  const r = runSandboxed(name, `
+    OCGNULL_HOME="$PHYSICAL_PROFILE" "$FIXTURE_BINARY" --standalone auth login claude-agent >/dev/null || exit 5
+    rm -f -- "$TURN_MARKER" || exit 6
+    "$FIXTURE_BINARY" --standalone run --model claude-agent/sonnet "hi"
+  `, {
+    extraEnv: {
+      FIXTURE_BINARY: binary,
+      TURN_MARKER: path.join(dir, "initialized"),
+      PHYSICAL_PROFILE: fs.realpathSync(profile),
+      OCGNULL_HOME: profile,
+      OCGNULL_CLAUDE_PATH: fakeClaude,
+      GITHUB_TOKEN: "fixture",
+      ANTHROPIC_AUTH_TOKEN: "fixture",
+      AWS_SECRET_ACCESS_KEY: "fixture",
+    },
   })
-  let parsed = {}
-  try {
-    parsed = JSON.parse(r.stdout.trim().split("\n").at(-1))
-  } catch {}
-  const bodyStr = String(parsed.body || "")
-  const sdkLoaded =
-    r.rc === 0 &&
-    typeof parsed.status === "number" &&
-    !bodyStr.includes("Claude Agent SDK isn't installed") &&
-    !bodyStr.includes("Cannot find package") &&
-    r.trace.nonLoopDns.length === 0 &&
-    r.trace.nonLoopConn.length === 0
-  if (sdkLoaded) {
-    pass("Compiled binary SDK resolution: externalized @anthropic-ai/claude-agent-sdk loaded cleanly from sibling node_modules outside repo")
+  const login = fs.existsSync(path.join(dir, "signed-in-fixture"))
+  const initialized = fs.existsSync(path.join(dir, "initialized"))
+  const signedOut = (r.stdout + r.stderr).includes("ocgnull auth login claude-agent")
+  if (r.rc === 1 && login && initialized && signedOut) {
+    pass(`Compiled ${label} loaded its external SDK, initialized the isolated CLI and reported the signed-out state`)
   } else {
-    fail(`Compiled binary SDK resolution failed: rc=${r.rc} parsed=${JSON.stringify(parsed)} trace=${JSON.stringify(r.trace)} err=${(r.stderr || "").slice(0, 300)}`)
+    fail(`Compiled ${label} SDK check failed: rc=${r.rc} login=${login} initialized=${initialized} signedOut=${signedOut}`)
   }
 }
 
@@ -1011,10 +1063,12 @@ PY
   fs.mkdirSync(unitHome, { recursive: true })
   const unitRes = spawnSync(
     "bun",
-    ["test", "test/isolation-sentinel.test.ts", "test/plugin/provider/claude-agent/claude/profiles.test.ts"],
+    ["test", "test/isolation-sentinel.test.ts", "test/plugin/provider/claude-agent/claude/profiles.test.ts",
+      "test/plugin/provider/claude-agent/claude/sdk.test.ts", "../util/test/isolation.test.ts",
+      "../util/test/egress-firewall.test.ts", "../util/test/tool-network.test.ts"],
     {
       cwd: path.join(ROOT, "packages", "core"),
-      env: { ...process.env, OCGNULL_HOME: unitHome },
+      env: { PATH: process.env.PATH, HOME: unitHome, OCGNULL_HOME: path.join(unitHome, "profile") },
       encoding: "utf-8",
       timeout: 60000,
     },

@@ -46,7 +46,7 @@
     "picocolors": "1.1.1",
     "solid-js": "catalog:",
     "web-tree-sitter": "0.25.10",
-    "ws": "8.21.0"
+    "ws": "8.23.2"
   },
   "devDependencies": {
     "@opencode/script": "workspace:*",

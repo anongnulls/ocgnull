@@ -14,7 +14,7 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
-static NSString *const kOcgnullContentRuleId = @"ocgnull-loopback-only-wall-v3";
+static NSString *const kOcgnullContentRuleId = @"ocgnull-loopback-only-wall-v4";
 static NSString *const kOcgnullDataStoreUUID = @"6F43A9C2-8B1E-4D7A-9C35-2A7E1B8C9D40";
 
 static NSString *const kThemeKey = @"opencode-theme-id";
@@ -63,11 +63,17 @@ static NSString *ocgnullLoopbackRuleListJson(void) {
   NSMutableArray *rules = [NSMutableArray arrayWithObject:
     @{@"trigger": @{@"url-filter": @".*"}, @"action": @{@"type": @"block"}}];
   // The content blocker dialect has no regex alternation.
-  NSMutableArray *allowed = [NSMutableArray arrayWithArray:@[@"^about:blank$", @"^data:", @"^blob:"]];
+  NSMutableArray *allowed = [NSMutableArray arrayWithArray:@[@"^about:blank$", @"^about:srcdoc$"]];
   for (NSString *scheme in @[@"http", @"ws"]) {
     for (NSString *host in @[@"127\\.0\\.0\\.1", @"localhost", @"\\[::1\\]"]) {
       [allowed addObject:[NSString stringWithFormat:@"^%@://%@:[0-9]+/", scheme, host]];
     }
+  }
+  // Local attachments and generated previews may use data or blob URLs. Keep
+  // these exceptions off documents and scripts, even for nested frames.
+  for (NSString *pattern in @[@"^data:", @"^blob:http://127\\.0\\.0\\.1:[0-9]+/"]) {
+    [rules addObject:@{@"trigger": @{@"url-filter": pattern, @"resource-type": @[@"image", @"media", @"font"]},
+                       @"action": @{@"type": @"ignore-previous-rules"}}];
   }
   for (NSString *pattern in allowed) {
     [rules addObject:@{@"trigger": @{@"url-filter": pattern}, @"action": @{@"type": @"ignore-previous-rules"}}];
@@ -166,6 +172,16 @@ static BOOL ocgnullRunSelfTest(void) {
   if (!ocgnullMatchesServer([base URLByAppendingPathComponent:@"auth/desktop/connect"], base)) return NO;
   if (ocgnullMatchesServer([NSURL URLWithString:@"http://127.0.0.1:4097/"], base)) return NO;
   if (ocgnullIsLoopbackURL([NSURL URLWithString:@"data:text/plain,example"])) return NO;
+  if (ocgnullIsSafeExternalURL([NSURL URLWithString:@"file:///test"]) ||
+      ocgnullIsSafeExternalURL([NSURL URLWithString:@"https://name@example.invalid/"]) ||
+      ocgnullIsSafeExternalURL(base) ||
+      !ocgnullIsSafeExternalURL([NSURL URLWithString:@"https://example.invalid/"])) return NO;
+  for (NSDictionary *rule in parsed) {
+    NSDictionary *trigger = rule[@"trigger"];
+    NSString *filter = trigger[@"url-filter"];
+    if (([filter hasPrefix:@"^data:"] || [filter hasPrefix:@"^blob:"]) &&
+        ![trigger[@"resource-type"] isEqual:@[@"image", @"media", @"font"]]) return NO;
+  }
   if (!ocgnullIsAppearancePreference(kSchemeKey, @"system") ||
       !ocgnullIsAppearancePreference(kThemeKey, @"alabaster") ||
       ocgnullIsAppearancePreference(@"other", @"test") ||
@@ -801,6 +817,26 @@ static BOOL ocgnullRunSelfTest(void) {
   }
 }
 
+// Do not display paths or query strings, which may contain a sign-in code.
+- (void)confirmExternalURL:(NSURL *)url completion:(void (^)(BOOL))completion {
+  if (!ocgnullIsSafeExternalURL(url) || !self.window.isVisible || self.window.attachedSheet ||
+      self.shuttingDown || self.errorView || !ocgnullMatchesServer(self.webView.URL, self.serverURL)) {
+    completion(NO);
+    return;
+  }
+  NSAlert *prompt = [[NSAlert alloc] init];
+  prompt.messageText = @"Open in your browser?";
+  prompt.informativeText = [NSString stringWithFormat:@"%@://%@%@",
+                            url.scheme, url.host, url.port ? [@":" stringByAppendingString:url.port.stringValue] : @""];
+  [prompt addButtonWithTitle:@"Cancel"];
+  [prompt addButtonWithTitle:@"Open"];
+  [prompt beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+    BOOL approved = response == NSAlertSecondButtonReturn && !self.shuttingDown && !self.errorView &&
+                    ocgnullMatchesServer(self.webView.URL, self.serverURL);
+    completion(approved && [[NSWorkspace sharedWorkspace] openURL:url]);
+  }];
+}
+
 #pragma mark - WKScriptMessageHandlerWithReply
 
 - (void)userContentController:(WKUserContentController *)userContentController
@@ -816,12 +852,9 @@ static BOOL ocgnullRunSelfTest(void) {
     return;
   }
   NSURL *url = [NSURL URLWithString:(NSString *)message.body];
-  if (!ocgnullIsSafeExternalURL(url)) {
-    replyHandler(@NO, nil);
-    return;
-  }
-  BOOL opened = [[NSWorkspace sharedWorkspace] openURL:url];
-  replyHandler(@(opened), nil);
+  [self confirmExternalURL:url completion:^(BOOL opened) {
+    replyHandler(@(opened), nil);
+  }];
 }
 
 #pragma mark - WKNavigationDelegate
@@ -837,13 +870,14 @@ static BOOL ocgnullRunSelfTest(void) {
   }
   BOOL subframe = navigationAction.targetFrame && !navigationAction.targetFrame.isMainFrame;
   BOOL embedded = [url.absoluteString isEqualToString:@"about:blank"] ||
-                  [url.scheme isEqualToString:@"data"] || [url.scheme isEqualToString:@"blob"];
+                  [url.absoluteString isEqualToString:@"about:srcdoc"];
   if (ocgnullMatchesServer(url, self.serverURL) || (subframe && embedded)) {
     decisionHandler(WKNavigationActionPolicyAllow);
     return;
   }
-  if (navigationAction.navigationType == WKNavigationTypeLinkActivated && ocgnullIsSafeExternalURL(url)) {
-    [[NSWorkspace sharedWorkspace] openURL:url];
+  if (navigationAction.navigationType == WKNavigationTypeLinkActivated &&
+      navigationAction.sourceFrame.isMainFrame && ocgnullMatchesServer(navigationAction.sourceFrame.request.URL, self.serverURL)) {
+    [self confirmExternalURL:url completion:^(BOOL opened) { (void)opened; }];
   }
   decisionHandler(WKNavigationActionPolicyCancel);
 }
@@ -879,15 +913,12 @@ static BOOL ocgnullRunSelfTest(void) {
   (void)windowFeatures;
   NSURL *url = navigationAction.request.URL;
   if (!self.ruleListReady || self.errorView || self.shuttingDown) return nil;
-  BOOL allowExternal =
-      navigationAction.navigationType == WKNavigationTypeLinkActivated ||
-      (navigationAction.navigationType == WKNavigationTypeOther &&
-       navigationAction.sourceFrame.isMainFrame &&
-       ocgnullMatchesServer(navigationAction.sourceFrame.request.URL, self.serverURL));
+  BOOL allowExternal = navigationAction.sourceFrame.isMainFrame &&
+                       ocgnullMatchesServer(navigationAction.sourceFrame.request.URL, self.serverURL);
   if (ocgnullMatchesServer(url, self.serverURL)) {
     [webView loadRequest:navigationAction.request];
   } else if (allowExternal && ocgnullIsSafeExternalURL(url)) {
-    [[NSWorkspace sharedWorkspace] openURL:url];
+    [self confirmExternalURL:url completion:^(BOOL opened) { (void)opened; }];
   }
   return nil;
 }

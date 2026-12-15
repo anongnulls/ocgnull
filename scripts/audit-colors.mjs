@@ -130,6 +130,8 @@ function checkThemes(root, read, fail) {
       ["v2-text-text-base", v2Overrides["v2-text-text-base"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
       ["v2-text-text-muted", v2Overrides["v2-text-text-muted"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
       ["v2-text-text-faint", v2Overrides["v2-text-text-faint"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
+      ["text-on-critical-base", overrides["text-on-critical-base"], "surface-critical-strong", overrides["surface-critical-strong"]],
+      ["v2-state-fg-danger", v2Overrides["v2-state-fg-danger"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
       ["v2-state-fg-danger", v2Overrides["v2-state-fg-danger"], "v2-state-bg-danger", v2Overrides["v2-state-bg-danger"]],
     ]
     for (const [fgName, fgVal, bgName, bgVal] of contrastPairs) {

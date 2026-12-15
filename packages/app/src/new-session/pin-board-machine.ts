@@ -1,3 +1,15 @@
+// Shared by the flat artwork and the pins. Each cell expands to a 2×2 block.
+// The final socket holds the draggable handle.
+export const wordmarkGrid = [
+  ".........................33...33.......",
+  "2222.2222.3333.333..3..3..3....3...3333",
+  "2..2.2....3..3.3..3.3..3..3....3...3..3",
+  "2..2.2....3..3.3..3.3..3..3....3...3333",
+  "2..2.2....3333.3..3.3..3..3....3.......",
+  "2222.2222....3.3..3..333..333..333.....",
+  "..........3333.........................",
+]
+
 // Where a pin is: in its socket, flying, piled on the composer or floor, flying home, or knocked off the panel by the
 // brick breaker ball (its socket stays empty until the game ends).
 export type PinPhase = "home" | "air" | "rest" | "return" | "out"

@@ -9,6 +9,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection } from "@/runtime/server/registry"
 import { useServerCollectionController } from "@/servers/registry/controller"
 import { DialogServer } from "@/servers/connect/dialog"
+import { SettingsRow } from "@/settings/row"
 import { SettingsList } from "@/settings/list"
 import { ShellSetting } from "@/settings/general/general"
 import { createServerShellController } from "@/settings/general/controllers"
@@ -31,6 +32,8 @@ export const SettingsServerGeneral: Component<{ entry: SettingsServer; onAddServ
             <ServerConnectionRow entry={props.entry} />
           </SettingsList>
         </section>
+
+        <ServerPrivacy entry={props.entry} />
 
         <Show when={serverPagesConnection(props.entry.availability)} keyed>
           {(server) => (
@@ -79,6 +82,7 @@ export const SettingsServerList: Component<{
                   action={entry.key === props.selected ? undefined : `settings-shell:${entry.key}`}
                 />
               </SettingsList>
+              <ServerPrivacy entry={entry} />
             </section>
           )}
         </For>
@@ -178,6 +182,48 @@ function ServerConnectionRow(props: {
     >
       {(key) => <PluginServerRow server={key} controller={controller} />}
     </Show>
+  )
+}
+
+function ServerPrivacy(props: { entry: SettingsServer }) {
+  const language = useLanguage()
+  const controller = useServerCollectionController()
+  const privacy = () => {
+    const health = controller.collection.health()[props.entry.key]
+    return health?.type === "healthy" ? health.privacy : undefined
+  }
+  const state = (enabled: boolean) => language.t(enabled ? "settings.server.privacy.on" : "settings.server.privacy.off")
+
+  return (
+    <section class="settings-section" data-component="server-privacy">
+      <h3 class="settings-section-title">{language.t("settings.server.privacy")}</h3>
+      <Show when={privacy()} fallback={<span role="status">{language.t("settings.server.privacy.unknown")}</span>}>
+        {(policy) => (
+          <SettingsList>
+            <SettingsRow
+              title={language.t("settings.server.privacy.network")}
+              description={
+                <>
+                  {language.t("settings.server.privacy.network.help", {
+                    strict: "OCGNULL_STRICT_EGRESS=1",
+                    hosts: "OCGNULL_ALLOWED_EGRESS_HOSTS",
+                  })}{" "}
+                  {language.t("settings.server.privacy.count", { count: policy().allowedHostCount })}
+                </>
+              }
+            >
+              <span>{state(policy().strictEgress)}</span>
+            </SettingsRow>
+            <SettingsRow
+              title={language.t("settings.server.privacy.credentials")}
+              description={language.t("settings.server.privacy.credentials.help", { optIn: "OCGNULL_ALLOW_AMBIENT_AUTH=1" })}
+            >
+              <span>{state(policy().ambientAuth)}</span>
+            </SettingsRow>
+          </SettingsList>
+        )}
+      </Show>
+    </section>
   )
 }
 

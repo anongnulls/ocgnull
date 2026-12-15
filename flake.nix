@@ -21,7 +21,10 @@
         default = pkgs.mkShell {
           packages = with pkgs; [
             bun
-            nodejs
+            nodejs_22
+            just
+            python3
+            ripgrep
             pkg-config
             openssl
             git

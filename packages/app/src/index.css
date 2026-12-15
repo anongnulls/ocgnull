@@ -735,6 +735,21 @@ html[data-theme="oc-2"] ::selection {
   background: var(--fg-strong);
 }
 
+html[data-theme="oc-2"] :is([data-component="menu-v2-item"][data-variant="critical"], [data-slot="input-error"]) {
+  color: var(--fg-strong);
+}
+
+/* Inline error copy uses the normal surface. Invert only filled status components. */
+html[data-theme="oc-2"] :is([data-component="tag"][data-variant="danger"], [data-slot="usage-callout"]) {
+  --v2-state-bg-danger: var(--fg-strong);
+  --v2-state-fg-danger: var(--bg);
+  --usage-reached: var(--bg);
+}
+
+html[data-theme="oc-2"] [data-slot="usage-callout"] > :first-child {
+  display: none;
+}
+
 /* Invert the focused control and its label together. Scroll regions and
    editable documents keep their own surface and selection colors. */
 html[data-theme="oc-2"] :is(button, a, input, select, textarea, [role="button"], [role="tab"], [role="switch"], [role="menuitem"], [role="option"]):focus-visible {

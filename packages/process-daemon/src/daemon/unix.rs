@@ -33,7 +33,7 @@ impl Runtime {
             .write(true)
             .open(directory.join(LOCK_FILE))?;
         lock.try_lock_exclusive()
-            .context("another opencode-pty process already owns the service lock")?;
+            .context("another terminal service process already owns the service lock")?;
 
         let socket_path = socket_path(&directory)?;
         if socket_path.exists() {
@@ -186,7 +186,9 @@ fn fits_sun_path(root: &Path) -> bool {
 // Prefer <OCGNULL_HOME>/run/pty when the socket path fits sun_path; fall back to /tmp otherwise.
 fn socket_root() -> Result<PathBuf> {
     resolve_socket_root_with_default(
-        std::env::var_os("OPENCODE_PTY_SOCKET_DIR").map(PathBuf::from),
+        std::env::var_os("OCGNULL_PTY_SOCKET_DIR")
+            .or_else(|| std::env::var_os("OPENCODE_PTY_SOCKET_DIR"))
+            .map(PathBuf::from),
         default_ocgnull_pty_dir(),
         nix::unistd::Uid::effective().as_raw(),
     )
@@ -213,14 +215,14 @@ fn resolve_socket_root_with_default(
             PathBuf::from("/tmp")
         }
         Some(directory) if !directory.is_absolute() => {
-            bail!("OPENCODE_PTY_SOCKET_DIR must be an absolute path")
+            bail!("OCGNULL_PTY_SOCKET_DIR must be an absolute path")
         }
         Some(directory)
             if directory
                 .components()
                 .any(|part| part == Component::ParentDir) =>
         {
-            bail!("OPENCODE_PTY_SOCKET_DIR must not contain '..'")
+            bail!("OCGNULL_PTY_SOCKET_DIR must not contain '..'")
         }
         Some(directory) => directory,
     };

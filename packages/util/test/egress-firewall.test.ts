@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import dgram from "node:dgram"
 import net from "node:net"
-import { installEgressFirewall } from "../src/security/egress-firewall.js"
+import { assertAllowedUrl, EgressBlockedError, guardOutboundFetch, installEgressFirewall } from "../src/security/egress-firewall.js"
 
 installEgressFirewall()
 
@@ -41,6 +41,45 @@ describe("egress firewall hardening", () => {
     else process.env.OCGNULL_STRICT_EGRESS = prevStrict
     if (prevAllowed === undefined) delete process.env.OCGNULL_ALLOWED_EGRESS_HOSTS
     else process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = prevAllowed
+  })
+
+  test("policy errors expose only a destination, including when serialized", () => {
+    for (const url of ["https://user:fixture@blocked.invalid/private?value=fixture#detail", "invalid private url"]) {
+      let failure: unknown
+      try {
+        assertAllowedUrl(url)
+      } catch (error) {
+        failure = error
+      }
+      expect(failure).toBeInstanceOf(EgressBlockedError)
+      const message = String(failure) + JSON.stringify(failure)
+      expect(message.includes("private") || message.includes("fixture") || message.includes("detail")).toBe(false)
+      if (url.startsWith("https:")) expect(message).toContain("https://blocked.invalid")
+    }
+  })
+
+  test("cross-origin redirects strip custom credentials and refuse request body replay", async () => {
+    for (const status of [302, 307]) {
+      const calls: Headers[] = []
+      const send = guardOutboundFetch((async (_input, init) => {
+        calls.push(new Headers(init?.headers))
+        if (calls.length === 1) return Response.redirect("http://127.0.0.1:10001/next", status)
+        return new Response("ok")
+      }) as typeof fetch)
+      const result = () => send("http://127.0.0.1:10000/start", {
+        method: "POST",
+        headers: { authorization: "fixture", "x-api-key": "fixture", "x-custom-auth": "fixture", accept: "text/plain" },
+        body: "private",
+      })
+      if (status === 307) {
+        await expectBlockedAsync(result)
+        expect(calls.length).toBe(1)
+      } else {
+        expect((await result()).ok).toBe(true)
+        expect([...calls[1]!.keys()]).toEqual(["accept"])
+      }
+      expect(calls[0]?.get("x-api-key")).toBe("fixture")
+    }
   })
 
   test("fetch blocks plain { url, toString } type-confusion objects", async () => {

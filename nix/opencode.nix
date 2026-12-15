@@ -3,10 +3,9 @@
   stdenvNoCC,
   callPackage,
   bun,
-  nodejs,
+  nodejs_22,
   sysctl,
   makeBinaryWrapper,
-  models-dev,
   ripgrep,
   wayland,
   installShellFiles,
@@ -21,19 +20,11 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
   nativeBuildInputs = [
     bun
-    nodejs # for patchShebangs node_modules
+    nodejs_22 # for patchShebangs node_modules
     installShellFiles
     makeBinaryWrapper
-    models-dev
     writableTmpDirAsHomeHook
   ];
-
-  postPatch = ''
-    # NOTE: Relax Bun version check to be a warning instead of an error
-    substituteInPlace packages/script/src/index.ts \
-      --replace-fail 'throw new Error(`This script requires bun@''${expectedBunVersionRange}' \
-                     'console.warn(`Warning: This script requires bun@''${expectedBunVersionRange}'
-  '';
 
   configurePhase = ''
     runHook preConfigure
@@ -45,7 +36,6 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     runHook postConfigure
   '';
 
-  env.MODELS_DEV_API_JSON = "${models-dev}/dist/_api.json";
   env.OCGNULL_DISABLE_MODELS_FETCH = true;
   env.OCGNULL_VERSION = finalAttrs.version;
   env.OCGNULL_CHANNEL = "prod";

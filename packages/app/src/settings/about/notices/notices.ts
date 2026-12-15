@@ -9,7 +9,35 @@ import nerdFontsNotice from "./nerd-fonts-notice.txt?raw"
  * Third-party software that ships inside the app, with the attribution its license asks redistributions to carry.
  * Notices and license texts are reproduced verbatim from each project, so they are not translated.
  */
+const mit = crateTexts.find((entry) => entry.id === "mit")!.text
 export const notices = [
+  {
+    name: "KaTeX",
+    detail: "KaTeX fonts",
+    detailKey: undefined,
+    url: "https://github.com/KaTeX/KaTeX",
+    license: "MIT",
+    notice: "Copyright (c) 2013-2020 Khan Academy and other contributors",
+    text: mit,
+  },
+  {
+    name: "Motion",
+    detail: "Kit Langton, @problems/motion",
+    detailKey: undefined,
+    url: undefined,
+    license: "MIT",
+    notice: "Copyright (c) 2025 opencode",
+    text: mit,
+  },
+  {
+    name: "partial-json",
+    detail: "Promplate Dev Team",
+    detailKey: undefined,
+    url: "https://github.com/promplate/partial-json-parser-js",
+    license: "MIT",
+    notice: "Copyright (c) 2023 Promplate Dev Team",
+    text: mit,
+  },
   {
     name: "OpenMono",
     detail: undefined,
@@ -51,7 +79,7 @@ export const notices = [
     detailKey: undefined,
     url: "https://github.com/openooxml/betteroffice",
     license: "SIL Open Font License 1.1 AND Apache-2.0",
-    notice: `${betterOfficeNotice.trim()}\nBundled preview fonts are licensed under SIL Open Font License 1.1 (including Reserved Font Names Source, Carlito, Liberation, and Selawik) and Apache-2.0.`,
+    notice: `${betterOfficeNotice.trim()}\nThe preview font families and their Reserved Font Names are listed individually below.`,
     text: `${fonts.license}\n\n${apache}`,
   },
   {

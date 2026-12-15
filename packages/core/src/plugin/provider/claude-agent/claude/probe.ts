@@ -3,6 +3,7 @@ export * as ClaudeProbe from "./probe.js"
 import type { AccountInfo, ModelInfo, Options, Query } from "@anthropic-ai/claude-agent-sdk"
 import { Effect, Schema } from "effect"
 import path from "node:path"
+import { canonicalClaudeConfigDir } from "@opencode/util/isolation"
 import { ClaudeIO } from "./io.js"
 import { ClaudeSDK } from "./sdk.js"
 
@@ -115,7 +116,8 @@ export function isLoggedIn(account: AccountInfo) {
 }
 
 export function loginCommand(configDir?: string) {
-  if (!configDir || path.resolve(configDir) === path.resolve(ClaudeIO.defaultFolder(process.env))) {
+  const defaultDir = ClaudeIO.defaultFolder(process.env)
+  if (!configDir || path.resolve(configDir) === defaultDir || path.resolve(configDir) === canonicalClaudeConfigDir(defaultDir)) {
     return "ocgnull auth login claude-agent"
   }
   if (process.platform === "win32") {

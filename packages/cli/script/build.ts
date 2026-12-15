@@ -11,7 +11,7 @@ import { createSolidTransformPlugin } from "@opentui/solid/bun-plugin"
 import type { BunPlugin } from "bun"
 import pkg from "../package.json"
 import { discoverPluginRuntimeSpecifiers, pluginRuntimeLoaderCode } from "@opencode/plugin/runtime-modules"
-import { buildAppArchive } from "./app-assets"
+import { buildAppArchive, copyDistributionNotices } from "./app-assets"
 import { verifyArtifact } from "./verify-artifact"
 import { resolveOpencodePty } from "./opencode-pty"
 import { resolveRipgrep } from "./ripgrep"
@@ -335,26 +335,8 @@ async function copyExternalClaudeAgentSdk(targetDir: string) {
 
 async function copyDistNotices(item: (typeof allTargets)[number], targetDir: string) {
   const repoRoot = path.resolve(dir, "../..")
-  for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
-    await copyFile(path.join(repoRoot, file), path.join(targetDir, file))
-  }
-
+  await copyDistributionNotices(repoRoot, targetDir)
   const licensesDir = path.join(targetDir, "licenses")
-  await mkdir(licensesDir, { recursive: true })
-  for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
-    await copyFile(path.join(repoRoot, file), path.join(licensesDir, file))
-  }
-  const extraNotices: readonly [string, string][] = [
-    ["packages/app/src/assets/fonts/OpenMono-OFL.txt", "OpenMono-OFL.txt"],
-    ["packages/ui/src/assets/fonts/Inter-OFL.txt", "Inter-OFL.txt"],
-    ["packages/ui/src/assets/fonts/JetBrainsMono-OFL.txt", "JetBrainsMono-OFL.txt"],
-    ["packages/app/src/settings/about/notices/nerd-fonts-notice.txt", "nerd-fonts-notice.txt"],
-    ["packages/app/src/settings/about/notices/betteroffice-notice.txt", "betteroffice-notice.txt"],
-    ["packages/app/src/settings/about/notices/apache-2.0.txt", "apache-2.0.txt"],
-  ]
-  for (const [srcRel, destName] of extraNotices) {
-    await copyFile(path.join(repoRoot, srcRel), path.join(licensesDir, destName))
-  }
 
   const platformPkg = `core-${item.os}-${item.arch}${item.os === "linux" && item.abi === "musl" ? "-musl" : ""}`
   const candidates: string[] = []

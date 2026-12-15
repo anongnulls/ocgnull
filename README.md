@@ -10,16 +10,17 @@ A local-first coding agent with terminal and browser interfaces. A single compil
 
 Verify signed commits and annotated tags in a Git clone using `git verify-commit` / `git verify-tag` against the official SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs` (do **not** rely on GitHub `/archive/*.tar.gz` tarballs, which are unsigned and non-deterministic).
 
+Before building, [verify the baseline tag and current commit](SECURITY.md#verify-a-fresh-clone).
+
 Requires a local macOS or Linux build toolchain:
 
-- Git, Bash, `just` 1.59.0, Bun 1.4.4, Node.js 22.19.0+, Python 3, and ripgrep (`rg`).
+- Git, Bash, `just` 1.59.0, Bun 1.4.5, Node.js 22.24.0 or a patched 24.x/26.x release, Python 3, and ripgrep (`rg`).
 - macOS 14+ with Xcode Command Line Tools and `sandbox-exec`.
 - On Linux: GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), and user/network namespace support for `just test-egress`.
 
 ```sh
 git clone https://github.com/tenignull/ocgnull.git
 cd ocgnull
-git verify-tag ocgnull-baseline
 just install
 just build
 just check

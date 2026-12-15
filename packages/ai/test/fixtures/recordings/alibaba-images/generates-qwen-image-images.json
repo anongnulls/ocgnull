@@ -26,7 +26,7 @@
         "headers": {
           "content-type": "application/json"
         },
-        "body": "{\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":[{\"image\":\"https://dashscope-f4de.oss-accelerate.aliyuncs.com/7d/16/20261023/7693227b/425cfd51-077d-45fd-885b-da54b6300703.png?Expires=1793347486&OSSAccessKeyId=LTAI5tRcsWJEymQaTsKbKqGf&Signature=JFfz0Ki%2BDixXKTLhetlkKb1DEbY%3D\"},{\"image\":\"https://dashscope-f4de.oss-accelerate.aliyuncs.com/7d/d7/20261023/7693227b/1cc2b97c-9343-4512-a270-f230d35b18d7.png?Expires=1793347486&OSSAccessKeyId=LTAI5tRcsWJEymQaTsKbKqGf&Signature=1fB%2BMFNOgld2xQ1uXnjiPOAPaMI%3D\"}],\"role\":\"assistant\"}}]},\"usage\":{\"height\":512,\"image_count\":2,\"width\":512},\"request_id\":\"296a0628-da97-99f4-909d-2c0b2a618af8\"}"
+        "body": "{\"output\":{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":[{\"image\":\"https://images.example.invalid/output-1.png\"},{\"image\":\"https://images.example.invalid/output-2.png\"}],\"role\":\"assistant\"}}]},\"usage\":{\"height\":512,\"image_count\":2,\"width\":512},\"request_id\":\"296a0628-da97-99f4-909d-2c0b2a618af8\"}"
       }
     }
   ]

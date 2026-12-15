@@ -30,6 +30,12 @@ function abortFromInput(input: RequestInfo | URL, init?: RequestInit) {
 }
 
 describe("checkServerHealth", () => {
+  test("carries the connected server's privacy settings in the existing health response", async () => {
+    const privacy = { strictEgress: true, allowedHostCount: 2, ambientAuth: false }
+    const fetch = fakeFetch(async () => Response.json({ ...(await info().json()), privacy }))
+    expect(await checkServerHealth(server, fetch)).toMatchObject({ type: "healthy", privacy })
+  })
+
   test.each([undefined, "secret"])("reads /api/info authenticating with only the password (%s)", async (password) => {
     const requests: { path: string; authorization: string | null }[] = []
 

@@ -94,10 +94,16 @@ export function base(input: {
   io: ClaudeIO.Interface
   connection?: Readonly<Record<string, string>>
 }): Options {
+  const env = { ...input.io.env(), ...withoutDefaultFolder(input.connection ?? {}, input.io) }
+  // An explicit account can override the default after provisioning. Apply
+  // the same client-side normalization for status probes and actual turns.
+  if (env.CLAUDE_CONFIG_DIR && input.io.canonicalConfigDir) {
+    env.CLAUDE_CONFIG_DIR = input.io.canonicalConfigDir(env.CLAUDE_CONFIG_DIR)
+  }
   return {
     pathToClaudeCodeExecutable: input.executable,
     spawnClaudeCodeProcess: input.io.spawn,
-    env: { ...input.io.env(), ...withoutDefaultFolder(input.connection ?? {}, input.io), ...ISOLATION_ENV },
+    env: { ...env, ...ISOLATION_ENV },
     settingSources: [],
     settings: { disableAllHooks: true },
     // Without summaries, OpenCode has no reasoning text to display

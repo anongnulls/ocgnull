@@ -134,19 +134,67 @@ export function resolveMcpPaths(serverId: string, env: NodeJS.ProcessEnv = proce
   return resolveMcpPathsFromBase(storageRoot(env), serverId)
 }
 
+function assertUnlinkedDirectory(dir: string): void {
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false })
+  if (stat?.isSymbolicLink()) throw new Error("Cannot use a symlink as an isolated profile directory.")
+  if (stat && !stat.isDirectory()) throw new Error("Expected an isolated profile directory.")
+}
+
+function profileParents(paths: IsolatedPaths): string[] {
+  const group = path.dirname(paths.root)
+  return [path.dirname(group), group, paths.root]
+}
+
+/** Migration runs before provisioning, so check the same boundaries before moving any files. */
+export function migrateLegacyClaudeProfile(base: string): boolean {
+  const paths = resolveProviderPathsFromBase(base, "claude")
+  for (const dir of profileParents(paths)) assertUnlinkedDirectory(dir)
+  const legacy = path.join(base, "claude")
+  if (!fs.lstatSync(legacy, { throwIfNoEntry: false })?.isDirectory() || fs.existsSync(paths.root)) return false
+  try {
+    fs.mkdirSync(path.dirname(paths.root), { recursive: true, mode: 0o700 })
+    fs.renameSync(legacy, paths.root)
+    return true
+  } catch {
+    // A concurrent migration may already have populated the destination.
+    return false
+  }
+}
+
 export function ensureIsolatedPathsSync(paths: IsolatedPaths): IsolatedPaths {
-  for (const dir of [
-    paths.root,
+  const directories = [
+    ...profileParents(paths),
     paths.home,
+    path.dirname(paths.xdgConfig),
     paths.xdgConfig,
     paths.xdgData,
     paths.xdgState,
     paths.xdgCache,
     paths.tmp,
-  ]) {
+  ]
+  for (const dir of directories) {
+    assertUnlinkedDirectory(dir)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    assertUnlinkedDirectory(dir)
   }
   return paths
+}
+
+/**
+ * Claude Code scopes macOS credentials to the literal config path. Resolve
+ * system aliases such as /tmp *after* verifying the isolated profile. For
+ * a new user-selected folder, leave creation to the client at sign-in.
+ */
+export function canonicalClaudeConfigDir(directory: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "darwin") return directory
+  let parent = path.resolve(directory)
+  assertUnlinkedDirectory(parent)
+  const missing: string[] = []
+  while (!fs.lstatSync(parent, { throwIfNoEntry: false })) {
+    missing.unshift(path.basename(parent))
+    parent = path.dirname(parent)
+  }
+  return path.join(fs.realpathSync(parent), ...missing)
 }
 
 /**
@@ -288,7 +336,8 @@ const AMBIENT_SECRET_EXACT = new Set([
   "OPENCODE_API_KEY",
 ])
 
-const AMBIENT_SECRET_SUFFIX = /(?:_API_KEY|_SECRET_ACCESS_KEY|_AUTH_TOKEN|_CLIENT_SECRET|_BEARER_TOKEN)$/i
+const AMBIENT_SECRET_SUFFIX = /(?:^|_)(?:API_KEY|ACCESS_KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS|PRIVATE_KEY)$/i
+const CLOUD_ENV = /^(?:AWS_|AZURE_|GOOGLE_CLOUD_|GOOGLE_APPLICATION_CREDENTIALS$|CLOUDSDK_|HF_TOKEN_PATH$)/i
 
 /**
  * Copy a host environment for user-facing interactive shells and bash tools, keeping host `HOME`,
@@ -305,7 +354,7 @@ export function stripAmbientSecretsFromEnv(
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue
     if (INTERNAL_SECRET_ENV.test(key)) continue
-    if (!allowAmbient && (AMBIENT_SECRET_EXACT.has(key) || AMBIENT_SECRET_SUFFIX.test(key))) continue
+    if (!allowAmbient && (AMBIENT_SECRET_EXACT.has(key.toUpperCase()) || AMBIENT_SECRET_SUFFIX.test(key) || CLOUD_ENV.test(key))) continue
     out[key] = value
   }
   return out

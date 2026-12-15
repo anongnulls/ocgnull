@@ -17,12 +17,24 @@ During installation (`just install`), `bun install --frozen-lockfile --ignore-sc
 
 Third-party providers and external CLI tools (such as `claude`) have their own authentication, metering, and telemetry policies that `ocgnull` cannot override. Review your provider's terms before using sensitive data.
 
+## Checking the current server and tool activity
+
+In **Settings → Server → Privacy & Security**, the web app shows the selected server’s strict network policy, count of distinct allowlist rules and host credential setting. These are read-only values from the authenticated server. Change the environment on that server and restart it to apply changes. Older servers may omit these values.
+
+Both web timelines show per-tool observations at the end of a turn, including when tools are collapsed. Terminal views and ACP also report available observations. **Attempted** means the instrumented client started a request. **Response from** means it received an HTTP response, including an error status. [Summaries](packages/util/src/tool-network.ts) show only origins. Paths, parameters and credentials are omitted from these summaries. Tool inputs or output can still contain private data.
+
+**Network destinations unknown** flags tools that can make independent connections, including shell commands and extensions. Missing observations do not prove that no connections occurred. Only [instrumented tool requests](packages/util/src/effect/tool-network.ts) are observed. This is not a trace of model traffic, every redirect, native code, or child processes.
+
+The macOS window requests confirmation before opening an external HTTP or HTTPS link in the system browser. The confirmation shows the destination without URL credentials or query parameters. External browsers and separately invoked provider CLIs follow their own network policies.
+
 ## Built-in controls
 
-- **Egress filter and header scrubbing:** [egress-firewall.ts](packages/util/src/security/egress-firewall.ts) blocks known telemetry, relay, and cloud-metadata destinations across patched JS/Bun transports, while [app-node-platform.ts](packages/util/src/effect/app-node-platform.ts) strips optional SDK fingerprinting headers. Setting `OCGNULL_STRICT_EGRESS=1` on the server restricts covered transports to loopback and hosts listed in `OCGNULL_ALLOWED_EGRESS_HOSTS` (or legacy `OCGNULL_ALLOWED_HOSTS`; each entry matches subdomains, while built-in exclusions remain blocked). Policy denials raise `ERR_OCGNULL_EGRESS_BLOCKED`.
+- **Egress filter and header scrubbing:** [egress-firewall.ts](packages/util/src/security/egress-firewall.ts) blocks known telemetry, relay, and cloud-metadata destinations across patched JS/Bun transports, while [app-node-platform.ts](packages/util/src/effect/app-node-platform.ts) strips optional SDK fingerprinting headers. Setting `OCGNULL_STRICT_EGRESS=1` on the server restricts covered transports to loopback and hosts listed in `OCGNULL_ALLOWED_EGRESS_HOSTS` (or legacy `OCGNULL_ALLOWED_HOSTS`; each entry matches subdomains, while built-in exclusions remain blocked). Policy denials raise `ERR_OCGNULL_EGRESS_BLOCKED`. The fetch wrapper removes custom headers on automatic cross-origin redirects and refuses to replay requests with methods other than GET or HEAD to a new origin.
 - **Untrusted workspace protection:** Project-local plugins (`OCGNULL_ALLOW_PROJECT_PLUGINS`) and remote configuration URLs (`OCGNULL_ALLOW_REMOTE_CONFIG_URLS`) are disabled by default.
 - **Provider account separation and ambient-auth gate:** Ambient host provider API-key/OAuth environment variables and cloud SDK credential chains (`~/.aws`, `~/.config/gcloud`, `~/.azure`, `fromNodeProviderChain`, `GoogleAuth` ADC, `az account get-access-token`) are ignored by default unless `OCGNULL_ALLOW_AMBIENT_AUTH=1` is set. Google plan sign-in requires your own Desktop OAuth client credentials (`OCGNULL_GOOGLE_CLIENT_ID` / `OCGNULL_GOOGLE_CLIENT_SECRET`). Claude Code runs in an isolated `<OCGNULL_HOME>/providers/claude` profile (auto-migrating legacy `<OCGNULL_HOME>/claude`) with a bare synthetic `HOME` and `XDG_*`; on macOS, [isolated-macos-keychain.ts](packages/util/src/isolated-macos-keychain.ts) provisions and unlocks a per-profile `0600` file keychain (`<synthetic HOME>/Library/Keychains/isolated.keychain-db`, companion `0600` `.keychain-pass`, and `Library/Preferences/com.apple.security.plist`) with strict symlink-traversal guards so the host Login Keychain is never touched, and `ocgnull auth login claude-agent` manages isolated sign-in (failing closed with `ERR_OCGNULL_EGRESS_BLOCKED` under `OCGNULL_STRICT_EGRESS=1`). Local stdio MCP servers spawn with `extendEnv: false` under `<OCGNULL_HOME>/mcp/<server>/{home,xdg}`, and PTY daemon sockets default to `<OCGNULL_HOME>/run/pty` (falling back to `/tmp` only when Unix `sun_path` limits are exceeded). See [README.md](README.md#provider-accounts).
 - **Boundaries:** JavaScript-level egress checks cannot confine arbitrary native binaries or child processes spawned by tools. Use OS-level sandboxing, a separate user account, or a VM when working with untrusted code.
+
+On macOS, sign-in, sign-out, status checks and model requests pass the same physical configuration path to Claude Code. This keeps system aliases such as `/tmp` and `/private/tmp` in one credential scope. An existing sign-in created under an alias may need to be repeated with `ocgnull auth login claude-agent`. The client does not copy credentials between scopes. Use real directories for the storage root and isolated profile. Linked profile directories are rejected before provisioning.
 
 ## Removed upstream surfaces and manifests
 
@@ -42,8 +54,10 @@ just test-egress
 ```
 
 - `just audit-privacy` validates repository manifests, lockfiles, banned domains across source and compiled bundles, monochrome CSS rules, locale integrity, and user-facing strings.
-- `just test-egress` runs with `OCGNULL_REQUIRE_OS_SANDBOX=1` using network namespaces + syscall tracing on Linux (`unshare -Urn`, `strace`, `LD_PRELOAD`) or `sandbox-exec` on macOS. On Linux runners where unprivileged user namespaces are disabled, `OCGNULL_ALLOW_SUDO_NETNS=1` enables a non-interactive `sudo` namespace fallback for the test harness only.
+- `just test-egress` runs with `OCGNULL_REQUIRE_OS_SANDBOX=1` using network and mount namespaces on Linux (`unshare -Urmn` with common resolver sockets masked). Each traced Linux fixture checks its `strace` socket records and `LD_PRELOAD` DNS records against loopback controls. The macOS `sandbox-exec` test checks IP and DNS containment but cannot count blocked attempts. On Linux runners where unprivileged user namespaces are disabled, `OCGNULL_ALLOW_SUDO_NETNS=1` enables a non-interactive `sudo` namespace fallback for the test harness only.
 - [scripts/test-egress.mjs](scripts/test-egress.mjs) exercises cold CLI inspection, an interactive PTY session, a loopback model turn with header inspection, untrusted repository isolation, local web server CORS/CSP policy, silence under ambient provider/OTLP environment variables, and sentinel-leak regression checks covering harness/MCP synthetic homes, ambient-auth opt-in (`OCGNULL_ALLOW_AMBIENT_AUTH=1`), and PTY socket relocation.
+
+The runtime suite also invokes the compiled executable and, on macOS, the app’s bundled helper from disposable directories. It verifies that the staged Claude Agent SDK initializes a local test CLI under the isolated profile and reports the signed-out state. No live subscription is used.
 
 ## Evaluating live workflows
 

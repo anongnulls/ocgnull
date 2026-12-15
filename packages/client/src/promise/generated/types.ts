@@ -6,6 +6,7 @@ export type ServerInfo = {
   hostname?: string | undefined
   urls: Array<string>
   paths: { tmp: string }
+  privacy?: { strictEgress: boolean; allowedHostCount: number; ambientAuth: boolean } | undefined
   capabilities?: { persistentPty?: boolean | undefined } | undefined
 }
 

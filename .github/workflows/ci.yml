@@ -32,7 +32,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22.19.0"
+          node-version: "22.24.0"
 
       - name: Install platform build and test dependencies
         if: runner.os == 'Linux'
@@ -40,18 +40,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc iproute2 strace util-linux python3 unzip
 
-      - name: Install verified Bun 1.4.4 and just 1.59.0
+      - name: Install verified Bun 1.4.5 and just 1.59.0
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Linux ]]; then
             bun_target=bun-linux-x64
-            bun_sha=bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c
+            bun_sha=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb
             just_target=x86_64-unknown-linux-musl
             just_sha=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
           else
             xcrun --find clang
             bun_target=bun-darwin-aarch64
-            bun_sha=c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510
+            bun_sha=b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10
             just_target=aarch64-apple-darwin
             just_sha=6574cea774ed4cae12e24b6aa11857de33e80dab4667cf628fd5840df96a2a9d
           fi
@@ -60,11 +60,14 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-$just_target.tar.gz" -o just.tar.gz
           echo "$just_sha  just.tar.gz" | shasum -a 256 -c -
           tar -xzf just.tar.gz -C just-tool just
-          curl -fsSL --retry 3 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/$bun_target.zip" -o bun.zip
+          curl -fsSL --retry 3 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/$bun_target.zip" -o bun.zip
           echo "$bun_sha  bun.zip" | shasum -a 256 -c -
           unzip -q bun.zip "$bun_target/bun"
           install -m 0755 "$bun_target/bun" just-tool/bun
           echo "$RUNNER_TEMP/just-tool" >> "$GITHUB_PATH"
+
+      - name: Audit locked dependencies including development tools
+        run: bun audit --audit-level=low
 
       - name: Install from source in a temporary directory
         env:

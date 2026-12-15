@@ -7,6 +7,7 @@
 All runtime and build dependencies are locked in `bun.lock` and installed with `--ignore-scripts`.
 
 ### Permissive Dependencies (Tier 1)
+- **OpenTUI JavaScript packages** (`@opentui/core`, `@opentui/solid`, `@opentui/keymap`) — MIT License. Copyright (c) 2025 opentui. The CLI and macOS app include `licenses/LICENSE-OPENTUI`.
 - **Effect** (`effect`, `@effect/platform-node`, `@effect/sql-sqlite-bun`) — MIT License
 - **SolidJS** (`solid-js`, `@solidjs/router`, `@solidjs/meta`) — MIT License
 - **Vite & Tailwind CSS** (`vite`, `tailwindcss`, `@tailwindcss/vite`) — MIT License
@@ -27,14 +28,94 @@ The following Apache-2.0 dependencies are modified via local `patches/` entries 
 
 Per Apache-2.0 §4(d), `@pierre/trees` (`NOTICE.md`) includes code derived from `@headless-tree/core` (`https://github.com/lukasbach/headless-tree`), licensed under the MIT License, Copyright (c) 2023 Lukas Bach.
 
+### UI motion and desktop voice adaptations
+
+The files below come from the MIT-licensed anomalyco/opencode tree pinned in
+`gnull-contract.json`. Copyright (c) 2025 opencode. The full MIT grant is
+in `LICENSE`. The references describe the ancestry of these TypeScript
+ports. No additional code from their original projects is included.
+
+- `packages/ui/src/motion` is Kit Langton’s own port of `@problems/motion`
+  (team-board, packages/motion, 873f5d5), contributed in
+  https://github.com/anomalyco/opencode/commit/dc65b8dcd7ccbb5da845303f235b9447262f148e.
+  Upstream changed style and tests and omitted the playground and SwiftUI
+  comparison. The port’s MIT grant is copied from `packages/ui/LICENSE`
+  into that directory and distributed as `licenses/LICENSE-MOTION`.
+- `packages/app/src/voice/gate-machine.ts` derives from upstream’s adaptation
+  of `voice-lab` QuietGate, contributed in 28ea040f05e66ed72957a00751b09f9656a013e6
+  and converted to a state machine in f5783b0592f5bd43595273e09f4cf97437869032.
+- `packages/app/src/voice/search.ts` and `packages/app/src/voice/spec.ts`
+  adapt the same project's iOS VoiceSessionSearch, VoiceDelegatorWorkspace,
+  VoiceDelegator.swift, VoiceInstructions (VoiceTranscript.swift) and
+  docs/voice-gpt-live.md. The TypeScript ports are from 28ea040f05e66ed72957a00751b09f9656a013e6
+  and ccab57a25d41cb312edbab1f5e86bd076d1bdaae. The fork changed the voice
+  assistant and delegation prompts to remove product-specific identities.
+
+### Adapted parser and options
+
+`packages/ai/src/protocols/utils/partial-json.ts` and
+`packages/ai/src/protocols/utils/partial-json-options.ts` share this MIT notice.
+
+Adapted from partial-json by the Promplate Dev Team:
+https://github.com/promplate/partial-json-parser-js
+
+MIT License
+
+Copyright (c) 2023 Promplate Dev Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### KaTeX and bundled math fonts
+
+The locked KaTeX distribution includes the math fonts in `dist/fonts`.
+The original package license is also shipped as `licenses/LICENSE-KATEX`.
+
+The MIT License (MIT)
+
+Copyright (c) 2013-2020 Khan Academy and other contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ### Weak-Copyleft & Asset Dependencies (Tier 2 — Registered & Bundled Notices)
-- **OpenTUI Native Core** (`@opentui/core`, `@opentui/core-*`, `@opentui/solid`, `@opentui/keymap`) — **`MIT AND LGPL-2.1-or-later`** (runtime).
+- **OpenTUI native platform packages** (`@opentui/core-*`) — **`MIT AND LGPL-2.1-or-later`** (runtime).
   - Upstream repository: `https://github.com/anomalyco/opentui` (pinned release tag: `v0.9.13`).
   - The prebuilt platform libraries `@opentui/core-*` statically link a minimal, unmodified, decode-only build of **FFmpeg 9.0.2** (MOV/MP4 demuxing, H.264 video decoding, AAC audio decoding, `libswscale`, `libswresample`; GPL and nonfree components disabled) under `LGPL-2.1-or-later`, along with `zlib` (Zlib License), `libwebp`, `ghostty`, `lcms2`, `yoga`, `wuffs`, `stb`, `gdtoa`, and Zig/LLVM runtime components.
   - **LGPL-2.1 §6 Relinking & Source Rebuild:** Complete OpenTUI source code at `https://github.com/anomalyco/opentui` (`v0.9.13`), `packages/native/scripts/build-ffmpeg.ts`, `src/video-shim.c`, and the pinned FFmpeg 9.0.2 tarball (`https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz`) allow rebuilding and relinking `libopentui` with a modified FFmpeg.
   - **H.264/AAC Patent & Local-Build-Only Notice:** H.264/AVC and AAC decoding may be subject to third-party patents in certain jurisdictions. Local builds containing statically linked FFmpeg are strictly for personal, non-redistributable use.
   - Complete license texts, patent notices, and FFmpeg source/relink build instructions (`LICENSE-FFMPEG`, `FFMPEG-SOURCE.md`, `LICENSE-*`, `PATENTS-*`, `AUTHORS-*`) are copied into `packages/cli/dist/cli-<target>/licenses/` during `just build` / `just install` (and into `packages/cli/dist/ocgnull.app/Contents/Resources/licenses/` on macOS). Compiled CLI distribution manifests declare `"license": "MIT AND LGPL-2.1-or-later"`.
-- **BetterOffice & BetterOffice Fonts** (`@betteroffice/docx`, `@betteroffice/xlsx`, `@betteroffice/pptx`, `@betteroffice/fonts`) — **`Apache-2.0 AND OFL-1.1`** (runtime preview engines under Apache-2.0; bundled Office preview fonts under SIL OFL 1.1 and Apache-2.0, including Reserved Font Names `Source`, `Carlito`, `Liberation`, and `Selawik`; Apache-2.0 §4(d) attribution notice in `packages/app/src/settings/about/notices/betteroffice-notice.txt`, bundled into `packages/app/dist/licenses/`, `packages/cli/dist/cli-<target>/licenses/`, and `ocgnull.app/Contents/Resources/licenses/`).
+- **BetterOffice & BetterOffice Fonts** (`@betteroffice/docx`, `@betteroffice/xlsx`, `@betteroffice/pptx`, `@betteroffice/fonts`) — **`Apache-2.0 AND OFL-1.1`** (runtime preview engines under Apache-2.0; bundled Office preview fonts under SIL OFL 1.1 and Apache-2.0, with per-family copyright, Reserved Font Names and full license texts in `licenses/OFL-*.txt`, also copied alongside the web fonts in `_assets/`; Apache-2.0 §4(d) attribution notice in `packages/app/src/settings/about/notices/betteroffice-notice.txt`, bundled into `packages/app/dist/licenses/`, `packages/cli/dist/cli-<target>/licenses/`, and `ocgnull.app/Contents/Resources/licenses/`).
 - **Can I Use Database** (`caniuse-lite`) — **`CC-BY-4.0`** (browser compatibility data, build/asset).
 - **Lightning CSS** (`lightningcss`, `lightningcss-*`) — **`MPL-2.0`** (strictly dev/build-time CSS transformer; not shipped as a runtime binary dependency; upstream source available at `https://github.com/parcel-bundler/lightningcss`).
 - **CommonMark Specification Fixtures** (`commonmark-spec`) — **`CC-BY-SA-4.0`** (strictly dev/test fixture dependency; not bundled into runtime outputs).
