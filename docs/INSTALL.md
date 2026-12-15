@@ -48,7 +48,7 @@ Recipe overview:
 
 ### Optional CLI link and macOS app copy
 
-By default, `just install` writes nothing outside the checkout. Set unused destination directories before running `just install` to link the CLI onto `PATH` or copy the macOS `.app`:
+By default, the build outputs stay in the checkout. Package managers and compilers can use external caches and temporary directories. Set unused destination directories before running `just install` to link the CLI onto `PATH` or copy the macOS `.app`:
 
 ```sh
 OCGNULL_BIN_DIR="$HOME/.local/bin" \

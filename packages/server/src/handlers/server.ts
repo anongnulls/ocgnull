@@ -4,6 +4,8 @@ import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { ForbiddenError, UnauthorizedError } from "@opencode/protocol/errors"
+import { isAmbientAuthAllowed } from "@opencode/util/isolation"
+import { getAllowedEgressHosts, isStrictEgressEnabled } from "@opencode/util/security/egress-firewall"
 import { Api } from "../api"
 import { ServerAuth } from "../auth"
 import { ServerInfo } from "../server-info"
@@ -30,6 +32,11 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             hostname: hostname() || undefined,
             urls: info.urls(),
             paths: info.paths,
+            privacy: {
+              strictEgress: isStrictEgressEnabled(),
+              allowedHostCount: new Set(getAllowedEgressHosts()).size,
+              ambientAuth: isAmbientAuthAllowed(),
+            },
             capabilities: { persistentPty: PersistentPty.available },
           }
         }),

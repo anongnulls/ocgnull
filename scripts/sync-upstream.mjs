@@ -45,9 +45,10 @@ function records(output) {
   return output.slice(0, -1).split("\0")
 }
 
-function changePaths(command, files) {
+function changePaths(command, files, env) {
   if (files.length === 0) return
   git(["--literal-pathspecs", ...command, "--pathspec-from-file=-", "--pathspec-file-nul"], {
+    env,
     input: files.join("\0") + "\0",
   })
 }
@@ -111,6 +112,7 @@ function coveredBy(file, roots) {
 }
 
 function removeOnMerge(file) {
+  if (/(^|\/)(\.gitmodules|UPSTREAM_[^/]*\.md)$/i.test(file)) return true
   if (/(^|\/)\.(agents|claude|cursor|cursorrules|codex|opencode|gemini|vscode|zed)(\/|$)/i.test(file)) return true
   if (file !== "AGENTS.md" && /(^|\/)(AGENTS|CLAUDE)\.md$/i.test(file)) return true
   if ((file === ".github" || file.startsWith(".github/")) && !protectedPaths.has(file)) return true
@@ -119,7 +121,7 @@ function removeOnMerge(file) {
 
 function isTripwirePath(file) {
   return (
-    file === ".gitmodules" ||
+    /(^|\/)\.gitmodules$/i.test(file) ||
     /(^|\/)(AGENTS|CLAUDE|SKILL)\.md$/i.test(file) ||
     /(^|\/)\.(agents|claude|cursor|codex|opencode|gemini)(\/|$)/i.test(file)
   )
@@ -150,14 +152,15 @@ function escaped(name) {
   )
 }
 
-function summarize(revisions) {
+function summarize(revisions, env) {
+  const diff = (args) => gitOut(args, { env })
   const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", ...revisions]
-  const entries = records(gitOut([...args, "--name-status", "--"]))
+  const entries = records(diff([...args, "--name-status", "--"]))
   const labels = new Map()
   for (const [label, pattern] of Object.entries(patterns)) {
     if (!pattern) continue
     const paths = records(
-      gitOut([
+      diff([
         ...args,
         "--name-only",
         "-i",
@@ -196,37 +199,48 @@ function summarize(revisions) {
   return { lines, tripwires }
 }
 
-function buildScrubbedTree(commitSha) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-scrub-idx-"))
-  const indexFile = path.join(tmpDir, "index")
-  const env = { GIT_INDEX_FILE: indexFile }
-  try {
-    git(["read-tree", commitSha], { env })
-    const allFiles = records(gitOut(["ls-files", "-z"], { env }))
-    const toRemove = allFiles.filter(removeOnMerge)
-    if (toRemove.length > 0) {
-      git(
-        ["--literal-pathspecs", "rm", "--cached", "--force", "--quiet", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        { env, input: toRemove.join("\0") + "\0" },
-      )
-    }
-    return gitOut(["write-tree"], { env }).trim()
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+function buildScrubbedTree(commitSha, source) {
+  const env = { ...source, GIT_WORK_TREE: ROOT, GIT_INDEX_FILE: path.join(source.GIT_DIR, commitSha + ".index") }
+  git(["read-tree", commitSha], { env })
+  const entries = records(gitOut(["ls-files", "--stage", "-z"], { env }))
+  const toRemove = entries.flatMap((entry) => {
+    const file = entry.slice(entry.indexOf("\t") + 1)
+    return entry.startsWith("160000 ") || removeOnMerge(file) ? [file] : []
+  })
+  if (toRemove.length) {
+    git(["update-index", "--force-remove", "-z", "--stdin"], { env, input: toRemove.join("\0") + "\0" })
   }
+  return gitOut(["write-tree"], { env }).trim()
 }
 
-function purgeEphemeralGitState(ephemeralShas, preserveBaseline = false, oldBaseSha = "") {
-  const gitDir = path.resolve(ROOT, gitOut(["rev-parse", "--git-dir"]).trim())
-  for (const meta of ["FETCH_HEAD", "ORIG_HEAD", "CHERRY_PICK_HEAD", "MERGE_MSG"]) {
-    fs.rmSync(path.join(gitDir, meta), { force: true })
+// Materialize only staged blobs (including conflict stages) in the fork.
+// No upstream history, tags, or dropped files need to enter its object store.
+function retainIndexBlobs(source, tmpDir) {
+  const entries = records(gitOut(["ls-files", "--stage", "-z"], { env: source }))
+  const ids = new Set(entries.filter((entry) => !entry.startsWith("160000 ")).map((entry) => entry.split(" ")[1]))
+  if (!ids.size) return
+  const report = gitOut(["cat-file", "--batch-check=%(objectname)"], { input: [...ids].join("\n") + "\n" })
+  const missing = report.split("\n").filter((line) => line.endsWith(" missing")).map((line) => line.split(" ")[0])
+  if (!missing.length) return
+  const file = path.join(tmpDir, "staged.pack")
+  const output = fs.openSync(file, "wx", 0o600)
+  try {
+    const pack = spawnSync("git", ["pack-objects", "--stdout"], {
+      cwd: ROOT,
+      env: { ...process.env, ...source },
+      stdio: ["pipe", output, "pipe"],
+      input: missing.join("\n") + "\n",
+    })
+    requireState(pack.status === 0, "Could not collect staged file data.")
+  } finally {
+    fs.closeSync(output)
   }
-  git(["-c", "gc.pruneExpire=now", "gc", "--prune=now", "--quiet"])
-  for (const sha of ephemeralShas) {
-    if (!sha) continue
-    if (preserveBaseline && sha === oldBaseSha) continue
-    const probe = git(["cat-file", "-e", sha], { allowed: [0, 1, 128] })
-    requireState(probe.status !== 0, "Ephemeral upstream object still present in .git/objects: " + sha.slice(0, 12))
+  const input = fs.openSync(file, "r")
+  try {
+    const save = spawnSync("git", ["index-pack", "--stdin"], { cwd: ROOT, stdio: [input, "pipe", "pipe"] })
+    requireState(save.status === 0, "Could not preserve staged file data.")
+  } finally {
+    fs.closeSync(input)
   }
 }
 
@@ -282,27 +296,26 @@ function sync(argv) {
   }
 
   const oldBaseSha = contract.baselineCommit.toLowerCase()
-  const baselineAlreadyReachable = git(["cat-file", "-e", oldBaseSha], { allowed: [0, 1, 128] }).status === 0
-
-  let targetSha = ""
-  let eOld = ""
-  let eNew = ""
+  const upstream = gitOut(["remote", "get-url", "upstream"]).trim()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ocgnull-upstream-"))
+  const scratch = { GIT_DIR: path.join(tmpDir, "source.git") }
   try {
-    // Ephemerally fetch baseline (if absent) and target without saving remote tags or refs.
-    if (!baselineAlreadyReachable) {
-      git(["fetch", "--no-tags", "--no-recurse-submodules", "upstream", oldBaseSha])
-      const fetchedBase = gitOut(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).trim()
-      requireState(fetchedBase === oldBaseSha, "Fetched baseline revision mismatch.")
+    git(["init", "--bare", "--quiet", scratch.GIT_DIR])
+    function fetchCommit(revision) {
+      git(["fetch", "--no-tags", "--no-recurse-submodules", "--", upstream, revision], { env: scratch })
+      return gitOut(["rev-parse", "--verify", "FETCH_HEAD^{commit}"], { env: scratch }).trim()
     }
-
-    git(["fetch", "--no-tags", "--no-recurse-submodules", "upstream", sha ? ref.toLowerCase() : "refs/tags/" + ref])
-    targetSha = gitOut(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).trim()
+    requireState(fetchCommit(oldBaseSha) === oldBaseSha, "Fetched baseline revision mismatch.")
+    const targetSha = fetchCommit(sha ? ref.toLowerCase() : "refs/tags/" + ref)
     requireState(!sha || targetSha === ref.toLowerCase(), "Fetched revision mismatch.")
     requireState(targetSha !== oldBaseSha, "Requested revision is already the current baseline.")
 
+    const absent = (sha) => git(["cat-file", "-e", sha], { allowed: [0, 1, 128] }).status !== 0
+    requireState(absent(targetSha) && absent(oldBaseSha), "Raw upstream history already present in the fork.")
+
     // Check ignored-file collisions against incoming scrubbed changes before modifying worktree.
     const writes = new Set(
-      records(gitOut(["diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", oldBaseSha, targetSha, "--"])).filter(
+      records(gitOut(["diff", "--no-renames", "--name-only", "--diff-filter=d", "-z", oldBaseSha, targetSha, "--"], { env: scratch })).filter(
         (file) => !removeOnMerge(file),
       ),
     )
@@ -312,22 +325,24 @@ function sync(argv) {
       "An incoming change overlaps an ignored local file.",
     )
 
-    const incoming = summarize([oldBaseSha, targetSha])
-
-    // Build scrubbed trees and two unreferenced ephemeral commits, then ORT cherry-pick --no-commit.
-    const cleanOldTree = buildScrubbedTree(oldBaseSha)
-    const cleanNewTree = buildScrubbedTree(targetSha)
-    eOld = gitOut(["commit-tree", cleanOldTree, "-m", "ephemeral scrubbed base"]).trim()
-    eNew = gitOut(["commit-tree", cleanNewTree, "-p", eOld, "-m", "ephemeral scrubbed target"]).trim()
-
-    git(["cherry-pick", "--no-commit", "-X", "find-renames=75%", eNew], { allowed: [0, 1] })
-    requireState(gitOut(["rev-parse", "HEAD"]).trim() === head, "HEAD moved unexpectedly during sync.")
-
-    // Sweep any removed paths and restore all protected fork stubs/themes from HEAD.
-    const files = [...new Set(records(gitOut(["ls-files", "-z"])))]
-    const removed = files.filter(removeOnMerge)
-    changePaths(["rm", "-rf", "--quiet"], removed)
-    changePaths(["restore", "--no-overlay", "--source=" + head, "--staged", "--worktree"], [...protectedPaths])
+    const incoming = summarize([oldBaseSha, targetSha], scratch)
+    const cleanOldTree = buildScrubbedTree(oldBaseSha, scratch)
+    const cleanNewTree = buildScrubbedTree(targetSha, scratch)
+    const eOld = gitOut(["commit-tree", cleanOldTree, "-m", "ephemeral scrubbed base"], { env: scratch }).trim()
+    const eNew = gitOut(["commit-tree", cleanNewTree, "-p", eOld, "-m", "ephemeral scrubbed target"], { env: scratch }).trim()
+    const source = { GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(scratch.GIT_DIR, "objects") }
+    let removed = []
+    try {
+      git(["cherry-pick", "--no-commit", "-X", "find-renames=75%", eNew], { env: source, allowed: [0, 1] })
+      requireState(gitOut(["rev-parse", "HEAD"]).trim() === head, "HEAD moved unexpectedly during sync.")
+      const files = [...new Set(records(gitOut(["ls-files", "-z"], { env: source })))]
+      removed = files.filter(removeOnMerge)
+      changePaths(["rm", "-rf", "--quiet"], removed, source)
+      changePaths(["restore", "--no-overlay", "--source=" + head, "--staged", "--worktree"], [...protectedPaths], source)
+    } finally {
+      retainIndexBlobs(source, tmpDir)
+    }
+    requireState([oldBaseSha, targetSha, eOld, eNew].every(absent), "Unexpected upstream history in fork.")
     requireState(
       !records(gitOut(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])).some(removeOnMerge),
       "Removed-path check failed.",
@@ -338,8 +353,6 @@ function sync(argv) {
     const conflicts = records(gitOut(["diff", "--name-only", "--diff-filter=U", "-z"]))
     const unresolved = gitOut(["ls-files", "-u", "-z"])
     const staged = summarize(["--cached", head])
-
-    purgeEphemeralGitState([oldBaseSha, targetSha, eOld, eNew], baselineAlreadyReachable, oldBaseSha)
 
     const reportLines = [
       "# Pending upstream sync (scrubbed-baseline ORT cherry-pick)",
@@ -377,17 +390,8 @@ function sync(argv) {
     fs.writeFileSync(path.join(ROOT, REPORT), reportLines, { encoding: "utf8", flag: "wx", mode: 0o600 })
     requireState(!unresolved && !conflicts.length, "Unresolved sync conflicts. See " + REPORT + ".")
     console.log("Sync staged (single-parent, zero raw upstream objects). Review " + REPORT + " and remove it before committing.")
-  } catch (err) {
-    // Always purge ephemeral objects on early failure too, preserving working-tree state on conflict.
-    const hasReport = Boolean(fs.lstatSync(path.join(ROOT, REPORT), { throwIfNoEntry: false }))
-    if (!hasReport) {
-      try {
-        purgeEphemeralGitState([oldBaseSha, targetSha, eOld, eNew], baselineAlreadyReachable, oldBaseSha)
-      } catch {
-        // Primary error takes precedence.
-      }
-    }
-    throw err
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 }
 

@@ -53,7 +53,7 @@ export function createHomeProjectsController(home: HomeController, options?: { a
 
   const utility: HomeProjectsUtility = {
     settings: openSettings,
-    help: () => platform.openExternal("https://github.com/tenignull/ocgnull/issues"),
+    help: () => platform.openExternal("https://github.com/tenignull/ocgnull#readme"),
   }
 
   if (options?.automations) utility.automations = options.automations

@@ -70,7 +70,7 @@ function Panel(props: Args) {
           </div>
           <Show when={props.mode === "brick breaker"}>
             <p data-component="new-session-tip" class="mt-3 text-center text-13-regular text-v2-text-text-muted">
-              Pull the lodger out of the final “e”, then drag it from its perch onto the composer. Click to launch;
+              Pull the lodger out of the last socket, then drag it from its perch onto the composer. Click to launch;
               Escape to quit.
             </p>
           </Show>

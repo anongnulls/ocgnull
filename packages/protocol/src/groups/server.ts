@@ -12,6 +12,14 @@ export const ServerInfo = Schema.Struct({
   paths: Schema.Struct({
     tmp: Schema.String,
   }),
+  // Share effective switches only. Keep hostnames from the allowlist and credentials private.
+  privacy: Schema.optional(
+    Schema.Struct({
+      strictEgress: Schema.Boolean,
+      allowedHostCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+      ambientAuth: Schema.Boolean,
+    }),
+  ),
   // Optional at every level so clients still decode servers that predate a capability.
   capabilities: Schema.optional(
     Schema.Struct({

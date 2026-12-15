@@ -6,7 +6,12 @@ export const SERVER_HEALTH_POLL_MS = 10_000
 
 /** The answer of one `/api/info` probe. */
 export type ServerProbeResult =
-  | { readonly type: "healthy"; readonly version?: string; readonly hostname?: string }
+  | {
+      readonly type: "healthy"
+      readonly version?: string
+      readonly hostname?: string
+      readonly privacy?: { strictEgress: boolean; allowedHostCount: number; ambientAuth: boolean }
+    }
   | { readonly type: "unauthorized" }
   | { readonly type: "unreachable" }
 

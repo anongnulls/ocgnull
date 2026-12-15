@@ -288,7 +288,8 @@ const AMBIENT_SECRET_EXACT = new Set([
   "OPENCODE_API_KEY",
 ])
 
-const AMBIENT_SECRET_SUFFIX = /(?:_API_KEY|_SECRET_ACCESS_KEY|_AUTH_TOKEN|_CLIENT_SECRET|_BEARER_TOKEN)$/i
+const AMBIENT_SECRET_SUFFIX = /(?:^|_)(?:API_KEY|ACCESS_KEY|TOKEN|PASSWORD|SECRET|CREDENTIALS|PRIVATE_KEY)$/i
+const CLOUD_ENV = /^(?:AWS_|AZURE_|GOOGLE_CLOUD_|GOOGLE_APPLICATION_CREDENTIALS$|CLOUDSDK_|HF_TOKEN_PATH$)/i
 
 /**
  * Copy a host environment for user-facing interactive shells and bash tools, keeping host `HOME`,
@@ -305,7 +306,7 @@ export function stripAmbientSecretsFromEnv(
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue
     if (INTERNAL_SECRET_ENV.test(key)) continue
-    if (!allowAmbient && (AMBIENT_SECRET_EXACT.has(key) || AMBIENT_SECRET_SUFFIX.test(key))) continue
+    if (!allowAmbient && (AMBIENT_SECRET_EXACT.has(key.toUpperCase()) || AMBIENT_SECRET_SUFFIX.test(key) || CLOUD_ENV.test(key))) continue
     out[key] = value
   }
   return out

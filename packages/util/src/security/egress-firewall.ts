@@ -71,9 +71,12 @@ export class EgressBlockedError extends Error {
   readonly code = "ERR_OCGNULL_EGRESS_BLOCKED"
   readonly url: string
   constructor(url: string, reason: string) {
-    super(`[ERR_OCGNULL_EGRESS_BLOCKED] Outbound request blocked (${reason}): ${url}`)
+    // Error messages and enumerable fields can both reach logs and the UI.
+    const parsed = URL.parse(url)
+    const destination = parsed?.host ? `${parsed.protocol}//${parsed.host}` : "unknown destination"
+    super(`[ERR_OCGNULL_EGRESS_BLOCKED] Outbound request blocked (${reason}): ${destination}`)
     this.name = "EgressBlockedError"
-    this.url = url
+    this.url = destination
   }
 }
 
@@ -279,7 +282,7 @@ export function getAllowedEgressHosts(): string[] {
     .join(",")
   return combined
     .split(",")
-    .map((s) => normalizeHost(s))
+    .map((s) => normalizeHost(s).replace(/^(?:\*\.|\.)/, ""))
     .filter(Boolean)
 }
 
@@ -287,13 +290,13 @@ export function checkHostAllowed(hostname: string): { allowed: true } | { allowe
   const h = normalizeHost(hostname)
   if (!h) return { allowed: false, reason: "empty hostname" }
   if (isImdsHost(h)) {
-    return { allowed: false, reason: `blocked cloud metadata host ${h}` }
+    return { allowed: false, reason: "blocked cloud metadata host" }
   }
   if (isLoopbackHost(hostname)) {
     return { allowed: true }
   }
   if (isBannedHost(h)) {
-    return { allowed: false, reason: `banned host ${h}` }
+    return { allowed: false, reason: "banned host" }
   }
   if (isStrictEgressEnabled()) {
     const allowedHosts = getAllowedEgressHosts()
@@ -579,15 +582,28 @@ export function guardOutboundFetch(
         response.status === 303 || ((response.status === 301 || response.status === 302) && prevMethod === "POST")
           ? "GET"
           : prevMethod
-      currentUrl = nextUrl
-      currentInput = nextUrl
+      const destination = new URL(nextUrl)
+      if (!["http:", "https:"].includes(destination.protocol) || destination.username || destination.password) {
+        throw new EgressBlockedError(nextUrl, "unsafe redirect target")
+      }
+      const crossOrigin = destination.origin !== new URL(currentUrl).origin
       const nextHeaders = scrubOutboundHeaders(new Headers(currentInit?.headers ?? reqHeaders), {
         preserveLocalRpc: preserveLocalRpcOnLoopback && isLoopbackUrl(nextUrl),
       })
-      if (new URL(nextUrl).origin !== (url ? new URL(url).origin : "")) {
-        nextHeaders.delete("authorization")
-        nextHeaders.delete("cookie")
+      if (crossOrigin) {
+        // Providers may use arbitrary header names for credentials. Forward
+        // only negotiation headers, and never replay a prompt to a new origin.
+        if (nextMethod !== "GET" && nextMethod !== "HEAD") {
+          throw new EgressBlockedError(nextUrl, "cross-origin request replay")
+        }
+        for (const key of [...nextHeaders.keys()]) {
+          if (key !== "accept" && key !== "accept-encoding") nextHeaders.delete(key)
+        }
+      } else if (nextMethod !== prevMethod) {
+        for (const key of ["content-type", "content-length", "content-encoding", "transfer-encoding"]) nextHeaders.delete(key)
       }
+      currentUrl = nextUrl
+      currentInput = nextUrl
       currentInit = {
         ...currentInit,
         method: nextMethod,

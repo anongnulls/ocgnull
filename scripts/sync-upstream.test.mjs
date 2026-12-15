@@ -120,6 +120,9 @@ function fixture(t, { conflict = false, directory, collision = false, rename = f
     ".github/workflows/new.yml",
     "nested/AGENTS.md",
     "nested/.vscode/settings.json",
+    ".gitmodules",
+    "nested/.gitmodules",
+    "UPSTREAM_MERGE_REPORT.md",
   ]) {
     write(remote, name, "")
   }
@@ -138,7 +141,10 @@ function fixture(t, { conflict = false, directory, collision = false, rename = f
     write(local, "lib/nested/local.cache", "ignored")
     if (collision) write(remote, "lib/nested/local.cache", "incoming")
   }
-  const target = commit(remote)
+  git(remote, "add", ".")
+  git(remote, "update-index", "--add", "--cacheinfo", "160000," + baseline + ",submodule")
+  git(remote, "commit", "-qm", "update")
+  const target = git(remote, "rev-parse", "HEAD")
   git(remote, "tag", "v2.0.0", target)
   return {
     run: (...args) => spawnSync(process.execPath, [script, ...args], { cwd: local, env, encoding: "utf8" }),
@@ -176,7 +182,22 @@ test("scrubbed-baseline tag sync applies ORT delta, restores stubs, and purges r
   assert.match(output, /new\.js.*network/)
   assert.match(output, /nested\/AGENTS\.md.*tripwire/)
   assert.ok(output.includes(ci))
+  assert.match(output, /nested\/\.gitmodules.*tripwire/)
+  assert.equal(f.exists("submodule"), false)
+  assert.equal(f.exists("nested/.gitmodules"), false)
   assert.ok(!output.includes("sample-action") && !output.includes("<1>"))
+})
+
+test("sync preserves recovery objects and previous refs even after a failed fetch", (t) => {
+  const f = fixture(t)
+  const orphan = f.git("commit-tree", f.git("rev-parse", "HEAD^{tree}"), "-m", "prior local work")
+  f.git("update-ref", "ORIG_HEAD", f.head)
+  for (const [tag, status] of [["v1.0.2", 1], ["v2.0.0", 0]]) {
+    const r = f.run(tag)
+    assert.equal(r.status, status, r.stderr)
+    assert.equal(f.git("rev-parse", "ORIG_HEAD"), f.head)
+    assert.equal(f.gitStatus("cat-file", "-e", orphan), 0)
+  }
 })
 
 test("ORT rename detection preserves fork edits across upstream file renames", (t) => {
@@ -231,6 +252,8 @@ test("manual conflicts return failure with a report and zero raw upstream object
   assert.notEqual(f.gitStatus("cat-file", "-e", f.target), 0)
   assert.equal(f.git("diff", "--name-only", "--diff-filter=U"), "shared.txt")
   assert.equal(f.read(ci), "local")
+  assert.equal(f.git("show", ":1:shared.txt"), "original")
+  assert.equal(f.git("show", ":3:shared.txt"), "remote")
   assert.match(f.read(report), /Unresolved paths[\s\S]*shared\.txt/)
 })
 

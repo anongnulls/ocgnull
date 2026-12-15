@@ -1425,6 +1425,17 @@ export const dict = {
   "settings.shortcuts.description": "Customize shortcuts for common actions",
   "settings.servers.description": "Manage server connections",
   "settings.server.description": "Manage this server’s connection and preferences",
+  "settings.server.privacy": "Privacy & Security",
+  "settings.server.privacy.unknown": "This server has not reported its privacy settings.",
+  "settings.server.privacy.network": "Strict network access",
+  "settings.server.privacy.network.help":
+    "Set {{strict}} to limit covered connections to loopback and {{hosts}}. External tools can still connect independently.",
+  "settings.server.privacy.count": "Host rules configured: {{count}}",
+  "settings.server.privacy.credentials": "Host credentials",
+  "settings.server.privacy.credentials.help":
+    "{{optIn}} lets providers use credentials from the server environment. Restart the server after changing these settings.",
+  "settings.server.privacy.on": "On",
+  "settings.server.privacy.off": "Off",
   "settings.server.section.connection": "Connection",
   "settings.server.switcher.label": "Server",
   "settings.server.switcher.unreachable": "Unreachable",

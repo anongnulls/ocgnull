@@ -43,7 +43,9 @@
       "syntax-diff-add": "#141414",
       "syntax-diff-delete": "#141414",
       "syntax-diff-unknown": "#525252",
-      "surface-critical-base": "#f5f5f5"
+      "surface-critical-base": "#f5f5f5",
+      "surface-critical-strong": "#000000",
+      "text-on-critical-base": "#ffffff"
     },
     "v2Overrides": {
       "v2-grey-50": "#ffffffff",
@@ -204,8 +206,8 @@
       "v2-state-bg-warning": "#f5f5f5ff",
       "v2-state-fg-warning": "#525252ff",
       "v2-state-border-warning": "rgba(0, 0, 0, 0.12)",
-      "v2-state-bg-danger": "#000000ff",
-      "v2-state-fg-danger": "#ffffffff",
+      "v2-state-bg-danger": "#f5f5f5ff",
+      "v2-state-fg-danger": "#000000ff",
       "v2-state-border-danger": "rgba(0, 0, 0, 0.24)",
       "v2-state-bg-info": "#f5f5f5ff",
       "v2-state-fg-info": "#525252ff",
@@ -295,7 +297,9 @@
       "syntax-diff-add": "#ebebeb",
       "syntax-diff-delete": "#ebebeb",
       "syntax-diff-unknown": "#b0b0b0",
-      "surface-critical-base": "#0d0d0d"
+      "surface-critical-base": "#0d0d0d",
+      "surface-critical-strong": "#ffffff",
+      "text-on-critical-base": "#000000"
     },
     "v2Overrides": {
       "v2-grey-50": "#ffffffff",

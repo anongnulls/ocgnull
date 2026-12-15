@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test"
 import { expect, test } from "../component-testing/test"
 
-// A cell of the "c" in the wordmark (column 40, row 2 of the 78×14 pin grid).
+// A cell of the "u" in the wordmark (column 40, row 2 of the 78×14 pin grid).
 const PIN = { x: 40.5 / 78, y: 2.5 / 14 }
 
 // An empty cell above the "o", clear of every pin, side and shadow at rest.
@@ -46,7 +46,7 @@ test("shows a static pin board with reduced motion", async ({ mount, page }) => 
   expect(await requestedFrames(page)).toBe(0)
 })
 
-test("the lodger pops the pin board out and packs it back into the e", async ({ mount, page }) => {
+test("the lodger pops the pin board out and packs it back into the socket", async ({ mount, page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" })
   await mount("app-new-session-wordmark--flat")
   const grip = page.locator('[data-slot="wordmark-lodger-grip"]')

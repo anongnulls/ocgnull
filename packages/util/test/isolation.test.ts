@@ -35,6 +35,18 @@ describe("isolation helpers", () => {
     expect(dir).toBe("/tmp/custom-ocgnull-pty")
   })
 
+  test("shell environments exclude VCS, package registry and cloud credentials by default", () => {
+    const variables = [
+      "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+      "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AZURE_CONFIG_DIR",
+      "GOOGLE_APPLICATION_CREDENTIALS", "HF_TOKEN_PATH", "custom_api_key", "SERVICE_PRIVATE_KEY", "CI_PASSWORD",
+    ]
+    const secrets = Object.fromEntries(variables.map((key) => [key, "fixture"]))
+    const base = { HOME: "/home/test", PATH: "/bin", CARGO_HOME: "/home/test/.cargo" }
+    expect(stripAmbientSecretsFromEnv({ ...base, ...secrets })).toEqual(base)
+    expect(stripAmbientSecretsFromEnv(secrets, { allowAmbientAuth: true })).toEqual(secrets)
+  })
+
   test("stripAmbientSecretsFromEnv strips ambient provider keys and server passwords by default while keeping HOME/PATH", () => {
     const cleaned = stripAmbientSecretsFromEnv({
       HOME: "/tmp/real-home",

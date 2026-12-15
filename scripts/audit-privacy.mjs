@@ -161,6 +161,11 @@ console.log("Inspected " + packageFiles.length + " manifests and " + Object.keys
     fail("Missing or empty root THIRD_PARTY_LICENSES.txt")
   } else {
     const noticesText = fs.readFileSync(noticesPath, "utf8")
+    const parser = fs.readFileSync(path.join(ROOT, "packages/ai/src/protocols/utils/partial-json.ts"), "utf8")
+    const attribution = parser.split(" */", 1)[0].split(/\r?\n/).slice(1).map((line) => line.slice(3)).join("\n")
+    if (!attribution.includes("Copyright (c) 2023 Promplate Dev Team") || !noticesText.includes(attribution)) {
+      fail("THIRD_PARTY_LICENSES.txt must include the complete partial-json attribution and MIT license")
+    }
     const mcpLines = noticesText
       .split(/\r?\n/)
       .filter((line) => /@modelcontextprotocol\/(?:client|core|server)\b/.test(line))
@@ -403,6 +408,13 @@ const exe = cli + "/" + targetDirName + "/bin/ocgnull"
 const app = cli + "/ocgnull.app/Contents"
 if (!ALLOW_MISSING_DIST) {
   requireOutput(exe, true)
+  const notices = fs.readFileSync(path.join(ROOT, "THIRD_PARTY_LICENSES.txt"))
+  const copies = [cli + "/" + targetDirName, cli + "/" + targetDirName + "/licenses"]
+  if (process.platform === "darwin") copies.push(app + "/Resources", app + "/Resources/licenses")
+  for (const dir of copies) {
+    const rel = dir + "/THIRD_PARTY_LICENSES.txt"
+    if (requireOutput(rel) && !fs.readFileSync(path.join(ROOT, rel)).equals(notices)) fail("Outdated attribution: " + rel)
+  }
   requireOutput(cli + "/" + targetDirName + "/node_modules/@anthropic-ai/claude-agent-sdk/package.json")
   const verifyExternalSdkDir = (sdkRelDir) => {
     const sdkAbs = path.join(ROOT, sdkRelDir)

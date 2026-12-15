@@ -11,6 +11,15 @@ import nerdFontsNotice from "./nerd-fonts-notice.txt?raw"
  */
 export const notices = [
   {
+    name: "partial-json",
+    detail: "Promplate Dev Team",
+    detailKey: undefined,
+    url: "https://github.com/promplate/partial-json-parser-js",
+    license: "MIT",
+    notice: "Copyright (c) 2023 Promplate Dev Team",
+    text: crateTexts.find((entry) => entry.id === "mit")!.text,
+  },
+  {
     name: "OpenMono",
     detail: undefined,
     detailKey: "settings.about.notices.openMono" as const,
