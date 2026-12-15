@@ -15,6 +15,25 @@ function hex(value) {
   return full.length === 9 && full.endsWith("ff") ? full.slice(0, 7) : full
 }
 
+function relativeLuminance(color) {
+  const normalized = hex(color)
+  if (!normalized || normalized.length !== 7) return null
+  const channel = (start) => {
+    const s = Number.parseInt(normalized.slice(start, start + 2), 16) / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+}
+
+function contrastRatio(fgColor, bgColor) {
+  const l1 = relativeLuminance(fgColor)
+  const l2 = relativeLuminance(bgColor)
+  if (l1 === null || l2 === null) return null
+  const lighter = Math.max(l1, l2)
+  const darker = Math.min(l1, l2)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
 // Alpha is independent of hue. Handle both comma and space separated components.
 export function chromatic(value) {
   for (const [literal] of value.matchAll(/#[\da-f]{3,8}\b/gi)) {
@@ -106,6 +125,19 @@ function checkThemes(root, read, fail) {
       if (hex((key.startsWith("v2-") ? v2Overrides : overrides)[key]) !== color)
         fail(`Invalid ${mode} web token ${key}`)
     }
+    const contrastPairs = [
+      ["text-base", overrides["text-base"], "surface-base", overrides["surface-base"]],
+      ["v2-text-text-base", v2Overrides["v2-text-text-base"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
+      ["v2-text-text-muted", v2Overrides["v2-text-text-muted"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
+      ["v2-text-text-faint", v2Overrides["v2-text-text-faint"], "v2-background-bg-base", v2Overrides["v2-background-bg-base"]],
+      ["v2-state-fg-danger", v2Overrides["v2-state-fg-danger"], "v2-state-bg-danger", v2Overrides["v2-state-bg-danger"]],
+    ]
+    for (const [fgName, fgVal, bgName, bgVal] of contrastPairs) {
+      const ratio = contrastRatio(fgVal, bgVal)
+      if (ratio === null || ratio < 4.5) {
+        fail(`Insufficient WCAG contrast (${ratio?.toFixed(2) ?? "invalid"}:1 < 4.5:1) for ${mode} ${fgName} on ${bgName}`)
+      }
+    }
   }
 }
 
@@ -152,7 +184,9 @@ function* rules(css) {
 export function checkStyles(files, read, fail) {
   const expected = new Set(["*", ":before", ":after"])
   const missing = new Set(["light", "dark"])
+  const shadowVars = new Set(["--file-tree-focus-outline", "--line-comment-border", "--line-comment-focus-outline"])
   let icons = false
+  let appIcons = false
   for (const file of files) {
     const css = read(file)
       .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -174,6 +208,12 @@ export function checkStyles(files, read, fail) {
           fail(`Unscoped or global grayscale filter in ${file}`)
         }
         if (selector.includes("svg") && selector.includes("data-preserve-color")) icons = true
+        if (selector.includes("data-component=app-icon")) appIcons = true
+      }
+      if (active) {
+        for (const v of [...shadowVars]) {
+          if (props.has(v)) shadowVars.delete(v)
+        }
       }
       for (const s of targets) {
         // CSS minification can collapse *::before and *::after to :before and :after.
@@ -200,6 +240,8 @@ export function checkStyles(files, read, fail) {
   if (missing.size) fail(`Missing stable web colors for ${[...missing].join(", ")}`)
   if (expected.size) fail(`Missing theme-scoped shadow, border or outline reset for ${[...expected].join(", ")}`)
   if (!icons) fail("Missing theme-scoped icon filter with color-preservation exception")
+  if (!appIcons) fail("Missing theme-scoped grayscale filter for [data-component=\"app-icon\"]")
+  if (shadowVars.size) fail(`Missing theme-scoped Shadow DOM monochrome custom properties: ${[...shadowVars].join(", ")}`)
 }
 
 function checkHelpers(read, fail) {

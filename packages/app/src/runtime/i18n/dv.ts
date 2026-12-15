@@ -1098,7 +1098,7 @@ export const dict = {
     "ocgnull pair އިން، ނުވަތަ ސަރވަރގެ ކޮމްޕިއުޓަރުގައި ސެޓިންގްސް ← Pairing އިން ލިބޭ މުޅި ޕެއަރިންގ ލިންކް ޕޭސްޓް ކުރާށެވެ.",
   "server.connect.password.prompt": "ޕެއަރިންގ ލިންކެއް ނެތްތަ؟",
   "server.connect.password.use": "ޕާސްވޯޑް ބޭނުންކުރާ",
-  "server.connect.password.hint": "އެ ފެނުމަށް، ސަރވަރގެ ކޮމްޕިއުޓަރުގައި ocgnull service get password ހިންގާށެވެ.",
+  "server.connect.password.hint": "އެ ފެނުމަށް، ސަރވަރގެ ކޮމްޕިއުޓަރުގައި ocgnull pair ހިންގާށެވެ.",
   "server.connect.link.prompt": "ޕެއަރިންގ ލިންކެއް އެބަ އޮތްތަ؟",
   "server.connect.link.use": "ޕެއަރިންގ ލިންކް ބޭނުންކުރާ",
   "server.connect.pair.link":

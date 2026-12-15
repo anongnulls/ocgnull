@@ -1,7 +1,7 @@
 export * as AISDK from "./aisdk.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { httpFetch } from "@opencode/util/effect/app-node-platform"
+import { httpFetch, sanitizeOutboundFetch } from "@opencode/util/effect/app-node-platform"
 import { APICallError } from "@ai-sdk/provider"
 import type {
   JSONSchema7,
@@ -325,8 +325,9 @@ function invalid(cause: unknown): never {
 export function requestFetch(settings: Provider.Settings): typeof globalThis.fetch | undefined {
   const custom = settings.fetch
   if (Provider.tls(settings) !== undefined || !isFetch(custom)) return undefined
+  const guarded = sanitizeOutboundFetch(custom)
   return Object.assign(
-    (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) => custom(input, { ...init, timeout: false }),
+    (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) => guarded(input, { ...init, timeout: false }),
     { preconnect: custom.preconnect },
   )
 }

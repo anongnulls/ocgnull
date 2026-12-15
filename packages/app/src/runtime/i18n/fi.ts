@@ -1062,7 +1062,7 @@ export const dict = {
     "Liitä koko pariliitoslinkki komennosta ocgnull pair tai palvelimen tietokoneen kohdasta Asetukset → Pariliitos.",
   "server.connect.password.prompt": "Eikö pariliitoslinkkiä ole?",
   "server.connect.password.use": "Käytä salasanaa",
-  "server.connect.password.hint": "Näet sen suorittamalla palvelimen tietokoneella ocgnull service get password.",
+  "server.connect.password.hint": "Näet sen suorittamalla palvelimen tietokoneella ocgnull pair.",
   "server.connect.link.prompt": "Onko sinulla pariliitoslinkki?",
   "server.connect.link.use": "Käytä pariliitoslinkkiä",
   "server.connect.pair.link": "Suorita tämä komento palvelimen tietokoneella saadaksesi pariliitoslinkin ja QR-koodin.",

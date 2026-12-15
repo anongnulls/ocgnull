@@ -56,25 +56,25 @@ ssh <host> 'PATH="$HOME/.local/bin:$PATH"; command -v ocgnull && ocgnull --versi
 
 ### Browser interface via `ssh -L`
 
-By default, `ocgnull` listens only on `127.0.0.1` (`ocgnull service start` defaults to port `49374`; `ocgnull serve` selects an available port unless `--port` is given).
+By default, `ocgnull` listens only on `127.0.0.1` (`ocgnull service start` defaults to port `49375` on local source builds, or `49374` on `prod` channel builds; `ocgnull serve` selects an available port unless `--port` is given).
 
 1. Start the server on the remote host:
    ```sh
-   # Managed background service (default 127.0.0.1:49374, configurable via `ocgnull service set port <port>`):
+   # Managed background service (default 127.0.0.1:49375 on local builds, configurable via `ocgnull service set port <port>`):
    ocgnull service start
    ocgnull pair
 
    # Or run in the foreground for a single workspace:
-   ocgnull serve --hostname 127.0.0.1 --port 49374
+   ocgnull serve --hostname 127.0.0.1 --port 49375
    # In a second remote shell:
-   ocgnull --server http://127.0.0.1:49374 pair
+   ocgnull --server http://127.0.0.1:49375 pair
    ```
    `ocgnull pair` outputs a short-lived single-use `/auth/connect/<code>` URL and the corresponding `ssh -L` command.
 2. Forward the loopback port from your local machine:
    ```sh
-   ssh -N -L 49374:127.0.0.1:49374 <host>
+   ssh -N -L 49375:127.0.0.1:49375 <host>
    ```
-   If port `49374` is already occupied locally, choose a different local port (such as `-L 14974:127.0.0.1:49374`) and adjust the port in the pairing link.
+   If port `49375` is already occupied locally, choose a different local port (such as `-L 14975:127.0.0.1:49375`) and adjust the port in the pairing link.
 3. Open the pairing URL in your local browser. Pairing links are single-use credentials and expire after a few minutes.
 
 ### Interactive terminal UI over SSH
@@ -89,14 +89,14 @@ Pass `--standalone` to run an isolated per-invocation server instead of sharing 
 
 Server-backed CLI subcommands (`ocgnull`, `ocgnull run`, `ocgnull pair`, `ocgnull models`) accept `--server <url>`.
 
-Each server boot generates a fresh session password stored in the remote host's `0600` service registration file (`${OCGNULL_HOME:-$HOME/.ocgnull}/state/service.json`, or the foreground registration file for `ocgnull serve`). Pass that password via `OCGNULL_PASSWORD` rather than command-line flags when connecting a local client over a tunnel:
+Each server boot generates a fresh session password stored in the remote host's `0600` service registration file (`${OCGNULL_HOME:-$HOME/.ocgnull}/state/service-local.json` on local builds, `state/service.json` on `prod` builds, or the foreground registration file for `ocgnull serve`). Pass that password via `OCGNULL_PASSWORD` rather than command-line flags when connecting a local client over a tunnel:
 
 ```sh
 # 1. Forward the remote loopback port:
-ssh -N -L 49374:127.0.0.1:49374 <host>
+ssh -N -L 49375:127.0.0.1:49375 <host>
 
 # 2. Connect with the remote server's current session password:
-OCGNULL_PASSWORD="<remote-boot-password>" ocgnull --server http://127.0.0.1:49374
+OCGNULL_PASSWORD="<remote-boot-password>" ocgnull --server http://127.0.0.1:49375
 ```
 
 Avoid storing `OCGNULL_PASSWORD` in shell history or shared files. For interactive terminal work, running `ocgnull` directly over `ssh -t <host>` avoids copying the password off the remote machine.
@@ -114,7 +114,7 @@ Avoid storing `OCGNULL_PASSWORD` in shell history or shared files. For interacti
   The local CLI cannot read a registration file on another machine. Export `OCGNULL_PASSWORD` from the remote server's active registration, or run `ocgnull` directly inside `ssh -t <host>`.
 - **Client/server version mismatch warning:**
   Build both local and remote checkouts from the same commit (`just build`) and restart the remote service (`ocgnull service restart`).
-- **`Managed service port 49374 on 127.0.0.1 is already in use`:**
+- **`Managed service port 49375 on 127.0.0.1 is already in use`:**
   Configure another port with `ocgnull service set port <port>` and restart (`ocgnull service start`).
 - **`ocgnull: command not found` in non-interactive SSH:**
   Non-interactive shells often exclude `~/.local/bin` from `$PATH`. Prepend `PATH="$HOME/.local/bin:$PATH"` or call `"$HOME/.local/bin/ocgnull"` directly.

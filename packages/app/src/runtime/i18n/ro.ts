@@ -1083,7 +1083,7 @@ export const dict = {
     "Lipește linkul complet de asociere din comanda ocgnull pair sau din Setări → Asociere de pe computerul serverului.",
   "server.connect.password.prompt": "Nu ai link de asociere?",
   "server.connect.password.use": "Folosește parola",
-  "server.connect.password.hint": "Pentru a o vedea, rulează ocgnull service get password pe computerul serverului.",
+  "server.connect.password.hint": "Pentru a o vedea, rulează ocgnull pair pe computerul serverului.",
   "server.connect.link.prompt": "Ai un link de asociere?",
   "server.connect.link.use": "Folosește linkul de asociere",
   "server.connect.pair.link":

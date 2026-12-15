@@ -1073,7 +1073,7 @@ export const dict = {
     "Поставете пълната връзка за сдвояване от командата ocgnull pair или от Настройки → Сдвояване на компютъра, на който работи сървърът.",
   "server.connect.password.prompt": "Нямате връзка за сдвояване?",
   "server.connect.password.use": "Използване на парола",
-  "server.connect.password.hint": "За да я видите, изпълнете ocgnull service get password на компютъра, на който работи сървърът.",
+  "server.connect.password.hint": "За да я видите, изпълнете ocgnull pair на компютъра, на който работи сървърът.",
   "server.connect.link.prompt": "Имате връзка за сдвояване?",
   "server.connect.link.use": "Използване на връзка за сдвояване",
   "server.connect.pair.link":

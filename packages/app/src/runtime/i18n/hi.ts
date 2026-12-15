@@ -1065,7 +1065,7 @@ export const dict = {
     "ocgnull pair से, या सर्वर वाले कंप्यूटर पर सेटिंग्स → Pairing से पूरा पेयरिंग लिंक चिपकाएँ।",
   "server.connect.password.prompt": "पेयरिंग लिंक नहीं है?",
   "server.connect.password.use": "पासवर्ड का उपयोग करें",
-  "server.connect.password.hint": "इसे देखने के लिए, सर्वर वाले कंप्यूटर पर ocgnull service get password चलाएँ।",
+  "server.connect.password.hint": "इसे देखने के लिए, सर्वर वाले कंप्यूटर पर ocgnull pair चलाएँ।",
   "server.connect.link.prompt": "पेयरिंग लिंक है?",
   "server.connect.link.use": "पेयरिंग लिंक का उपयोग करें",
   "server.connect.pair.link": "पेयरिंग लिंक और QR कोड पाने के लिए सर्वर वाले कंप्यूटर पर यह कमांड चलाएँ।",

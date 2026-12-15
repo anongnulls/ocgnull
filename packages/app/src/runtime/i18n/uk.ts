@@ -1148,7 +1148,7 @@ export const dict = {
     "Вставте повне посилання для сполучення з ocgnull pair або з «Налаштування → Сполучення» на комп’ютері сервера.",
   "server.connect.password.prompt": "Немає посилання для сполучення?",
   "server.connect.password.use": "Використати пароль",
-  "server.connect.password.hint": "Щоб побачити його, виконайте ocgnull service get password на комп’ютері сервера.",
+  "server.connect.password.hint": "Щоб побачити його, виконайте ocgnull pair на комп’ютері сервера.",
   "server.connect.link.prompt": "Маєте посилання для сполучення?",
   "server.connect.link.use": "Використати посилання для сполучення",
   "server.connect.pair.link":

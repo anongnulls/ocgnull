@@ -1103,7 +1103,7 @@ export const dict = {
     "วางลิงก์จับคู่แบบเต็มจาก ocgnull pair หรือจาก การตั้งค่า → การจับคู่ บนคอมพิวเตอร์ของเซิร์ฟเวอร์",
   "server.connect.password.prompt": "ไม่มีลิงก์จับคู่ใช่ไหม?",
   "server.connect.password.use": "ใช้รหัสผ่าน",
-  "server.connect.password.hint": "หากต้องการดู ให้รัน ocgnull service get password บนคอมพิวเตอร์ของเซิร์ฟเวอร์",
+  "server.connect.password.hint": "หากต้องการดู ให้รัน ocgnull pair บนคอมพิวเตอร์ของเซิร์ฟเวอร์",
   "server.connect.link.prompt": "มีลิงก์จับคู่ใช่ไหม?",
   "server.connect.link.use": "ใช้ลิงก์จับคู่",
   "server.connect.pair.link": "รันคำสั่งนี้บนคอมพิวเตอร์ของเซิร์ฟเวอร์เพื่อรับลิงก์จับคู่และรหัส QR",

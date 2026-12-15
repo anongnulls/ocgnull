@@ -1088,7 +1088,7 @@ export const dict = {
   "server.connect.password.prompt": "Nemáte párovací odkaz?",
   "server.connect.password.use": "Použiť heslo",
   "server.connect.password.hint":
-    "Ak ho chcete zobraziť, spustite na počítači so serverom ocgnull service get password.",
+    "Ak ho chcete zobraziť, spustite na počítači so serverom ocgnull pair.",
   "server.connect.link.prompt": "Máte párovací odkaz?",
   "server.connect.link.use": "Použiť párovací odkaz",
   "server.connect.pair.link": "Spustite tento príkaz na počítači so serverom a získate párovací odkaz a QR kód.",

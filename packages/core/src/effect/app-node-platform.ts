@@ -4,7 +4,7 @@ import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from 
 import { Socket } from "effect/socket"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { privateHeader } from "@opencode/util/effect/outbound-headers"
-import { httpClient } from "@opencode/util/effect/app-node-platform"
+import { httpClient, sanitizeOutboundFetch } from "@opencode/util/effect/app-node-platform"
 import { ClientTls } from "#client-tls"
 import { App } from "../app.js"
 import { WebSocketConstructor } from "./websocket-constructor.js"
@@ -42,7 +42,7 @@ const withClientCertificate = Layer.effect(
         const init: RequestInit = Option.getOrElse(yield* Effect.serviceOption(FetchHttpClient.RequestInit), () => ({}))
         return yield* HttpClient.execute(request).pipe(
           Effect.provide(FetchHttpClient.layer),
-          Effect.provideService(FetchHttpClient.Fetch, sender.fetch),
+          Effect.provideService(FetchHttpClient.Fetch, sanitizeOutboundFetch(sender.fetch)),
           Effect.provideService(FetchHttpClient.RequestInit, {
             ...init,
             ...sender.init,

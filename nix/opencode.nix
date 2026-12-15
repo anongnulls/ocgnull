@@ -64,6 +64,13 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     runHook preInstall
 
     install -Dm755 dist/cli-*/bin/ocgnull $out/bin/ocgnull
+    mkdir -p $out/share/licenses/ocgnull
+    cp dist/cli-*/LICENSE dist/cli-*/NOTICE dist/cli-*/THIRD_PARTY_LICENSES.txt $out/share/licenses/ocgnull/
+    cp -R dist/cli-*/licenses $out/share/licenses/ocgnull/
+    if [ -d dist/cli-*/node_modules/@anthropic-ai/claude-agent-sdk ]; then
+      mkdir -p $out/node_modules/@anthropic-ai
+      cp -R dist/cli-*/node_modules/@anthropic-ai/claude-agent-sdk $out/node_modules/@anthropic-ai/
+    fi
 
     # OpenTUI dlopens Wayland for clipboard images.
     wrapProgram $out/bin/ocgnull \
@@ -108,7 +115,10 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   meta = {
     description = "Isolated coding agent CLI and local web interface";
     homepage = "https://github.com/tenignull/ocgnull";
-    license = lib.licenses.mit;
+    license = [
+      lib.licenses.mit
+      lib.licenses.lgpl21Plus
+    ];
     mainProgram = "ocgnull";
     inherit (node_modules.meta) platforms;
   };

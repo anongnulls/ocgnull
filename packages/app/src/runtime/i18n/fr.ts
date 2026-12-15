@@ -1103,7 +1103,7 @@ export const dict = {
     "Collez le lien d’appairage complet fourni par ocgnull pair ou disponible dans Paramètres → Appairage sur l’ordinateur du serveur.",
   "server.connect.password.prompt": "Pas de lien d’appairage ?",
   "server.connect.password.use": "Utiliser un mot de passe",
-  "server.connect.password.hint": "Pour l’afficher, exécutez ocgnull service get password sur l’ordinateur du serveur.",
+  "server.connect.password.hint": "Pour l’afficher, exécutez ocgnull pair sur l’ordinateur du serveur.",
   "server.connect.link.prompt": "Vous avez un lien d’appairage ?",
   "server.connect.link.use": "Utiliser un lien d’appairage",
   "server.connect.pair.link":

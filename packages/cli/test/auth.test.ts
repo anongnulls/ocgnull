@@ -622,16 +622,27 @@ fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
         return new Response("Not found", { status: 404 })
       })
 
-      // 1. Strict egress blocks logout before spawning claude or removing credential.
-      const blocked = await cli(["auth", "logout", "claude-agent", "cred_claude", "--server", server.url.toString()], {
+      // 1. Strict egress skips spawning claude while still allowing local ocgnull credential removal.
+      const strictLogout = await cli(["auth", "logout", "claude-agent", "cred_claude", "--server", server.url.toString()], {
         OCGNULL_HOME: forkHome,
         OCGNULL_CLAUDE_PATH: fakeClaude,
         OCGNULL_STRICT_EGRESS: "1",
       })
-      expect(blocked.exitCode).toBe(1)
-      expect(blocked.stdout + blocked.stderr).toContain("ERR_OCGNULL_EGRESS_BLOCKED")
+      expect(strictLogout.exitCode).toBe(0)
+      expect(strictLogout.stdout + strictLogout.stderr).toContain("ERR_OCGNULL_EGRESS_BLOCKED")
       expect(fs.existsSync(capturePath)).toBe(false)
-      expect(removed).toEqual([])
+      expect(removed).toEqual(["cred_claude"])
+      removed.length = 0
+
+      // 1b. Missing claude binary skips external CLI logout while still removing the local ocgnull credential.
+      const missingCliLogout = await cli(["auth", "logout", "claude-agent", "cred_claude", "--server", server.url.toString()], {
+        OCGNULL_HOME: forkHome,
+        OCGNULL_CLAUDE_PATH: path.join(tmp, "nonexistent-claude-bin"),
+      })
+      expect(missingCliLogout.exitCode).toBe(0)
+      expect(missingCliLogout.stdout + missingCliLogout.stderr).toContain("was not found")
+      expect(removed).toEqual(["cred_claude"])
+      removed.length = 0
 
       // 2. Normal local logout runs `claude auth logout` in isolated profile then removes credential.
       const ok = await cli(["auth", "logout", "claude-agent", "cred_claude", "--server", server.url.toString()], {

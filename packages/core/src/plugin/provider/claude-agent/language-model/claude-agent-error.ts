@@ -30,7 +30,7 @@ export function make() {
     if (message.subtype === "success" && !message.is_error && !httpError) return
     const result = (message.subtype === "success" ? message.result : message.errors.join("\n")).replaceAll(
       "Please run /login",
-      "Run `claude auth login` in a terminal",
+      "Run `ocgnull auth login claude-agent` in a terminal",
     )
     const failure =
       status !== undefined && status >= 500

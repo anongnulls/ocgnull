@@ -1093,7 +1093,7 @@ export const dict = {
     "Cole o link de emparelhamento completo gerado por ocgnull pair ou disponível em Configurações → Emparelhamento no computador do servidor.",
   "server.connect.password.prompt": "Sem link de emparelhamento?",
   "server.connect.password.use": "Usar senha",
-  "server.connect.password.hint": "Para vê-la, execute ocgnull service get password no computador do servidor.",
+  "server.connect.password.hint": "Para vê-la, execute ocgnull pair no computador do servidor.",
   "server.connect.link.prompt": "Tem um link de emparelhamento?",
   "server.connect.link.use": "Usar link de emparelhamento",
   "server.connect.pair.link":

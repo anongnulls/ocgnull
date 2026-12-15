@@ -1083,7 +1083,7 @@ export const dict = {
   "server.connect.password.prompt": "Neturite susiejimo nuorodos?",
   "server.connect.password.use": "Naudoti slaptažodį",
   "server.connect.password.hint":
-    "Norėdami jį pamatyti, serverio kompiuteryje paleiskite ocgnull service get password.",
+    "Norėdami jį pamatyti, serverio kompiuteryje paleiskite ocgnull pair.",
   "server.connect.link.prompt": "Turite susiejimo nuorodą?",
   "server.connect.link.use": "Naudoti susiejimo nuorodą",
   "server.connect.pair.link":

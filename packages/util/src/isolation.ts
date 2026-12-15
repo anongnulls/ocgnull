@@ -1,5 +1,6 @@
 import crypto from "node:crypto"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { storageRoot } from "./global-roots.js"
 import {
@@ -182,7 +183,18 @@ export function buildBareIsolatedEnv(options: BareIsolatedEnvOptions): Record<st
   if (platform === "darwin" && options.preserveMacosUser) {
     for (const key of MACOS_USER_KEYS) {
       const value = source[key]
-      if (value !== undefined) env[key] = value
+      if (value !== undefined && value !== "") env[key] = value
+    }
+    if (!env.USER) {
+      try {
+        const username = os.userInfo().username
+        if (username) env.USER = username
+      } catch {
+        // Ignore if userInfo() is unavailable in the current environment.
+      }
+    }
+    if (!env.LOGNAME && env.USER) {
+      env.LOGNAME = env.USER
     }
   }
 
@@ -217,6 +229,88 @@ export function buildBareIsolatedEnv(options: BareIsolatedEnvOptions): Record<st
   return env
 }
 
+const INTERNAL_SECRET_ENV = /^(?:OPENCODE|OCGNULL)_(?:SERVER_)?PASSWORD$/i
+
+const AMBIENT_SECRET_EXACT = new Set([
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "CURSOR_API_KEY",
+  "COPILOT_GITHUB_TOKEN",
+  "HF_TOKEN",
+  "HUGGINGFACE_HUB_TOKEN",
+  "HUGGING_FACE_HUB_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE",
+  "AZURE_OPENAI_API_KEY",
+  "AZURE_CLIENT_SECRET",
+  "AZURE_TENANT_ID",
+  "AZURE_CLIENT_ID",
+  "OPENROUTER_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "COHERE_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "DEEPGRAM_API_KEY",
+  "ELEVENLABS_API_KEY",
+  "TOGETHER_API_KEY",
+  "FIREWORKS_API_KEY",
+  "CEREBRAS_API_KEY",
+  "DEEPINFRA_API_KEY",
+  "PERPLEXITY_API_KEY",
+  "ALIBABA_API_KEY",
+  "DASHSCOPE_API_KEY",
+  "ASSEMBLYAI_API_KEY",
+  "BYTEPLUS_API_KEY",
+  "CARTESIA_API_KEY",
+  "DIGITALOCEAN_API_KEY",
+  "META_API_KEY",
+  "MINIMAX_API_KEY",
+  "MOONSHOT_API_KEY",
+  "VENICE_API_KEY",
+  "VOLCENGINE_API_KEY",
+  "ZAI_API_KEY",
+  "VERCEL_AI_GATEWAY_API_KEY",
+  "CLOUDFLARE_API_TOKEN",
+  "BASETEN_API_KEY",
+  "DATABRICKS_TOKEN",
+  "SNOWFLAKE_TOKEN",
+  "POE_API_KEY",
+  "OPENCODE_API_KEY",
+])
+
+const AMBIENT_SECRET_SUFFIX = /(?:_API_KEY|_SECRET_ACCESS_KEY|_AUTH_TOKEN|_CLIENT_SECRET|_BEARER_TOKEN)$/i
+
+/**
+ * Copy a host environment for user-facing interactive shells and bash tools, keeping host `HOME`,
+ * `PATH`, and normal dev toolchain variables while stripping internal server passwords and
+ * (by default, unless `OCGNULL_ALLOW_AMBIENT_AUTH=1`) ambient provider/cloud secrets.
+ */
+export function stripAmbientSecretsFromEnv(
+  source: NodeJS.ProcessEnv | Record<string, string | undefined> | undefined = process.env,
+  options?: { readonly allowAmbientAuth?: boolean },
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!source) return out
+  const allowAmbient = options?.allowAmbientAuth ?? isAmbientAuthAllowed(source)
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue
+    if (INTERNAL_SECRET_ENV.test(key)) continue
+    if (!allowAmbient && (AMBIENT_SECRET_EXACT.has(key) || AMBIENT_SECRET_SUFFIX.test(key))) continue
+    out[key] = value
+  }
+  return out
+}
+
 /**
  * Resolve the Unix socket parent directory for the persistent PTY daemon.
  * Defaults to `<runDir>/pty` (i.e. `<OCGNULL_HOME>/run/pty`) when the resulting
@@ -232,7 +326,7 @@ export function resolvePtySocketDir(options: {
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   if (platform === "win32") return undefined
-  const explicit = env.OPENCODE_PTY_SOCKET_DIR?.trim()
+  const explicit = env.OCGNULL_PTY_SOCKET_DIR?.trim() || env.OPENCODE_PTY_SOCKET_DIR?.trim()
   if (explicit) return explicit
   const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0)
   const candidate = path.join(options.runDir, "pty")

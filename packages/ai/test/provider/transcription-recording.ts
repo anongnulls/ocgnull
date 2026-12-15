@@ -2,16 +2,22 @@ import type { HttpRecorder } from "@opencode/http-recorder"
 import { Effect } from "effect"
 import { Media } from "../../src/effect.js"
 
-const fixture = (name: string) =>
-  Effect.promise(() => Bun.file(new URL(`../fixtures/audio/${name}`, import.meta.url)).bytes()).pipe(
-    Effect.map((bytes) => Media.bytes(bytes, "audio/mpeg")),
-  )
+// Minimal synthetic silent MPEG-1 Layer III frame bytes generated deterministically in memory
+// (no checked-in audio binary assets). Contains 0xff frame-sync bytes so redactAudio detects binary bodies.
+const syntheticMp3 = (tag: number) => {
+  const bytes = new Uint8Array(64)
+  bytes[0] = 0xff
+  bytes[1] = 0xfb
+  bytes[2] = 0x90
+  bytes[3] = tag & 0xff
+  return Effect.succeed(Media.bytes(bytes, "audio/mpeg"))
+}
 
-/** "Hello from OpenCode." spoken by Deepgram Aura (`aura-2-thalia-en`, 32 kbps MP3). */
-export const audio = fixture("hello.mp3")
+/** Synthetic audio fixture for recorded transcription replay tests. */
+export const audio = syntheticMp3(0x01)
 
-/** "Did the release ship?" (`aura-2-thalia-en`), then "Yes, it shipped this morning." (`aura-2-orion-en`). */
-export const dialog = fixture("dialog.mp3")
+/** Synthetic multi-turn audio fixture for recorded transcription replay tests. */
+export const dialog = syntheticMp3(0x02)
 
 /** Providers disagree on "OpenCode" versus "Open Code" and on the final punctuation. */
 export const TRANSCRIPT = /^hello,? from open ?code[.!]?$/i

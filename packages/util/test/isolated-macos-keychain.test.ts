@@ -223,4 +223,38 @@ describe("isolated-macos-keychain", () => {
       }
     },
   )
+
+  test.skipIf(process.platform !== "darwin")(
+    "never wipes valid isolated keychain or passfile on transient non-zero unlock exit codes",
+    () => {
+      const parent = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "ocgnull-kc-transient-"))
+      const tmp = NodePath.join(parent, "home")
+      const stubPath = NodePath.join(parent, "security-transient-fail.sh")
+      try {
+        NodeFS.mkdirSync(tmp, { mode: 0o700 })
+        expect(ensureIsolatedMacOsKeychainSync(tmp, { platform: "darwin" })).toBe(true)
+        const paths = resolveIsolatedMacOsKeychainPaths(NodeFS.realpathSync(tmp))
+        const passBefore = NodeFS.readFileSync(paths.passFilePath, "utf8")
+        expect(NodeFS.existsSync(paths.keychainPath)).toBe(true)
+
+        NodeFS.writeFileSync(
+          stubPath,
+          "#!/bin/sh\necho 'security: transient lock contention' >&2\nexit 1\n",
+          { mode: 0o700 },
+        )
+        invalidateIsolatedMacOsKeychainCache(tmp)
+        const ok = ensureIsolatedMacOsKeychainSync(tmp, {
+          platform: "darwin",
+          forceUnlock: true,
+          securityBinary: stubPath,
+        })
+        expect(ok).toBe(false)
+        expect(NodeFS.existsSync(paths.keychainPath)).toBe(true)
+        expect(NodeFS.existsSync(paths.passFilePath)).toBe(true)
+        expect(NodeFS.readFileSync(paths.passFilePath, "utf8")).toBe(passBefore)
+      } finally {
+        NodeFS.rmSync(parent, { recursive: true, force: true })
+      }
+    },
+  )
 })

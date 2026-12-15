@@ -2,7 +2,7 @@
 
 import { $ } from "bun"
 import { createHash } from "node:crypto"
-import { copyFile, mkdir, readdir, rm } from "fs/promises"
+import { copyFile, cp, mkdir, readdir, rm } from "fs/promises"
 import { createRequire } from "node:module"
 import path from "path"
 import { Script } from "@opencode/script"
@@ -286,7 +286,51 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     ),
   )
   await copyDistNotices(item, path.join(outdir, name))
+  await copyExternalClaudeAgentSdk(path.join(outdir, name))
   await verifyArtifact(path.join(outdir, name))
+}
+
+async function copyExternalClaudeAgentSdk(targetDir: string) {
+  const repoRoot = path.resolve(dir, "../..")
+  const candidates: string[] = []
+  try {
+    const req = createRequire(path.join(repoRoot, "packages", "core", "package.json"))
+    candidates.push(path.dirname(req.resolve("@anthropic-ai/claude-agent-sdk/package.json")))
+  } catch {
+    // Fall back to known workspace paths below.
+  }
+  candidates.push(
+    path.join(repoRoot, "packages", "core", "node_modules", "@anthropic-ai", "claude-agent-sdk"),
+    path.join(repoRoot, "node_modules", "@anthropic-ai", "claude-agent-sdk"),
+    path.join(repoRoot, "node_modules", ".bun", "node_modules", "@anthropic-ai", "claude-agent-sdk"),
+  )
+
+  let srcDir: string | undefined
+  for (const candidate of candidates) {
+    if (await Bun.file(path.join(candidate, "package.json")).exists()) {
+      srcDir = candidate
+      break
+    }
+  }
+  if (!srcDir) {
+    throw new Error("Missing locally installed @anthropic-ai/claude-agent-sdk package; run 'just install' first.")
+  }
+
+  const destDir = path.join(targetDir, "node_modules", "@anthropic-ai", "claude-agent-sdk")
+  await mkdir(path.dirname(destDir), { recursive: true })
+  await cp(srcDir, destDir, {
+    recursive: true,
+    dereference: true,
+    filter: (source) => {
+      const rel = path.relative(srcDir, source)
+      if (!rel) return true
+      const segments = rel.split(path.sep)
+      // Exclude nested node_modules and any optional platform binary sub-packages.
+      if (segments.includes("node_modules")) return false
+      if (segments.some((seg) => seg.startsWith("claude-agent-sdk-"))) return false
+      return true
+    },
+  })
 }
 
 async function copyDistNotices(item: (typeof allTargets)[number], targetDir: string) {

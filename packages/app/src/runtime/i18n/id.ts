@@ -1128,7 +1128,7 @@ export const dict = {
     "Tempel tautan pemasangan lengkap dari ocgnull pair, atau dari Pengaturan → Pemasangan di komputer server.",
   "server.connect.password.prompt": "Tidak punya tautan pemasangan?",
   "server.connect.password.use": "Gunakan kata sandi",
-  "server.connect.password.hint": "Untuk melihatnya, jalankan ocgnull service get password di komputer server.",
+  "server.connect.password.hint": "Untuk melihatnya, jalankan ocgnull pair di komputer server.",
   "server.connect.link.prompt": "Punya tautan pemasangan?",
   "server.connect.link.use": "Gunakan tautan pemasangan",
   "server.connect.pair.link":

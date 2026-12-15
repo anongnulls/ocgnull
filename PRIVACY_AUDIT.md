@@ -30,7 +30,7 @@ Third-party providers and external CLI tools (such as `claude`) have their own a
 
 - [strip-manifest.json](strip-manifest.json) lists deleted upstream paths, banned dependencies, and blocked domains.
 - [fork-stubs-manifest.json](fork-stubs-manifest.json) tracks fork-maintained modules and theme overrides.
-- [gnull-contract.json](gnull-contract.json) records the upstream baseline commit (`96dd994c395f0114bf8bc1509f845e81d6ccb494`). Inspect the full source delta with `git diff --stat 96dd994c395f0114bf8bc1509f845e81d6ccb494..HEAD`.
+- [gnull-contract.json](gnull-contract.json) records the upstream baseline commit (`96dd994c395f0114bf8bc1509f845e81d6ccb494`) under scrubbed-baseline history mode. Inspect fork commits with `git log --stat`.
 
 ## Automated verification
 

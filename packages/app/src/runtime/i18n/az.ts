@@ -1060,7 +1060,7 @@ export const dict = {
     "ocgnull pair əmrindən və ya serverin kompüterində Tənzimləmələr → Cütləşdirmə bölməsindən tam cütləşdirmə linkini yapışdırın.",
   "server.connect.password.prompt": "Cütləşdirmə linki yoxdur?",
   "server.connect.password.use": "Şifrədən istifadə et",
-  "server.connect.password.hint": "Onu görmək üçün serverin kompüterində ocgnull service get password əmrini işlədin.",
+  "server.connect.password.hint": "Onu görmək üçün serverin kompüterində ocgnull pair əmrini işlədin.",
   "server.connect.link.prompt": "Cütləşdirmə linkiniz var?",
   "server.connect.link.use": "Cütləşdirmə linkindən istifadə et",
   "server.connect.pair.link": "Cütləşdirmə linki və QR kod almaq üçün bu əmri serverin kompüterində işlədin.",

@@ -271,7 +271,10 @@
     "packages/cli/src/commands/handlers/auth/login.ts",
     "packages/cli/src/commands/handlers/auth/logout.ts",
     "packages/cli/test/auth.test.ts",
-    "packages/cli/test/login-alias.test.ts"
+    "packages/cli/test/login-alias.test.ts",
+    "packages/ui/src/theme/desktop-theme.schema.json",
+    "packages/util/src/observability/otlp.ts",
+    "script/oxlint/anti-slop/LICENSE"
   ],
   "themeOverrides": [
     {
@@ -567,6 +570,41 @@
     {
       "path": "packages/tui/src/util/status-theme.ts",
       "reason": "Resolve local service status colors without changing the saved terminal theme.",
+      "scope": "tui-theme"
+    },
+    {
+      "path": "packages/ui/src/styles/theme.css",
+      "reason": "Scopes zero box-shadow token resets strictly to default oc-2 theme while preserving alternate theme shadows.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/ui/src/styles/colors.css",
+      "reason": "Scopes legacy v1 named hue scale monochrome flattening strictly to default oc-2 theme.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/session-ui/src/components/line-comment-styles.ts",
+      "reason": "Uses CSS custom properties to zero Shadow DOM borders, outlines, and shadows strictly under oc-2.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/gui-plugins/src/file/tree-focus.css",
+      "reason": "Uses CSS custom properties to replace Shadow DOM focus outlines with high-contrast inverted focus under oc-2.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/gui-plugins/src/terminal/terminal.tsx",
+      "reason": "Applies pure monochrome ANSI 0-15 palette overrides strictly when default oc-2 theme is active.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/gui-plugins/src/microsoft-office/sheet-paint.ts",
+      "reason": "Replaces hardcoded Excel-green spreadsheet chrome with neutral monochrome accents.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "packages/tui/src/ui/toast.tsx",
+      "reason": "Uses minimal single left accent bar under default monochrome TUI theme while preserving SplitBorder on alternate themes.",
       "scope": "tui-theme"
     }
   ]

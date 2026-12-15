@@ -10,9 +10,6 @@
     "url": "git+https://github.com/tenignull/ocgnull.git",
     "directory": "packages/protocol"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "files": [
     "dist"
   ],
@@ -22,7 +19,6 @@
   },
   "scripts": {
     "build": "bun run script/build.ts",
-    "pack": "bun run script/pack.ts",
     "generate": "bun run script/generate-openapi.ts && bun run --cwd ../core generate:api-skill",
     "check:generated": "bun run script/generate-openapi.ts --check",
     "test": "bun test --only-failures",

@@ -4,18 +4,22 @@ import { HttpProxyAgent } from "http-proxy-agent"
 import { HttpsProxyAgent } from "https-proxy-agent"
 import { Layer } from "effect"
 import { Socket } from "effect/socket"
+import { scrubOutboundHeaderRecord } from "@opencode/util/effect/outbound-headers"
+import { assertAllowedUrl } from "@opencode/util/security/egress-firewall"
 import { constructorOptions, proxy } from "./options.js"
 
 const proxyAgent = (url: string, selectedProxy: string | undefined) => {
   if (!selectedProxy) return undefined
+  assertAllowedUrl(selectedProxy)
   if (url.startsWith("wss:") || selectedProxy.startsWith("https:")) return new HttpsProxyAgent(selectedProxy)
   return new HttpProxyAgent(selectedProxy)
 }
 
 export const layer = Layer.succeed(Socket.WebSocketConstructor, (url, input) => {
+  assertAllowedUrl(url)
   const config = constructorOptions(input)
   const native = {
-    headers: config.headers,
+    headers: scrubOutboundHeaderRecord(config.headers),
     agent: proxyAgent(url, proxy(url)),
     // Reject redirects before headers can cross an origin boundary; the caller safely falls back to HTTP.
     followRedirects: false,

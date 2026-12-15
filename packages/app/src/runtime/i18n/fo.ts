@@ -1057,7 +1057,7 @@ export const dict = {
     "Set alt paringarleinkið inn frá ocgnull pair, ella frá Innstillingar → Paring á teldu ambætarans.",
   "server.connect.password.prompt": "Einki paringarleinki?",
   "server.connect.password.use": "Brúka loyniorð",
-  "server.connect.password.hint": "Fyri at síggja tað, koyr ocgnull service get password á teldu ambætarans.",
+  "server.connect.password.hint": "Fyri at síggja tað, koyr ocgnull pair á teldu ambætarans.",
   "server.connect.link.prompt": "Hevur tú eitt paringarleinki?",
   "server.connect.link.use": "Brúka paringarleinki",
   "server.connect.pair.link": "Koyr hesa skipanina á teldu ambætarans fyri at fáa eitt paringarleinki og eina QR-kotu.",

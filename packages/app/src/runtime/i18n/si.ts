@@ -1062,7 +1062,7 @@ export const dict = {
     "ocgnull pair වෙතින් හෝ සේවාදායකයේ පරිගණකයේ සැකසීම් → යුගල කිරීම වෙතින් සම්පූර්ණ යුගල කිරීමේ සබැඳිය අලවන්න.",
   "server.connect.password.prompt": "යුගල කිරීමේ සබැඳියක් නැද්ද?",
   "server.connect.password.use": "මුරපදය භාවිතා කරන්න",
-  "server.connect.password.hint": "එය බැලීමට, සේවාදායකයේ පරිගණකයේ ocgnull service get password ධාවනය කරන්න.",
+  "server.connect.password.hint": "එය බැලීමට, සේවාදායකයේ පරිගණකයේ ocgnull pair ධාවනය කරන්න.",
   "server.connect.link.prompt": "යුගල කිරීමේ සබැඳියක් තිබේද?",
   "server.connect.link.use": "යුගල කිරීමේ සබැඳිය භාවිතා කරන්න",
   "server.connect.pair.link":

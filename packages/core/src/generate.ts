@@ -342,7 +342,7 @@ function resolutionError(ref: Model.Ref | undefined, type: Model.Type, error: Mo
         providerID: ref.providerID,
         modelID: ref.id,
         capability: type,
-        message: `${ref.providerID}/${ref.id} has no ${type} API opencode can call (package ${error.package})`,
+        message: `${ref.providerID}/${ref.id} has no ${type} API available (package ${error.package})`,
       })
     case "SessionRunnerModel.ModelConfigurationError":
     case "SessionRunnerModel.ModelInitializationError":

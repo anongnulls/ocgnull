@@ -1063,7 +1063,7 @@ export const dict = {
     "Tampal pautan pasangan penuh daripada ocgnull pair, atau daripada Tetapan → Pasangan pada komputer pelayan.",
   "server.connect.password.prompt": "Tiada pautan pasangan?",
   "server.connect.password.use": "Gunakan kata laluan",
-  "server.connect.password.hint": "Untuk melihatnya, jalankan ocgnull service get password pada komputer pelayan.",
+  "server.connect.password.hint": "Untuk melihatnya, jalankan ocgnull pair pada komputer pelayan.",
   "server.connect.link.prompt": "Ada pautan pasangan?",
   "server.connect.link.use": "Gunakan pautan pasangan",
   "server.connect.pair.link": "Jalankan arahan ini pada komputer pelayan untuk mendapatkan pautan pasangan dan kod QR.",

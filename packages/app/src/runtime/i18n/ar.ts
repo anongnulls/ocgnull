@@ -1110,7 +1110,7 @@ export const dict = {
     "الصق رابط الإقران كاملًا من ocgnull pair، أو من الإعدادات ← الإقران على كمبيوتر الخادم.",
   "server.connect.password.prompt": "لا يوجد رابط إقران؟",
   "server.connect.password.use": "استخدام كلمة المرور",
-  "server.connect.password.hint": "لعرضها، شغّل ocgnull service get password على كمبيوتر الخادم.",
+  "server.connect.password.hint": "لعرضها، شغّل ocgnull pair على كمبيوتر الخادم.",
   "server.connect.link.prompt": "لديك رابط إقران؟",
   "server.connect.link.use": "استخدام رابط الإقران",
   "server.connect.pair.link": "شغّل هذا الأمر على كمبيوتر الخادم للحصول على رابط إقران ورمز QR.",

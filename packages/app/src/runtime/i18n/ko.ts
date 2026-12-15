@@ -1047,7 +1047,7 @@ export const dict = {
     "ocgnull pair 또는 서버 컴퓨터의 설정 → 페어링에서 받은 전체 페어링 링크를 붙여넣으세요.",
   "server.connect.password.prompt": "페어링 링크가 없나요?",
   "server.connect.password.use": "비밀번호 사용",
-  "server.connect.password.hint": "비밀번호를 확인하려면 서버 컴퓨터에서 ocgnull service get password를 실행하세요.",
+  "server.connect.password.hint": "비밀번호를 확인하려면 서버 컴퓨터에서 ocgnull pair를 실행하세요.",
   "server.connect.link.prompt": "페어링 링크가 있나요?",
   "server.connect.link.use": "페어링 링크 사용",
   "server.connect.pair.link": "서버 컴퓨터에서 이 명령어를 실행하여 페어링 링크와 QR 코드를 받으세요.",

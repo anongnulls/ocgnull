@@ -10,9 +10,6 @@
     "url": "git+https://github.com/tenignull/ocgnull.git",
     "directory": "packages/server"
   },
-  "publishConfig": {
-    "access": "public"
-  },
   "files": [
     "dist"
   ],
@@ -21,7 +18,6 @@
   },
   "scripts": {
     "build": "bun run script/build.ts",
-    "pack": "bun run script/pack.ts",
     "test": "bun run ../core/script/test.ts",
     "typecheck": "bun check --no-script -b",
     "typecheck:tsc": "tsc -b",

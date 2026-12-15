@@ -1078,7 +1078,7 @@ export const dict = {
     "Налепите целу везу за упаривање из ocgnull pair или из Подешавања → Упаривање на рачунару сервера.",
   "server.connect.password.prompt": "Немате везу за упаривање?",
   "server.connect.password.use": "Користи лозинку",
-  "server.connect.password.hint": "Да бисте је видели, покрените ocgnull service get password на рачунару сервера.",
+  "server.connect.password.hint": "Да бисте је видели, покрените ocgnull pair на рачунару сервера.",
   "server.connect.link.prompt": "Имате везу за упаривање?",
   "server.connect.link.use": "Користи везу за упаривање",
   "server.connect.pair.link": "Покрените ову команду на рачунару сервера да бисте добили везу за упаривање и QR код.",

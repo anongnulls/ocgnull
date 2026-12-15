@@ -592,7 +592,7 @@ export const dict = {
     "Paste the full pairing link from ocgnull pair, or from Settings → Pairing on the server's computer.",
   "server.connect.password.prompt": "No pairing link?",
   "server.connect.password.use": "Use password",
-  "server.connect.password.hint": "To see it, run ocgnull service get password on the server's computer.",
+  "server.connect.password.hint": "Service credentials rotate at startup. Run ocgnull pair on the server's computer to connect.",
   "server.connect.link.prompt": "Have a pairing link?",
   "server.connect.link.use": "Use pairing link",
   "server.connect.button": "Connect",

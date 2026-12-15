@@ -14,4 +14,4 @@
 - Removed automatic binary downloads during build; install ripgrep (`rg`) locally. Project plugins and remote instruction URLs require explicit opt-in.
 
 ### Upstream history
-Upstream release notes prior to the fork point remain in Git history (`git show 96dd994c395f0114bf8bc1509f845e81d6ccb494:CHANGELOG.md`).
+Upstream release notes prior to the scrubbed baseline (`96dd994c395f0114bf8bc1509f845e81d6ccb494`) are available in the upstream `anomalyco/opencode` repository.

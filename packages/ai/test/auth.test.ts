@@ -36,12 +36,24 @@ describe("Auth", () => {
     }),
   )
 
-  it.effect("renders a config credential as bearer auth", () =>
+  it.effect("refuses ambient config credentials by default unless OCGNULL_ALLOW_AMBIENT_AUTH=1", () =>
+    Effect.gen(function* () {
+      const error = yield* Auth.toEffect(Auth.config("OPENAI_API_KEY").bearer())(input).pipe(
+        withEnv({ OPENAI_API_KEY: "sk-test" }),
+        Effect.flip,
+      )
+
+      expect(error.reason._tag).toBe("Authentication")
+      expect(error.message).toContain("OPENAI_API_KEY is not set")
+    }),
+  )
+
+  it.effect("renders a config credential as bearer auth when OCGNULL_ALLOW_AMBIENT_AUTH=1", () =>
     Effect.gen(function* () {
       const headers = yield* Auth.config("OPENAI_API_KEY")
         .bearer()
         .apply(input)
-        .pipe(withEnv({ OPENAI_API_KEY: "sk-test" }))
+        .pipe(withEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", OPENAI_API_KEY: "sk-test" }))
 
       expect(headers.authorization).toBe("Bearer sk-test")
       expect(headers["x-existing"]).toBe("yes")

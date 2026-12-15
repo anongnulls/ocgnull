@@ -213,7 +213,7 @@ export function createMcpAppBridge(input: {
     if (method === "ui/initialize")
       return {
         protocolVersion: Option.getOrUndefined(decodeInitialize(params))?.protocolVersion ?? MCP_APP_PROTOCOL,
-        hostInfo: { name: "opencode", version: input.host.version },
+        hostInfo: { name: "ocgnull", version: input.host.version },
         hostCapabilities: {
           openLinks: {},
           serverTools: {},
@@ -259,10 +259,10 @@ export function createMcpAppBridge(input: {
 
     if (method === "ui/request-display-mode") return { mode: "inline" }
 
-    // Messages and context updates from a view would reach the model unseen; OpenCode turns them down until the
+    // Messages and context updates from a view would reach the model unseen; they are refused until the
     // transcript can show them.
     if (method === "ui/message" || method === "ui/update-model-context")
-      throw new McpAppRpcError(-32000, "OpenCode does not accept this from MCP Apps yet")
+      throw new McpAppRpcError(-32000, "MCP Apps cannot send messages or context updates yet")
 
     throw new McpAppRpcError(-32601, `Method not found: ${method}`)
   }

@@ -40,6 +40,12 @@ THIRD-PARTY NOTICES & OAUTH CREDENTIALS
   SIL OFL 1.1, including `betteroffice-notice.txt` under Apache-2.0 §4(d)).
   See `THIRD_PARTY_LICENSES.txt` and `licenses/` for full attributions and
   license texts.
+- Apache-2.0 §4(b)/(d) notices: local `patches/` modify Apache-2.0 packages
+  `@ai-sdk/openai-compatible@2.0.41`, `@modelcontextprotocol/client@2.4.0`,
+  `@pierre/trees@1.0.0-beta.6`, `@silvia-odwyer/photon-node@0.3.4`, and
+  `gcp-metadata@8.1.2`. `@pierre/trees` (`NOTICE.md`) includes code derived
+  from `@headless-tree/core` (MIT License, Copyright (c) 2023 Lukas Bach).
+  See `THIRD_PARTY_LICENSES.txt` for details.
 - Upstream-registered OAuth client credentials are not reused or distributed
   with `ocgnull`. Optional public first-party CLI subscription clients are
   overridable via `OCGNULL_*_OAUTH_CLIENT_ID` environment variables and remain

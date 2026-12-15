@@ -9,7 +9,7 @@ const instructions = new Map([
   ["server.connect.link.invalid", pair],
   ["server.connect.link.expired", pair],
   ["server.connect.link.legacy", pair],
-  ["server.connect.password.hint", /\bocgnull service get password\b/],
+  ["server.connect.password.hint", pair],
   ["project.settings.worktree.startup.hint.base", /\$OCGNULL_WORKTREE_BASE\b/],
   ["project.settings.worktree.startup.hint.new", /\$OCGNULL_WORKTREE_PATH\b/],
 ])

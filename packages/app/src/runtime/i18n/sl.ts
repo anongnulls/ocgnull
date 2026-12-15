@@ -1092,7 +1092,7 @@ export const dict = {
     "Prilepite celotno povezavo za seznanjanje, ki jo dobite z ukazom ocgnull pair ali v razdelku Nastavitve → Seznanjanje v računalniku, v katerem deluje strežnik.",
   "server.connect.password.prompt": "Nimate povezave za seznanjanje?",
   "server.connect.password.use": "Uporabi geslo",
-  "server.connect.password.hint": "Za prikaz gesla v računalniku, v katerem deluje strežnik, zaženite ukaz ocgnull service get password.",
+  "server.connect.password.hint": "Za prikaz gesla v računalniku, v katerem deluje strežnik, zaženite ukaz ocgnull pair.",
   "server.connect.link.prompt": "Imate povezavo za seznanjanje?",
   "server.connect.link.use": "Uporabi povezavo za seznanjanje",
   "server.connect.pair.link":

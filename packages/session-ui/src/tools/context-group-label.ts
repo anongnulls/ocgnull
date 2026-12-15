@@ -2,10 +2,7 @@ import type { UiI18n } from "@opencode/ui/context/i18n"
 import { factsOf, summarize, withoutFallbacks, type FactPart, type Summary } from "../timeline/facts"
 import type { ContextGroupPart } from "./tool-renderer"
 
-const webSearchProviderNames = new Map([
-  ["tinyfish", "TinyFish"],
-  ["opencode", "OpenCode"],
-])
+const webSearchProviderNames = new Map([["tinyfish", "TinyFish"]])
 
 export function webSearchProviderLabel(provider: string | undefined, i18n: UiI18n) {
   if (!provider) return i18n.t("ui.tool.websearch")

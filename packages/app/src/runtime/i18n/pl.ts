@@ -1100,7 +1100,7 @@ export const dict = {
     "Wklej pełny link parowania. Znajdziesz go w wyniku polecenia ocgnull pair lub w menu Ustawienia → Parowanie na komputerze, na którym działa serwer.",
   "server.connect.password.prompt": "Nie masz linku parowania?",
   "server.connect.password.use": "Użyj hasła",
-  "server.connect.password.hint": "Aby zobaczyć hasło, uruchom polecenie ocgnull service get password na komputerze, na którym działa serwer.",
+  "server.connect.password.hint": "Aby zobaczyć hasło, uruchom polecenie ocgnull pair na komputerze, na którym działa serwer.",
   "server.connect.link.prompt": "Masz link parowania?",
   "server.connect.link.use": "Użyj linku parowania",
   "server.connect.pair.link": "Uruchom to polecenie na komputerze serwera, aby uzyskać link parowania i kod QR.",

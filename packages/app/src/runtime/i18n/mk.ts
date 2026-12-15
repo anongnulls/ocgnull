@@ -1070,7 +1070,7 @@ export const dict = {
     "Залепете ја целата врска за спарување од наредбата ocgnull pair или од Поставки → Спарување на компјутерот на кој работи серверот.",
   "server.connect.password.prompt": "Немате врска за спарување?",
   "server.connect.password.use": "Користи лозинка",
-  "server.connect.password.hint": "За да ја видите, извршете ocgnull service get password на компјутерот на кој работи серверот.",
+  "server.connect.password.hint": "За да ја видите, извршете ocgnull pair на компјутерот на кој работи серверот.",
   "server.connect.link.prompt": "Имате врска за спарување?",
   "server.connect.link.use": "Користи врска за спарување",
   "server.connect.pair.link":

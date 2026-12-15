@@ -2,13 +2,13 @@
 
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { createRequire } from "node:module"
 import os from "node:os"
 import path from "node:path"
 import { build } from "vite"
 import { Script } from "@opencode/script"
 import { embed } from "@opencode/script/highlights"
-import pkg from "../package.json"
 import { collectNodeAssets, copyNodeAssets, hashNodeAssets, seaAssetMap } from "./node-assets"
 import { appArchiveAsset, mainConfig } from "../vite.node.config"
 import { nodeExecArgv, nodeTarget, type NodeTarget } from "../src/node/target"
@@ -80,7 +80,6 @@ async function assertTextImportsInlined(bundlePath: string) {
   const bundle = await readFile(bundlePath, "utf8")
   const markers = [
     { marker: '"H4sI', source: "compiled models-dev snapshot" },
-    { marker: "You are an AI agent running in OpenCode", source: "system prompt text" },
     { marker: "/assets/snapshot", source: "models-dev snapshot inlined as asset URL", forbidden: true },
     { marker: '="/assets/', source: "text import inlined as asset URL", forbidden: true },
   ]
@@ -119,7 +118,7 @@ for (const target of targets) {
   if (bundleOnly) continue
 
   const name = `cli-node-${targetName(target)}`
-  const binary = target.platform === "win32" ? "opencode2-node.exe" : "opencode2-node"
+  const binary = target.platform === "win32" ? "ocgnull.exe" : "ocgnull"
   const output = path.join(outdir, name, "bin", binary)
   if (!builder) throw new Error("Node SEA builder is unavailable")
   await mkdir(path.dirname(output), { recursive: true })
@@ -149,8 +148,9 @@ for (const target of targets) {
       {
         name: `@opencode/${name}`,
         version: Script.version,
-        license: pkg.license,
-        repository: { type: "git", url: "git+https://github.com/anomalyco/opencode.git" },
+        private: true,
+        license: "MIT AND LGPL-2.1-or-later",
+        repository: { type: "git", url: "git+https://github.com/tenignull/ocgnull.git" },
         os: [target.platform],
         cpu: [target.arch],
       },
@@ -158,8 +158,83 @@ for (const target of targets) {
       2,
     )}\n`,
   )
+  await copyNodeDistNotices(target, path.join(outdir, name))
+  await copyExternalClaudeAgentSdk(path.join(outdir, name))
   await verifyArtifact(path.join(outdir, name))
   if (host) await smoke(output)
+}
+
+async function copyNodeDistNotices(target: NodeTarget, targetDir: string) {
+  const repoRoot = path.resolve(dir, "../..")
+  for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
+    await copyFile(path.join(repoRoot, file), path.join(targetDir, file))
+  }
+  const licensesDir = path.join(targetDir, "licenses")
+  await mkdir(licensesDir, { recursive: true })
+  for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
+    await copyFile(path.join(repoRoot, file), path.join(licensesDir, file))
+  }
+  const extraNotices: readonly [string, string][] = [
+    ["packages/app/src/assets/fonts/OpenMono-OFL.txt", "OpenMono-OFL.txt"],
+    ["packages/ui/src/assets/fonts/Inter-OFL.txt", "Inter-OFL.txt"],
+    ["packages/ui/src/assets/fonts/JetBrainsMono-OFL.txt", "JetBrainsMono-OFL.txt"],
+    ["packages/app/src/settings/about/notices/nerd-fonts-notice.txt", "nerd-fonts-notice.txt"],
+    ["packages/app/src/settings/about/notices/betteroffice-notice.txt", "betteroffice-notice.txt"],
+    ["packages/app/src/settings/about/notices/apache-2.0.txt", "apache-2.0.txt"],
+  ]
+  for (const [srcRel, destName] of extraNotices) {
+    await copyFile(path.join(repoRoot, srcRel), path.join(licensesDir, destName))
+  }
+  const platformPkg = `core-${target.platform}-${target.arch}`
+  const candidates: string[] = []
+  try {
+    const req = createRequire(import.meta.url)
+    candidates.push(path.dirname(req.resolve(`@opentui/${platformPkg}/package.json`)))
+  } catch {
+    // Fall back to known workspace paths below.
+  }
+  candidates.push(
+    path.join(repoRoot, "node_modules", "@opentui", platformPkg),
+    path.join(repoRoot, "node_modules", ".bun", "node_modules", "@opentui", platformPkg),
+    path.join(dir, "node_modules", "@opentui", platformPkg),
+  )
+  let openTuiDir: string | undefined
+  for (const candidate of candidates) {
+    if (await Bun.file(path.join(candidate, "LICENSE-FFMPEG")).exists()) {
+      openTuiDir = candidate
+      break
+    }
+  }
+  if (openTuiDir) {
+    for (const entry of await readdir(openTuiDir)) {
+      if (!/^(?:LICENSE(?:-[^/]+)?|FFMPEG-SOURCE\.md|PATENTS-[^/]+|AUTHORS-[^/]+)$/.test(entry)) continue
+      const destName = entry === "LICENSE" ? "LICENSE-OPENTUI" : entry
+      await copyFile(path.join(openTuiDir, entry), path.join(licensesDir, destName))
+    }
+  }
+}
+
+async function copyExternalClaudeAgentSdk(targetDir: string) {
+  const repoRoot = path.resolve(dir, "../..")
+  const candidates = [
+    path.join(repoRoot, "packages", "core", "node_modules", "@anthropic-ai", "claude-agent-sdk"),
+    path.join(repoRoot, "node_modules", "@anthropic-ai", "claude-agent-sdk"),
+    path.join(repoRoot, "node_modules", ".bun", "node_modules", "@anthropic-ai", "claude-agent-sdk"),
+  ]
+  const srcDir = candidates.find((candidate) => Bun.file(path.join(candidate, "package.json")).size > 0)
+  if (!srcDir) return
+  const destDir = path.join(targetDir, "node_modules", "@anthropic-ai", "claude-agent-sdk")
+  await mkdir(path.dirname(destDir), { recursive: true })
+  await cp(srcDir, destDir, {
+    recursive: true,
+    dereference: true,
+    filter: (source) => {
+      const rel = path.relative(srcDir, source)
+      if (!rel) return true
+      const segments = rel.split(path.sep)
+      return !segments.includes("node_modules") && !segments.some((seg) => seg.startsWith("claude-agent-sdk-"))
+    },
+  })
 }
 
 async function resolveHostNode() {

@@ -1071,7 +1071,7 @@ export const dict = {
   "server.connect.password.prompt": "Nemate poveznicu za uparivanje?",
   "server.connect.password.use": "Koristi lozinku",
   "server.connect.password.hint":
-    "Da biste je vidjeli, pokrenite ocgnull service get password na računalu poslužitelja.",
+    "Da biste je vidjeli, pokrenite ocgnull pair na računalu poslužitelja.",
   "server.connect.link.prompt": "Imate poveznicu za uparivanje?",
   "server.connect.link.use": "Koristi poveznicu za uparivanje",
   "server.connect.pair.link":

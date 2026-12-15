@@ -1067,7 +1067,7 @@ export const dict = {
     "Dán toàn bộ liên kết ghép cặp từ ocgnull pair, hoặc từ Cài đặt → Ghép cặp trên máy tính chạy máy chủ.",
   "server.connect.password.prompt": "Không có liên kết ghép cặp?",
   "server.connect.password.use": "Dùng mật khẩu",
-  "server.connect.password.hint": "Để xem mật khẩu, hãy chạy ocgnull service get password trên máy tính chạy máy chủ.",
+  "server.connect.password.hint": "Để xem mật khẩu, hãy chạy ocgnull pair trên máy tính chạy máy chủ.",
   "server.connect.link.prompt": "Có liên kết ghép cặp?",
   "server.connect.link.use": "Dùng liên kết ghép cặp",
   "server.connect.pair.link": "Chạy lệnh này trên máy tính chạy máy chủ để nhận liên kết ghép cặp và mã QR.",

@@ -1072,7 +1072,7 @@ export const dict = {
     "ocgnull pair မှ သို့မဟုတ် ဆာဗာကွန်ပျူတာရှိ ဆက်တင်များ → Pairing မှ တွဲချိတ်ရန် လင့်ခ်အပြည့်အစုံကို ကူးထည့်ပါ။",
   "server.connect.password.prompt": "Pairing လင့်ခ် မရှိဘူးလား။",
   "server.connect.password.use": "စကားဝှက် အသုံးပြုရန်",
-  "server.connect.password.hint": "၎င်းကို ကြည့်ရန် ဆာဗာကွန်ပျူတာတွင် ocgnull service get password ကို လုပ်ဆောင်ပါ။",
+  "server.connect.password.hint": "၎င်းကို ကြည့်ရန် ဆာဗာကွန်ပျူတာတွင် ocgnull pair ကို လုပ်ဆောင်ပါ။",
   "server.connect.link.prompt": "Pairing လင့်ခ် ရှိပါသလား။",
   "server.connect.link.use": "Pairing လင့်ခ် အသုံးပြုရန်",
   "server.connect.pair.link": "Pairing လင့်ခ်နှင့် QR ကုဒ် ရယူရန် ဆာဗာကွန်ပျူတာတွင် ဤအမိန့်ကို လုပ်ဆောင်ပါ။",

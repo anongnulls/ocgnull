@@ -2,17 +2,17 @@ import { rangeRect, type CellRange, type GridMeta } from "@betteroffice/xlsx/hea
 import { columnName } from "./sheet-cells"
 import type { SheetFrame, SheetFrameRequest } from "./sheet-protocol"
 
-/** Excel's light headers and green selection. The sheet keeps them on its white paper in every theme. */
+/** Neutral monochrome headers and selection on white paper. */
 const colours = {
   header: "#f5f5f5",
-  label: "#5c5c5c",
+  label: "#525252",
   line: "#d4d4d4",
   edge: "#bdbdbd",
   corner: "#c8c8c8",
-  selectedHeader: "#d3ecdd",
-  selectedLabel: "#185c37",
-  accent: "#217346",
-  selection: "rgba(33, 115, 70, 0.12)",
+  selectedHeader: "#e5e5e5",
+  selectedLabel: "#000000",
+  accent: "#000000",
+  selection: "rgba(0, 0, 0, 0.1)",
 }
 
 const font = "11px ui-sans-serif, system-ui, sans-serif"

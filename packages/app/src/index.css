@@ -665,6 +665,7 @@ html[data-theme="oc-2"][data-color-scheme="dark"] {
 html[data-theme="oc-2"] :is(
   svg,
   [data-component="icon"],
+  [data-component="app-icon"],
   [data-slot="icon"],
   [data-component="avatar"],
   [data-component="project-avatar"],
@@ -685,10 +686,17 @@ html[data-theme="oc-2"] *::after {
 
 html[data-theme="oc-2"] {
   scrollbar-color: var(--fg-muted) var(--bg);
-  /* The workspace picker renders inside a shadow root. */
+  /* Shadow-DOM components (workspace picker, file tree, diff line-comment editor) inherit custom properties. */
   --directory-picker-focus-outline: none;
   --directory-picker-focus-bg: var(--fg-strong);
   --directory-picker-focus-fg: var(--bg);
+  --file-tree-focus-outline: none;
+  --file-tree-focus-bg: var(--fg-strong);
+  --file-tree-focus-fg: var(--bg);
+  --line-comment-border: 0;
+  --line-comment-focus-outline: none;
+  --line-comment-button-shadow: none;
+  --line-comment-popover-shadow: none;
 }
 
 /* Keep small labels legible on the raised menu and its speed options.

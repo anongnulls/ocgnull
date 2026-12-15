@@ -34,8 +34,5 @@
     "@opencode/pty-linux-x64-musl": "0.6.0",
     "@opencode/pty-win32-arm64": "0.6.0",
     "@opencode/pty-win32-x64": "0.6.0"
-  },
-  "publishConfig": {
-    "access": "public"
   }
 }

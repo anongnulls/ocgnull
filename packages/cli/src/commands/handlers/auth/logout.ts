@@ -38,7 +38,20 @@ const logout = Effect.fn("cli.auth.logout.run")(function* (input: {
     const server = yield* resolveLocalServerStatus()
     if (server.local) {
       const configDir = yield* resolveConfiguredClaudeConfigDir(client)
-      yield* runClaudeCodeCli("logout", configDir)
+      yield* runClaudeCodeCli("logout", configDir).pipe(
+        Effect.catch((cause) => {
+          const detail = cause instanceof Error ? cause.message : String(cause)
+          // Fail closed on isolated macOS keychain security guards (e.g. symlink traversal).
+          if (detail.includes("isolated macOS keychain")) {
+            return Effect.fail(cause)
+          }
+          // Under strict egress, missing claude binary, or non-zero claude logout exit,
+          // skip external CLI logout and still remove the local ocgnull credential.
+          return Effect.sync(() => {
+            log.warn(`Skipped local \`claude auth logout\` (${detail}); removing local ocgnull credential.`)
+          })
+        }),
+      )
     } else {
       log.info(`Skipped local \`claude auth logout\` for remote server (${server.url}).`)
     }

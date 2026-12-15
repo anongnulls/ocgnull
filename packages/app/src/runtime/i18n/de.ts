@@ -1087,7 +1087,7 @@ export const dict = {
   "server.connect.password.prompt": "Kein Kopplungslink?",
   "server.connect.password.use": "Passwort verwenden",
   "server.connect.password.hint":
-    "Um das Passwort anzuzeigen, führen Sie auf dem Servercomputer den Befehl ocgnull service get password aus.",
+    "Um das Passwort anzuzeigen, führen Sie auf dem Servercomputer den Befehl ocgnull pair aus.",
   "server.connect.link.prompt": "Haben Sie einen Kopplungslink?",
   "server.connect.link.use": "Kopplungslink verwenden",
   "server.connect.pair.link":

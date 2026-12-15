@@ -1,6 +1,7 @@
 export * as Pty from "./pty.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { stripAmbientSecretsFromEnv } from "@opencode/util/isolation"
 import type { Disp, Proc } from "#pty"
 import { Context, Effect, Layer, Schema, Types } from "effect"
 import { Pty } from "@opencode/schema/pty"
@@ -182,7 +183,7 @@ const layer = Layer.effect(
       const args = ShellSelect.login(command) ? [...(input.args ?? []), "-l"] : [...(input.args ?? [])]
       const cwd = input.cwd || location.directory
       const env = {
-        ...process.env,
+        ...stripAmbientSecretsFromEnv(process.env),
         ...input.env,
         TERM: "xterm-256color",
         OCGNULL_TERMINAL: "1",

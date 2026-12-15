@@ -1069,7 +1069,7 @@ export const dict = {
     "Plak de volledige koppelingslink. Je vindt die in de uitvoer van ocgnull pair of onder Instellingen → Koppelen op de computer waarop de server draait.",
   "server.connect.password.prompt": "Geen koppelingslink?",
   "server.connect.password.use": "Wachtwoord gebruiken",
-  "server.connect.password.hint": "Om het wachtwoord te bekijken, voer je ocgnull service get password uit op de computer waarop de server draait.",
+  "server.connect.password.hint": "Om het wachtwoord te bekijken, voer je ocgnull pair uit op de computer waarop de server draait.",
   "server.connect.link.prompt": "Heb je een koppelingslink?",
   "server.connect.link.use": "Koppelingslink gebruiken",
   "server.connect.pair.link":

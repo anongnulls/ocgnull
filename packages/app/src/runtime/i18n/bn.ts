@@ -1063,7 +1063,7 @@ export const dict = {
     "ocgnull pair থেকে, বা সার্ভারের কম্পিউটারে সেটিংস → পেয়ারিং থেকে সম্পূর্ণ পেয়ারিং লিঙ্কটি পেস্ট করুন।",
   "server.connect.password.prompt": "পেয়ারিং লিঙ্ক নেই?",
   "server.connect.password.use": "পাসওয়ার্ড ব্যবহার করুন",
-  "server.connect.password.hint": "এটি দেখতে, সার্ভারের কম্পিউটারে ocgnull service get password চালান।",
+  "server.connect.password.hint": "এটি দেখতে, সার্ভারের কম্পিউটারে ocgnull pair চালান।",
   "server.connect.link.prompt": "পেয়ারিং লিঙ্ক আছে?",
   "server.connect.link.use": "পেয়ারিং লিঙ্ক ব্যবহার করুন",
   "server.connect.pair.link": "পেয়ারিং লিঙ্ক ও QR কোড পেতে সার্ভারের কম্পিউটারে এই কমান্ডটি চালান।",

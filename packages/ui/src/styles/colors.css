@@ -143,6 +143,10 @@
   --smoke-light-alpha-10: #0101019c;
   --smoke-light-alpha-11: #0101017e;
   --smoke-light-alpha-12: #000000df;
+}
+
+/* Monochrome flattening of legacy v1 named scales is scoped strictly to the default oc-2 theme. */
+html[data-theme="oc-2"] {
   --yuzu-dark-1: #111111;
   --yuzu-light-1: #fdfdfd;
   --yuzu-light-2: #fbfbfb;
@@ -685,7 +689,9 @@
   --amber-dark-alpha-10: #cfcfcff9;
   --amber-dark-alpha-11: #b2b2b2ef;
   --amber-dark-alpha-12: #f8f8f8f9;
+}
 
+:root {
   /* Legacy palette aliases (keeps older themes working) */
   --smoke-light-1: var(--gray-light-1);
   --smoke-light-2: var(--gray-light-2);

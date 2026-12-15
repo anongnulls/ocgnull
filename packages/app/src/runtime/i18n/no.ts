@@ -1125,7 +1125,7 @@ export const dict = {
     "Lim inn hele paringslenken fra ocgnull pair, eller fra Innstillinger → Paring på serverens datamaskin.",
   "server.connect.password.prompt": "Ingen paringslenke?",
   "server.connect.password.use": "Bruk passord",
-  "server.connect.password.hint": "Kjør ocgnull service get password på serverens datamaskin for å se det.",
+  "server.connect.password.hint": "Kjør ocgnull pair på serverens datamaskin for å se det.",
   "server.connect.link.prompt": "Har du en paringslenke?",
   "server.connect.link.use": "Bruk paringslenke",
   "server.connect.pair.link": "Kjør denne kommandoen på serverens datamaskin for å få en paringslenke og QR-kode.",

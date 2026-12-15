@@ -1086,7 +1086,7 @@ export const dict = {
     "Enganxeu l’enllaç d’aparellament complet que mostra ocgnull pair o que trobareu a Configuració → Aparellament a l’ordinador del servidor.",
   "server.connect.password.prompt": "No teniu cap enllaç d'aparellament?",
   "server.connect.password.use": "Utilitza una contrasenya",
-  "server.connect.password.hint": "Per veure-la, executeu ocgnull service get password a l'ordinador del servidor.",
+  "server.connect.password.hint": "Per veure-la, executeu ocgnull pair a l'ordinador del servidor.",
   "server.connect.link.prompt": "Teniu un enllaç d'aparellament?",
   "server.connect.link.use": "Utilitza un enllaç d'aparellament",
   "server.connect.pair.link":

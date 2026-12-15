@@ -1082,7 +1082,7 @@ export const dict = {
     "Vložte celý párovací odkaz z příkazu ocgnull pair nebo z Nastavení → Párování na počítači se serverem.",
   "server.connect.password.prompt": "Nemáte párovací odkaz?",
   "server.connect.password.use": "Použít heslo",
-  "server.connect.password.hint": "Heslo zobrazíte spuštěním ocgnull service get password na počítači se serverem.",
+  "server.connect.password.hint": "Heslo zobrazíte spuštěním ocgnull pair na počítači se serverem.",
   "server.connect.link.prompt": "Máte párovací odkaz?",
   "server.connect.link.use": "Použít párovací odkaz",
   "server.connect.pair.link": "Spusťte tento příkaz na počítači se serverem a získejte párovací odkaz a QR kód.",

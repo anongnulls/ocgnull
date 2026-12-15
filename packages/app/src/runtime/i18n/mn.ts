@@ -1061,7 +1061,7 @@ export const dict = {
   "server.connect.password.prompt": "Хослуулах холбоос алга уу?",
   "server.connect.password.use": "Нууц үг ашиглах",
   "server.connect.password.hint":
-    "Нууц үгийг харахын тулд серверийн компьютер дээр ocgnull service get password командыг ажиллуулна уу.",
+    "Нууц үгийг харахын тулд серверийн компьютер дээр ocgnull pair командыг ажиллуулна уу.",
   "server.connect.link.prompt": "Хослуулах холбоос байгаа юу?",
   "server.connect.link.use": "Хослуулах холбоос ашиглах",
   "server.connect.pair.link":

@@ -1083,7 +1083,7 @@ export const dict = {
     "Ielīmējiet pilnu saiti savienošanai pārī, ko iegūstat, izpildot komandu ocgnull pair vai servera datorā izvēloties Iestatījumi → Savienošana pārī.",
   "server.connect.password.prompt": "Nav saites savienošanai pārī?",
   "server.connect.password.use": "Izmantot paroli",
-  "server.connect.password.hint": "Lai to redzētu, servera datorā izpildiet ocgnull service get password.",
+  "server.connect.password.hint": "Lai to redzētu, servera datorā izpildiet ocgnull pair.",
   "server.connect.link.prompt": "Ir saite savienošanai pārī?",
   "server.connect.link.use": "Izmantot saiti savienošanai pārī",
   "server.connect.pair.link": "Izpildiet šo komandu servera datorā, lai iegūtu saiti savienošanai pārī un QR kodu.",

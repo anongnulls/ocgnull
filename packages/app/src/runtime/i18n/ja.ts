@@ -1058,7 +1058,7 @@ export const dict = {
   "server.connect.password.prompt": "ペアリングリンクがありませんか？",
   "server.connect.password.use": "パスワードを使用",
   "server.connect.password.hint":
-    "パスワードを確認するには、サーバーのコンピューターで ocgnull service get password を実行してください。",
+    "パスワードを確認するには、サーバーのコンピューターで ocgnull pair を実行してください。",
   "server.connect.link.prompt": "ペアリングリンクをお持ちですか？",
   "server.connect.link.use": "ペアリングリンクを使用",
   "server.connect.pair.link":

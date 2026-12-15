@@ -1046,7 +1046,7 @@ export const dict = {
     "Límdu allan pörunartengilinn úr ocgnull pair, eða úr Stillingar → Pörun á tölvu netþjónsins.",
   "server.connect.password.prompt": "Enginn pörunartengill?",
   "server.connect.password.use": "Nota lykilorð",
-  "server.connect.password.hint": "Keyrðu ocgnull service get password á tölvu netþjónsins til að sjá það.",
+  "server.connect.password.hint": "Keyrðu ocgnull pair á tölvu netþjónsins til að sjá það.",
   "server.connect.link.prompt": "Ertu með pörunartengil?",
   "server.connect.link.use": "Nota pörunartengil",
   "server.connect.pair.link": "Keyrðu þessa skipun á tölvu netþjónsins til að fá pörunartengil og QR-kóða.",

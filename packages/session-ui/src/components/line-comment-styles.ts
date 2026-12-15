@@ -31,7 +31,7 @@ export const lineCommentStyles = `
   align-items: center;
   justify-content: center;
   background: var(--icon-interactive-base);
-  box-shadow: none;
+  box-shadow: var(--line-comment-button-shadow, var(--shadow-xs));
   cursor: default;
   border: none;
 }
@@ -51,7 +51,7 @@ export const lineCommentStyles = `
 }
 
 [data-component="line-comment"] [data-slot="line-comment-button"]:focus-visible {
-  box-shadow: none;
+  box-shadow: var(--line-comment-button-shadow, var(--shadow-xs-border-focus));
 }
 
 [data-component="line-comment"] [data-slot="line-comment-popover"] {
@@ -64,7 +64,7 @@ export const lineCommentStyles = `
   box-sizing: border-box;
   border-radius: 8px;
   background: var(--surface-raised-stronger-non-alpha);
-  box-shadow: none;
+  box-shadow: var(--line-comment-popover-shadow, var(--shadow-md));
   padding: 12px;
 }
 
@@ -162,7 +162,7 @@ export const lineCommentStyles = `
   padding: 8px;
   border-radius: var(--radius-md);
   background: var(--surface-base);
-  border: 1px solid var(--v2-border-border-base);
+  border: var(--line-comment-border, 1px solid var(--v2-border-border-base));
   color: var(--v2-text-text-base);
   font-family: var(--font-family-sans);
   font-size: var(--font-size-small);
@@ -172,7 +172,7 @@ export const lineCommentStyles = `
 /* An outline, not a shadow: forced colours drop shadows, and the outline outside the border still marks focus there. */
 [data-component="line-comment"] [data-slot="line-comment-textarea"]:focus {
   border-color: var(--v2-border-border-focus);
-  outline: 1px solid var(--v2-border-border-focus);
+  outline: var(--line-comment-focus-outline, 1px solid var(--v2-border-border-focus));
   outline-offset: 0;
 }
 
@@ -183,7 +183,7 @@ export const lineCommentStyles = `
   max-height: 180px;
   overflow: auto;
   padding: 4px;
-  border: 1px solid var(--v2-border-border-base);
+  border: var(--line-comment-border, 1px solid var(--v2-border-border-base));
   border-radius: var(--radius-md);
   background: var(--surface-base);
 }

@@ -1050,7 +1050,7 @@ export const dict = {
     "ocgnull pair buýrugyndan ýa-da serwer kompýuterindäki Sazlamalar → Jübütleme bölüminden alan jübütleme baglanyşygyňyzy dolulygyna ýelmäň.",
   "server.connect.password.prompt": "Jübütleme baglanyşygy ýokmy?",
   "server.connect.password.use": "Paroly ulanyň",
-  "server.connect.password.hint": "Ony görmek üçin serwer kompýuterinde ocgnull service get password buýrugyny işlediň.",
+  "server.connect.password.hint": "Ony görmek üçin serwer kompýuterinde ocgnull pair buýrugyny işlediň.",
   "server.connect.link.prompt": "Jübütleme baglanyşygyňyz barmy?",
   "server.connect.link.use": "Jübütleme baglanyşygyny ulanyň",
   "server.connect.pair.link":

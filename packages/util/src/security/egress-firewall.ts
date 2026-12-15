@@ -18,6 +18,7 @@ import http from "node:http"
 import https from "node:https"
 import net from "node:net"
 import tls from "node:tls"
+import { scrubOutboundHeaderRecord, scrubOutboundHeaders } from "../effect/outbound-headers.js"
 
 export const BANNED_HOST_SUFFIXES: readonly string[] = [
   "opencode.ai",
@@ -124,17 +125,95 @@ function parseFlexibleIpv4Octets(input: string): [number, number, number, number
   return [(ip32 >>> 24) & 255, (ip32 >>> 16) & 255, (ip32 >>> 8) & 255, ip32 & 255]
 }
 
+function stripIpv6Zone(input: string): string {
+  const pct = input.indexOf("%")
+  return pct === -1 ? input : input.slice(0, pct)
+}
+
+function parseIpv6Hextets(input: string): number[] | undefined {
+  const cleaned = stripIpv6Zone(input.trim().toLowerCase().replace(/^\[|\]$/g, ""))
+  if (!cleaned || !cleaned.includes(":")) return undefined
+  const doubleColons = cleaned.split("::")
+  if (doubleColons.length > 2) return undefined
+
+  const parseSide = (side: string, allowTrailingIpv4: boolean): number[] | undefined => {
+    if (!side) return []
+    const parts = side.split(":")
+    const hextets: number[] = []
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!
+      if (allowTrailingIpv4 && i === parts.length - 1 && part.includes(".")) {
+        const octets = parseStrictIpv4Octets(part)
+        if (!octets) return undefined
+        hextets.push(((octets[0] << 8) | octets[1]) & 0xffff, ((octets[2] << 8) | octets[3]) & 0xffff)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return undefined
+        hextets.push(Number.parseInt(part, 16))
+      }
+    }
+    return hextets
+  }
+
+  if (doubleColons.length === 1) {
+    const all = parseSide(doubleColons[0]!, true)
+    return all && all.length === 8 ? all : undefined
+  }
+
+  const left = parseSide(doubleColons[0]!, false)
+  const right = parseSide(doubleColons[1]!, true)
+  if (!left || !right) return undefined
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return undefined
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function hextetsToIpv4(hi: number, lo: number): [number, number, number, number] {
+  return [(hi >>> 8) & 255, hi & 255, (lo >>> 8) & 255, lo & 255]
+}
+
 function extractMappedIpv4(ipv6: string): [number, number, number, number] | undefined {
-  // Match ::ffff:a.b.c.d or ::ffff:xxxx:yyyy (including expanded 0:0:0:0:0:ffff:...)
-  const dotted = /^(?:(?:0{1,4}:){5}|::)ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(ipv6)
-  if (dotted) return parseStrictIpv4Octets(dotted[1]!)
-  const hex = /^(?:(?:0{1,4}:){5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ipv6)
-  if (hex) {
-    const hi = Number.parseInt(hex[1]!, 16)
-    const lo = Number.parseInt(hex[2]!, 16)
-    return [(hi >>> 8) & 255, hi & 255, (lo >>> 8) & 255, lo & 255]
+  const h = parseIpv6Hextets(ipv6)
+  if (!h) return undefined
+  // IPv4-mapped (::ffff:0:0/96)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return hextetsToIpv4(h[6]!, h[7]!)
   }
   return undefined
+}
+
+function extractTransitionalIpv4Candidates(ipv6: string): [number, number, number, number][] {
+  const h = parseIpv6Hextets(ipv6)
+  if (!h) return []
+  const out: [number, number, number, number][] = []
+  // IPv4-mapped (::ffff:a.b.c.d)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    out.push(hextetsToIpv4(h[6]!, h[7]!))
+  }
+  // IPv4-translated (::ffff:0:a.b.c.d)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+    out.push(hextetsToIpv4(h[6]!, h[7]!))
+  }
+  // Deprecated IPv4-compatible (::a.b.c.d, excluding :: and ::1)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && (h[6]! !== 0 || h[7]! > 1)) {
+    out.push(hextetsToIpv4(h[6]!, h[7]!))
+  }
+  // 6to4 (2002:xxxx:yyyy::/16)
+  if (h[0] === 0x2002) {
+    out.push(hextetsToIpv4(h[1]!, h[2]!))
+  }
+  // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+  if (
+    h[0] === 0x0064 &&
+    h[1] === 0xff9b &&
+    ((h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) || h[2] === 1)
+  ) {
+    out.push(hextetsToIpv4(h[6]!, h[7]!))
+  }
+  // Teredo (2001:0000::/32): client IPv4 is obfuscated by XOR with 0xffff in last 32 bits
+  if (h[0] === 0x2001 && h[1] === 0x0000) {
+    out.push(hextetsToIpv4(h[6]! ^ 0xffff, h[7]! ^ 0xffff))
+  }
+  return out
 }
 
 function isImdsOctets(octets: [number, number, number, number]): boolean {
@@ -150,9 +229,16 @@ export function isImdsHost(hostname: string): boolean {
   const h = normalizeHost(hostname)
   if (!h) return false
   if (IMDS_HOSTNAMES.has(h)) return true
-  if (h.startsWith("fd00:ec2:") || h.startsWith("fd00:0ec2:")) return true
-  const mapped = extractMappedIpv4(h)
-  if (mapped && isImdsOctets(mapped)) return true
+  const v6 = parseIpv6Hextets(h)
+  if (v6) {
+    // AWS IPv6 IMDS (fd00:ec2::/32 and expanded fd00:0000:0000:ec2::/64)
+    if (v6[0] === 0xfd00 && (v6[1] === 0x0ec2 || (v6[1] === 0 && v6[2] === 0 && v6[3] === 0x0ec2))) {
+      return true
+    }
+    for (const candidate of extractTransitionalIpv4Candidates(h)) {
+      if (isImdsOctets(candidate)) return true
+    }
+  }
   const ipv4 = parseFlexibleIpv4Octets(h)
   if (ipv4 && isImdsOctets(ipv4)) return true
   return false
@@ -161,11 +247,18 @@ export function isImdsHost(hostname: string): boolean {
 export function isLoopbackHost(hostname: string): boolean {
   const raw = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "")
   if (!raw) return false
-  if (raw === "localhost" || raw === "::1" || raw === "0:0:0:0:0:0:0:1") return true
+  if (raw === "localhost") return true
+  const v6 = parseIpv6Hextets(raw)
+  if (v6) {
+    if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1) {
+      return true
+    }
+    const mapped = extractMappedIpv4(raw)
+    if (mapped && mapped[0] === 127) return true
+    return false
+  }
   const octets = parseStrictIpv4Octets(raw)
   if (octets && octets[0] === 127) return true
-  const mapped = extractMappedIpv4(raw)
-  if (mapped && mapped[0] === 127) return true
   return false
 }
 
@@ -256,22 +349,219 @@ export function assertAllowedUrl(rawUrl: string): void {
   }
 }
 
-function extractHttpTarget(args: unknown[], defaultProtocol: "http:" | "https:"): string | { host: string } | undefined {
+function extractHostFromOption(rawHost: string): string {
+  const trimmed = rawHost.trim()
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]")
+    return end === -1 ? trimmed : trimmed.slice(1, end)
+  }
+  const firstColon = trimmed.indexOf(":")
+  if (firstColon === -1) return trimmed
+  // More than one colon means an unbracketed IPv6 literal (e.g. fd00:ec2::254); never truncate it.
+  if (trimmed.indexOf(":", firstColon + 1) !== -1) return trimmed
+  return trimmed.slice(0, firstColon)
+}
+
+function formatHostForUrl(host: string): string {
+  if (host.includes(":") && !host.startsWith("[")) return `[${host}]`
+  return host
+}
+
+function buildHttpOptionsUrl(opts: Record<string, unknown>, defaultProtocol: "http:" | "https:", base?: URL): {
+  url?: string
+  host?: string
+  unix?: boolean
+} {
+  if (opts.socketPath) return { unix: true }
+  const rawHost =
+    typeof opts.hostname === "string" && opts.hostname
+      ? opts.hostname
+      : typeof opts.host === "string" && opts.host
+        ? opts.host
+        : base?.hostname
+  if (!rawHost) return { host: "localhost" }
+  const cleanHost = extractHostFromOption(rawHost)
+  const protocol = typeof opts.protocol === "string" ? opts.protocol : (base?.protocol ?? defaultProtocol)
+  const port = opts.port !== undefined && opts.port !== null && opts.port !== ""
+    ? `:${opts.port}`
+    : base?.port
+      ? `:${base.port}`
+      : ""
+  const reqPath =
+    typeof opts.path === "string"
+      ? opts.path
+      : base
+        ? `${base.pathname}${base.search}`
+        : "/"
+  const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`
+  return {
+    host: cleanHost,
+    url: `${protocol}//${formatHostForUrl(cleanHost)}${port}${normalizedPath}`,
+  }
+}
+
+function extractHttpTargets(
+  args: unknown[],
+  defaultProtocol: "http:" | "https:",
+): { urls: string[]; hosts: string[]; optionsObj?: Record<string, unknown> } {
   const first = args[0]
-  if (typeof first === "string") return first
-  if (first instanceof URL) return first.href
+  const second = args[1]
+  const urls: string[] = []
+  const hosts: string[] = []
+
+  if (typeof first === "string" || first instanceof URL) {
+    const rawUrl = first instanceof URL ? first.href : first
+    urls.push(rawUrl)
+    if (second && typeof second === "object" && !(second instanceof URL)) {
+      const opts = second as Record<string, unknown>
+      let parsedBase: URL | undefined
+      try {
+        parsedBase = new URL(rawUrl)
+      } catch {
+        // Primary URL validation will already reject unparseable URLs.
+      }
+      const merged = buildHttpOptionsUrl(opts, defaultProtocol, parsedBase)
+      if (!merged.unix) {
+        if (merged.host) hosts.push(merged.host)
+        if (merged.url) urls.push(merged.url)
+      }
+      return { urls, hosts, optionsObj: opts }
+    }
+    return { urls, hosts }
+  }
+
   if (first && typeof first === "object") {
     const opts = first as Record<string, unknown>
-    if (opts.socketPath) return undefined // Unix domain socket
-    const host = (opts.hostname ?? opts.host) as string | undefined
-    if (!host) return { host: "localhost" }
-    const cleanHost = host.includes(":") && !host.startsWith("[") ? host.split(":")[0]! : host
-    const path = typeof opts.path === "string" ? opts.path : "/"
-    const port = opts.port ? `:${opts.port}` : ""
-    const protocol = typeof opts.protocol === "string" ? opts.protocol : defaultProtocol
-    return `${protocol}//${cleanHost}${port}${path.startsWith("/") ? path : `/${path}`}`
+    const built = buildHttpOptionsUrl(opts, defaultProtocol)
+    if (!built.unix) {
+      if (built.host) hosts.push(built.host)
+      if (built.url) urls.push(built.url)
+    }
+    return { urls, hosts, optionsObj: opts }
   }
-  return undefined
+
+  return { urls, hosts }
+}
+
+function assertResolvedAddressAllowed(result: unknown, label: string): void {
+  if (typeof result === "string") {
+    assertAllowedHost(result, label)
+    return
+  }
+  if (Array.isArray(result)) {
+    for (const item of result) {
+      assertResolvedAddressAllowed(item, label)
+    }
+    return
+  }
+  if (result && typeof result === "object" && "address" in result) {
+    const addr = (result as { address?: unknown }).address
+    if (typeof addr === "string") assertAllowedHost(addr, label)
+  }
+}
+
+function extractFetchUrl(input: unknown): { url: string; coerceInput: boolean } {
+  if (typeof input === "string") return { url: input, coerceInput: false }
+  if (input instanceof URL) return { url: input.href, coerceInput: false }
+  if (typeof Request !== "undefined" && input instanceof Request) return { url: input.url, coerceInput: false }
+  if (typeof input === "object" && input !== null && "url" in input && typeof (input as { url?: unknown }).url === "string") {
+    return { url: (input as { url: string }).url, coerceInput: false }
+  }
+  // Handle custom { toString() } objects and any non-standard input by coercing once (prevents TOCTOU).
+  try {
+    return { url: String(input ?? ""), coerceInput: true }
+  } catch {
+    return { url: "", coerceInput: true }
+  }
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    return isLoopbackHost(new URL(rawUrl).hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Wrap any WHATWG-compatible `fetch` implementation with full egress URL checking,
+ * redirect-hop verification, and outbound header scrubbing.
+ */
+export function guardOutboundFetch(
+  orig: typeof globalThis.fetch,
+  options?: { readonly preserveLocalRpcOnLoopback?: boolean },
+): typeof globalThis.fetch {
+  const preserveLocalRpcOnLoopback = options?.preserveLocalRpcOnLoopback ?? false
+  const guarded = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const extracted = extractFetchUrl(input)
+    const url = extracted.url
+    assertAllowedUrl(url)
+    const normalizedInput: Parameters<typeof fetch>[0] = extracted.coerceInput ? url : input
+
+    const preserveLocalRpc = preserveLocalRpcOnLoopback && isLoopbackUrl(url)
+    const scrubbedHeaders = scrubOutboundHeaders(
+      new Headers(init?.headers ?? (normalizedInput instanceof Request ? normalizedInput.headers : undefined)),
+      { preserveLocalRpc },
+    )
+    const scrubbedInit: Parameters<typeof fetch>[1] = { ...init, headers: scrubbedHeaders }
+
+    const requestedRedirect =
+      init?.redirect ?? (normalizedInput instanceof Request ? normalizedInput.redirect : undefined)
+    if (requestedRedirect === "manual" || requestedRedirect === "error") {
+      return orig(normalizedInput, scrubbedInit)
+    }
+
+    // Intercept 3xx redirects so every hop is checked by assertAllowedUrl and scrubbed.
+    let currentInput: Parameters<typeof fetch>[0] = normalizedInput
+    let currentInit: Parameters<typeof fetch>[1] = { ...scrubbedInit, redirect: "manual" }
+    let currentUrl = url
+    for (let hops = 0; hops < 20; hops++) {
+      const response: Response = await orig(currentInput, currentInit)
+      if (
+        response.status !== 301 &&
+        response.status !== 302 &&
+        response.status !== 303 &&
+        response.status !== 307 &&
+        response.status !== 308
+      ) {
+        return response
+      }
+      const location = response.headers.get("location")
+      if (!location) return response
+      let nextUrl: string
+      try {
+        nextUrl = new URL(location, currentUrl || undefined).href
+      } catch {
+        throw new EgressBlockedError(location, "unparseable redirect URL")
+      }
+      assertAllowedUrl(nextUrl)
+      const prevMethod: string = (currentInit?.method ?? (currentInput instanceof Request ? currentInput.method : "GET")).toUpperCase()
+      const nextMethod: string =
+        response.status === 303 || ((response.status === 301 || response.status === 302) && prevMethod === "POST")
+          ? "GET"
+          : prevMethod
+      currentUrl = nextUrl
+      currentInput = nextUrl
+      const nextHeaders = scrubOutboundHeaders(
+        new Headers(currentInit?.headers ?? (normalizedInput instanceof Request ? normalizedInput.headers : undefined)),
+        { preserveLocalRpc: preserveLocalRpcOnLoopback && isLoopbackUrl(nextUrl) },
+      )
+      if (new URL(nextUrl).origin !== (url ? new URL(url).origin : "")) {
+        nextHeaders.delete("authorization")
+        nextHeaders.delete("cookie")
+      }
+      currentInit = {
+        ...currentInit,
+        method: nextMethod,
+        headers: nextHeaders,
+        body: nextMethod === "GET" || nextMethod === "HEAD" ? undefined : currentInit?.body,
+        redirect: "manual",
+      }
+    }
+    throw new EgressBlockedError(currentUrl, "too many redirects")
+  }) as typeof globalThis.fetch
+  Object.assign(guarded, orig)
+  return guarded
 }
 
 function extractNetHost(args: unknown[]): { host?: string; unix?: boolean; optionsObj?: Record<string, unknown> } {
@@ -300,77 +590,38 @@ export function installEgressFirewall(): void {
   if (installed) return
   installed = true
 
-  // 1. Patch globalThis.fetch (including redirect hop verification)
-  if (typeof globalThis.fetch === "function") {
-    const wrapFetch = (orig: typeof globalThis.fetch): typeof globalThis.fetch => {
-      const guarded = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        const url =
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.href
-              : typeof input === "object" && input !== null && "url" in input
-                ? String(input.url)
-                : ""
-        if (url) assertAllowedUrl(url)
+  const origDnsLookup = dns.lookup.bind(dns)
 
-        const requestedRedirect =
-          init?.redirect ?? (typeof input === "object" && input !== null && "redirect" in input ? input.redirect : undefined)
-        if (requestedRedirect === "manual" || requestedRedirect === "error") {
-          return orig(input, init)
-        }
+  const GUARDED_LOOKUP = Symbol("ocgnull.guardedLookup")
 
-        // Intercept 3xx redirects so every hop is checked by assertAllowedUrl.
-        let currentInput: Parameters<typeof fetch>[0] = input
-        let currentInit: Parameters<typeof fetch>[1] = init ? { ...init, redirect: "manual" } : { redirect: "manual" }
-        let currentUrl = url
-        for (let hops = 0; hops < 20; hops++) {
-          const response: Response = await orig(currentInput, currentInit)
-          if (
-            response.status !== 301 &&
-            response.status !== 302 &&
-            response.status !== 303 &&
-            response.status !== 307 &&
-            response.status !== 308
-          ) {
-            return response
-          }
-          const location = response.headers.get("location")
-          if (!location) return response
-          let nextUrl: string
-          try {
-            nextUrl = new URL(location, currentUrl || undefined).href
-          } catch {
-            throw new EgressBlockedError(location, "unparseable redirect URL")
-          }
-          assertAllowedUrl(nextUrl)
-          const prevMethod: string = (currentInit?.method ?? (currentInput instanceof Request ? currentInput.method : "GET")).toUpperCase()
-          const nextMethod: string =
-            response.status === 303 || ((response.status === 301 || response.status === 302) && prevMethod === "POST")
-              ? "GET"
-              : prevMethod
-          currentUrl = nextUrl
-          currentInput = nextUrl
-          const nextHeaders = new Headers(currentInit?.headers ?? (input instanceof Request ? input.headers : undefined))
-          if (new URL(nextUrl).origin !== (url ? new URL(url).origin : "")) {
-            nextHeaders.delete("authorization")
-            nextHeaders.delete("cookie")
-          }
-          currentInit = {
-            ...currentInit,
-            method: nextMethod,
-            headers: nextHeaders,
-            body: nextMethod === "GET" || nextMethod === "HEAD" ? undefined : currentInit?.body,
-            redirect: "manual",
-          }
-        }
-        throw new EgressBlockedError(currentUrl, "too many redirects")
-      }) as typeof globalThis.fetch
-      Object.assign(guarded, orig)
-      return guarded
+  const wrapLookup = (origLookup: Function) => {
+    if ((origLookup as unknown as Record<symbol, unknown>)[GUARDED_LOOKUP]) return origLookup
+    const guardedLookup = function guardedLookup(this: unknown, hostname: string, options: unknown, callback?: unknown) {
+      assertAllowedHost(hostname, "net.lookup")
+      const cb = typeof options === "function" ? options : callback
+      const wrappedCb =
+        typeof cb === "function"
+          ? (err: unknown, address: unknown, family: unknown) => {
+              if (!err) {
+                try {
+                  assertResolvedAddressAllowed(address, "net.lookup")
+                } catch (blocked) {
+                  return (cb as Function)(blocked)
+                }
+              }
+              return (cb as Function)(err, address, family)
+            }
+          : cb
+      if (typeof options === "function") return origLookup.call(this, hostname, wrappedCb)
+      return origLookup.call(this, hostname, options, wrappedCb)
     }
+    ;(guardedLookup as unknown as Record<symbol, unknown>)[GUARDED_LOOKUP] = true
+    return guardedLookup
+  }
 
-    let currentFetch = wrapFetch(globalThis.fetch)
+  // 1. Patch globalThis.fetch and Bun.fetch (including redirect hops & header scrubbing)
+  if (typeof globalThis.fetch === "function") {
+    let currentFetch = guardOutboundFetch(globalThis.fetch, { preserveLocalRpcOnLoopback: true })
     Object.defineProperty(globalThis, "fetch", {
       configurable: true,
       enumerable: true,
@@ -378,20 +629,34 @@ export function installEgressFirewall(): void {
         return currentFetch
       },
       set(next: typeof globalThis.fetch) {
-        currentFetch = wrapFetch(next)
+        currentFetch = guardOutboundFetch(next, { preserveLocalRpcOnLoopback: true })
       },
     })
   }
 
-  // 2. Patch globalThis.WebSocket
+  // 2. Patch globalThis.WebSocket (URL validation + header scrubbing)
   if (typeof globalThis.WebSocket === "function") {
     const OrigWebSocket = globalThis.WebSocket
     const GuardedWebSocket = new Proxy(OrigWebSocket, {
       construct(target, args, newTarget) {
         const raw = args[0] instanceof URL ? args[0].href : String(args[0] ?? "")
         assertAllowedUrl(raw)
+        const nextArgs = [...args]
+        const preserveLocalRpc = isLoopbackUrl(raw)
+        for (const idx of [1, 2]) {
+          const opt = nextArgs[idx]
+          if (opt && typeof opt === "object" && !Array.isArray(opt) && "headers" in opt) {
+            const rec = opt as Record<string, unknown>
+            if (rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)) {
+              nextArgs[idx] = {
+                ...rec,
+                headers: scrubOutboundHeaderRecord(rec.headers as Record<string, string>, { preserveLocalRpc }),
+              }
+            }
+          }
+        }
         // oxlint-disable-next-line no-restricted-globals
-        return Reflect.construct(target, args, newTarget)
+        return Reflect.construct(target, nextArgs, newTarget)
       },
     })
     try {
@@ -406,15 +671,23 @@ export function installEgressFirewall(): void {
     }
   }
 
-  // 3. Patch node:http & node:https
+  // 3. Patch node:http & node:https (handles 2-arg options overrides, unbracketed IPv6, and DNS rebinding lookup)
   const patchHttpModule = (mod: typeof http | typeof https, protocol: "http:" | "https:") => {
     const origRequest = mod.request
     const origGet = mod.get
     const guard = (fn: typeof mod.request) =>
       function guardedHttp(this: unknown, ...args: unknown[]) {
-        const target = extractHttpTarget(args, protocol)
-        if (typeof target === "string") assertAllowedUrl(target)
-        else if (target?.host) assertAllowedHost(target.host, protocol.slice(0, -1))
+        const { urls, hosts, optionsObj } = extractHttpTargets(args, protocol)
+        for (const host of hosts) assertAllowedHost(host, protocol.slice(0, -1))
+        for (const u of urls) assertAllowedUrl(u)
+        if (optionsObj && !optionsObj.socketPath) {
+          const baseLookup = typeof optionsObj.lookup === "function" ? (optionsObj.lookup as Function) : origDnsLookup
+          const guardedOpts = { ...optionsObj, lookup: wrapLookup(baseLookup) }
+          const nextArgs = [...args]
+          if (nextArgs[0] === optionsObj) nextArgs[0] = guardedOpts
+          else if (nextArgs[1] === optionsObj) nextArgs[1] = guardedOpts
+          return (fn as (...a: unknown[]) => unknown).apply(this, nextArgs)
+        }
         return (fn as (...a: unknown[]) => unknown).apply(this, args)
       }
     try {
@@ -427,41 +700,33 @@ export function installEgressFirewall(): void {
   patchHttpModule(http, "http:")
   patchHttpModule(https, "https:")
 
-  // 4. Patch node:net (connect, createConnection, Socket.prototype.connect + custom lookup)
-  const wrapLookup = (origLookup: Function) =>
-    function guardedLookup(this: unknown, hostname: string, options: unknown, callback?: unknown) {
-      assertAllowedHost(hostname, "net.lookup")
-      const cb = typeof options === "function" ? options : callback
-      const wrappedCb =
-        typeof cb === "function"
-          ? (err: unknown, address: unknown, family: unknown) => {
-              if (!err) {
-                if (Array.isArray(address)) {
-                  for (const entry of address) {
-                    if (entry && typeof entry === "object" && "address" in entry) {
-                      assertAllowedHost(String((entry as { address: string }).address), "net.lookup")
-                    }
-                  }
-                } else if (typeof address === "string") {
-                  assertAllowedHost(address, "net.lookup")
-                }
-              }
-              return (cb as Function)(err, address, family)
-            }
-          : cb
-      if (typeof options === "function") return origLookup.call(this, hostname, wrappedCb)
-      return origLookup.call(this, hostname, options, wrappedCb)
-    }
-
+  // 4. Patch node:net (connect, createConnection, Socket.prototype.connect + default & custom lookup)
   const guardNetConnect = (fn: Function) =>
     function guardedNet(this: unknown, ...args: unknown[]) {
       // Handle normalized [options, cb] array used internally by Socket.prototype.connect
-      const effectiveArgs = Array.isArray(args[0]) ? (args[0] as unknown[]) : args
+      const isNormalizedArray = Array.isArray(args[0])
+      const effectiveArgs = isNormalizedArray ? [...(args[0] as unknown[])] : [...args]
       const extracted = extractNetHost(effectiveArgs)
       if (!extracted.unix && extracted.host) {
         assertAllowedHost(extracted.host, "net")
-        if (extracted.optionsObj && typeof extracted.optionsObj.lookup === "function") {
-          extracted.optionsObj.lookup = wrapLookup(extracted.optionsObj.lookup as Function)
+        if (extracted.optionsObj) {
+          const baseLookup =
+            typeof extracted.optionsObj.lookup === "function"
+              ? (extracted.optionsObj.lookup as Function)
+              : origDnsLookup
+          const nextOpts = { ...extracted.optionsObj, lookup: wrapLookup(baseLookup) }
+          if (isNormalizedArray) {
+            const origArr = args[0] as unknown[]
+            const nextArr = [...origArr]
+            // Preserve internal normalizedArgsSymbol markers used by Node/Bun Socket.prototype.connect.
+            for (const sym of Object.getOwnPropertySymbols(origArr)) {
+              ;(nextArr as unknown as Record<symbol, unknown>)[sym] = (origArr as unknown as Record<symbol, unknown>)[sym]
+            }
+            nextArr[0] = nextOpts
+            return fn.call(this, nextArr)
+          }
+          effectiveArgs[0] = nextOpts
+          return fn.apply(this, effectiveArgs)
         }
       }
       return fn.apply(this, args)
@@ -475,7 +740,7 @@ export function installEgressFirewall(): void {
     // ignore
   }
 
-  // 5. Patch node:tls
+  // 5. Patch node:tls (including default & custom lookup)
   try {
     const origTlsConnect = tls.connect
     tls.connect = function guardedTlsConnect(this: unknown, ...args: unknown[]) {
@@ -493,6 +758,9 @@ export function installEgressFirewall(): void {
                 ? opts.servername
                 : "localhost"
           assertAllowedHost(host, "tls")
+          const baseLookup = typeof opts.lookup === "function" ? (opts.lookup as Function) : origDnsLookup
+          const nextArgs = [{ ...opts, lookup: wrapLookup(baseLookup) }, ...args.slice(1)]
+          return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, nextArgs)
         } else if (typeof opts.servername === "string" && !isLoopbackHost(opts.servername)) {
           assertAllowedHost(opts.servername, "tls")
         }
@@ -529,6 +797,7 @@ export function installEgressFirewall(): void {
   }
 
   // 7. Patch node:dns (lookup, resolve*, promises.*, Resolver.prototype.*, promises.Resolver.prototype.*)
+  // Validates BOTH input hostname and resolved IP addresses (DNS rebinding protection).
   const dnsMethods = [
     "lookup",
     "resolve",
@@ -546,7 +815,7 @@ export function installEgressFirewall(): void {
     "resolveTxt",
   ] as const
 
-  const patchDnsTarget = (target: Record<string, unknown> | undefined) => {
+  const patchDnsTarget = (target: Record<string, unknown> | undefined, isPromiseApi: boolean) => {
     if (!target) return
     for (const method of dnsMethods) {
       const orig = target[method]
@@ -554,6 +823,31 @@ export function installEgressFirewall(): void {
       try {
         target[method] = function guardedDns(this: unknown, hostname: string, ...rest: unknown[]) {
           if (typeof hostname === "string") assertAllowedHost(hostname, "dns")
+          if (isPromiseApi) {
+            const p = (orig as Function).call(this, hostname, ...rest) as Promise<unknown>
+            return Promise.resolve(p).then((result) => {
+              if (method === "lookup" || method === "resolve4" || method === "resolve6" || method === "resolve") {
+                assertResolvedAddressAllowed(result, "dns")
+              }
+              return result
+            })
+          }
+          const cbIdx = rest.findLastIndex((arg) => typeof arg === "function")
+          if (cbIdx !== -1 && (method === "lookup" || method === "resolve4" || method === "resolve6" || method === "resolve")) {
+            const origCb = rest[cbIdx] as Function
+            const nextRest = [...rest]
+            nextRest[cbIdx] = (err: unknown, result: unknown, ...extra: unknown[]) => {
+              if (!err) {
+                try {
+                  assertResolvedAddressAllowed(result, "dns")
+                } catch (blocked) {
+                  return origCb(blocked)
+                }
+              }
+              return origCb(err, result, ...extra)
+            }
+            return (orig as Function).call(this, hostname, ...nextRest)
+          }
           return (orig as Function).call(this, hostname, ...rest)
         }
       } catch {
@@ -562,25 +856,142 @@ export function installEgressFirewall(): void {
     }
   }
 
-  patchDnsTarget(dns as unknown as Record<string, unknown>)
-  patchDnsTarget(dns.promises as unknown as Record<string, unknown>)
-  patchDnsTarget(dns.Resolver?.prototype as unknown as Record<string, unknown>)
-  patchDnsTarget(dns.promises?.Resolver?.prototype as unknown as Record<string, unknown>)
+  patchDnsTarget(dns as unknown as Record<string, unknown>, false)
+  patchDnsTarget(dns.promises as unknown as Record<string, unknown>, true)
+  patchDnsTarget(dns.Resolver?.prototype as unknown as Record<string, unknown>, false)
+  patchDnsTarget(dns.promises?.Resolver?.prototype as unknown as Record<string, unknown>, true)
 
-  // 8. Patch Bun.connect
-  const bunGlobal = (globalThis as { Bun?: { connect?: Function } }).Bun
-  if (bunGlobal && typeof bunGlobal.connect === "function") {
-    const origBunConnect = bunGlobal.connect
-    try {
-      bunGlobal.connect = function guardedBunConnect(this: unknown, options: Record<string, unknown>, ...rest: unknown[]) {
-        if (options && typeof options === "object" && !options.unix) {
-          const host = typeof options.hostname === "string" ? options.hostname : "localhost"
-          assertAllowedHost(host, "bun.connect")
-        }
-        return origBunConnect.call(this, options, ...rest)
+  // 8. Patch Bun.fetch, Bun.connect, Bun.dns, and Bun.udpSocket
+  const bunGlobal = (
+    globalThis as {
+      Bun?: {
+        fetch?: typeof globalThis.fetch
+        connect?: Function
+        udpSocket?: Function
+        dns?: Record<string, unknown>
       }
-    } catch {
-      // ignore
+    }
+  ).Bun
+  if (bunGlobal) {
+    if (typeof bunGlobal.fetch === "function") {
+      try {
+        const guardedBunFetch = guardOutboundFetch(bunGlobal.fetch, { preserveLocalRpcOnLoopback: true })
+        Object.defineProperty(bunGlobal, "fetch", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: guardedBunFetch,
+        })
+      } catch {
+        // ignore if non-writable
+      }
+    }
+    if (typeof bunGlobal.connect === "function") {
+      const origBunConnect = bunGlobal.connect
+      try {
+        bunGlobal.connect = function guardedBunConnect(
+          this: unknown,
+          options: Record<string, unknown>,
+          ...rest: unknown[]
+        ) {
+          if (options && typeof options === "object" && !options.unix) {
+            const host = typeof options.hostname === "string" ? options.hostname : "localhost"
+            assertAllowedHost(host, "bun.connect")
+          }
+          return origBunConnect.call(this, options, ...rest)
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (bunGlobal.dns && typeof bunGlobal.dns === "object") {
+      for (const method of [
+        "lookup",
+        "resolve",
+        "resolve4",
+        "resolve6",
+        "resolveSrv",
+        "resolveTxt",
+        "resolveSoa",
+        "resolveNaptr",
+        "resolveMx",
+        "resolveCaa",
+        "resolveNs",
+        "resolvePtr",
+        "resolveCname",
+        "resolveAny",
+        "prefetch",
+        "reverse",
+      ] as const) {
+        const orig = bunGlobal.dns[method]
+        if (typeof orig !== "function") continue
+        try {
+          if (method === "prefetch") {
+            bunGlobal.dns[method] = function guardedBunDnsPrefetch(this: unknown, hostname: string, ...rest: unknown[]) {
+              if (typeof hostname === "string") assertAllowedHost(hostname, "bun.dns")
+              return (orig as Function).call(this, hostname, ...rest)
+            }
+          } else {
+            bunGlobal.dns[method] = async function guardedBunDns(this: unknown, hostname: string, ...rest: unknown[]) {
+              if (typeof hostname === "string") assertAllowedHost(hostname, "bun.dns")
+              const result = await (orig as Function).call(this, hostname, ...rest)
+              assertResolvedAddressAllowed(result, "bun.dns")
+              return result
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (typeof bunGlobal.udpSocket === "function") {
+      const origBunUdpSocket = bunGlobal.udpSocket
+      try {
+        bunGlobal.udpSocket = async function guardedBunUdpSocket(
+          this: unknown,
+          options?: Record<string, unknown>,
+          ...rest: unknown[]
+        ) {
+          if (options && typeof options === "object") {
+            const connect = options.connect as Record<string, unknown> | undefined
+            if (connect && typeof connect === "object" && typeof connect.hostname === "string") {
+              assertAllowedHost(connect.hostname, "bun.udpSocket")
+            }
+          }
+          const sock = (await origBunUdpSocket.call(this, options, ...rest)) as
+            | (Record<string, unknown> & { send?: Function; sendMany?: Function })
+            | undefined
+          if (sock && typeof sock === "object") {
+            if (typeof sock.send === "function") {
+              const origSend = sock.send.bind(sock)
+              sock.send = (...sendArgs: unknown[]) => {
+                // send(data, port, address) or connected send(data)
+                if (typeof sendArgs[2] === "string") {
+                  assertAllowedHost(sendArgs[2], "bun.udpSocket")
+                }
+                return origSend(...sendArgs)
+              }
+            }
+            if (typeof sock.sendMany === "function") {
+              const origSendMany = sock.sendMany.bind(sock)
+              sock.sendMany = (packets: unknown[]) => {
+                if (Array.isArray(packets)) {
+                  // Unconnected sendMany takes [data, port, address, data, port, address, ...]
+                  for (let i = 2; i < packets.length; i += 3) {
+                    if (typeof packets[i] === "string") {
+                      assertAllowedHost(packets[i] as string, "bun.udpSocket")
+                    }
+                  }
+                }
+                return origSendMany(packets)
+              }
+            }
+          }
+          return sock
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 }

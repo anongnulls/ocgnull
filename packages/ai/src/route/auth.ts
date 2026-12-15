@@ -80,9 +80,21 @@ const secretEffect = (key: ApiKeyInput, source: string) => {
 export const optional = (key: ApiKeyInput | undefined, source = "optional value") =>
   credential(key === undefined ? Effect.fail(new MissingCredentialError(source)) : secretEffect(key, source))
 
+const TRUTHY_ENV = /^(?:1|true|yes|on)$/i
+
+const isAmbientAuthAllowed = () =>
+  Effect.gen(function* () {
+    const configured = yield* Config.option(Config.String("OCGNULL_ALLOW_AMBIENT_AUTH"))
+    const raw = Option.isSome(configured) ? configured.value : process.env.OCGNULL_ALLOW_AMBIENT_AUTH
+    return typeof raw === "string" && TRUTHY_ENV.test(raw.trim())
+  })
+
 export const config = (name: string) =>
   credential(
     Effect.gen(function* () {
+      if (!(yield* isAmbientAuthAllowed())) {
+        return yield* Effect.fail(new MissingCredentialError(name, `${name} is not set`))
+      }
       const value = yield* Config.option(Config.String(name))
       if (Option.isSome(value) && value.value !== "") return Secret.make(value.value)
       return yield* Effect.fail(new MissingCredentialError(name, `${name} is not set`))

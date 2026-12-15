@@ -449,12 +449,17 @@ function prepareProviderURL(
   settings: Readonly<Record<string, unknown>>,
 ): Effect.Effect<string, UnresolvedProviderVariablesError> {
   if (!baseURL.includes("${")) return Effect.succeed(baseURL)
+  const allowAmbient = isAmbientAuthAllowed()
   // Catalog Bedrock URLs are model settings while `region` is a provider setting, so they only meet here.
+  // Ambient process.env interpolation is gated on OCGNULL_ALLOW_AMBIENT_AUTH=1.
   const prepared = baseURL.replace(
     /\$\{([^}]+)\}/g,
     (placeholder, name: string) =>
-      (name === "AWS_REGION" && typeof settings.region === "string" ? settings.region : process.env[name]) ??
-      placeholder,
+      (name === "AWS_REGION" && typeof settings.region === "string"
+        ? settings.region
+        : allowAmbient
+          ? process.env[name]
+          : undefined) ?? placeholder,
   )
   const failure = unresolvedProviderVariables(model, prepared)
   return failure ? Effect.fail(failure) : Effect.succeed(prepared)
@@ -579,9 +584,11 @@ export const layer = Layer.effect(
     const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
       const { provider, credential, runtimeInfo } = yield* prepare(selected, variant)
       // Do not fall back to ambient host API-key env vars unless OCGNULL_ALLOW_AMBIENT_AUTH=1.
+      // AI SDK packages read process.env directly whenever apiKey is omitted, so enabled AI SDK
+      // providers without a configured key must also be blocked unless ambient auth is explicitly allowed.
       if (
         !isAmbientAuthAllowed() &&
-        provider?.activation !== "enabled" &&
+        (provider?.activation !== "enabled" || Provider.isAISDK(runtimeInfo.package)) &&
         credential === undefined &&
         !hasConfiguredAuth(runtimeInfo) &&
         usesAPIKeyAuth(runtimeInfo.package)
@@ -592,8 +599,7 @@ export const layer = Layer.effect(
           ),
         })
       }
-      // An enabled provider without a key is a keyless host: the package gets `apiKey: false` and builds no auth. AI SDK
-      // packages read their own environment, so they keep their settings.
+      // An enabled provider without a key is a keyless host: the package gets `apiKey: false` and builds no auth.
       const keyless =
         provider?.activation === "enabled" &&
         credential === undefined &&
@@ -631,7 +637,7 @@ export const layer = Layer.effect(
       const { provider, credential, runtimeInfo } = yield* prepare(info, ref.variant)
       if (
         !isAmbientAuthAllowed() &&
-        provider?.activation !== "enabled" &&
+        (provider?.activation !== "enabled" || Provider.isAISDK(runtimeInfo.package)) &&
         credential === undefined &&
         !hasConfiguredAuth(runtimeInfo) &&
         usesAPIKeyAuth(runtimeInfo.package)
@@ -647,7 +653,8 @@ export const layer = Layer.effect(
         provider?.activation === "enabled" &&
         credential === undefined &&
         !hasConfiguredAuth(runtimeInfo) &&
-        usesAPIKeyAuth(runtimeInfo.package)
+        usesAPIKeyAuth(runtimeInfo.package) &&
+        !Provider.isAISDK(runtimeInfo.package)
       return yield* fromCatalogMedia(
         keyless ? { ...runtimeInfo, settings: { ...runtimeInfo.settings, apiKey: false } } : runtimeInfo,
         byKind(kind),
@@ -726,14 +733,20 @@ const API_KEY_AUTH_PACKAGES: ReadonlySet<string> = new Set([
   "@opencode/ai/providers/azure",
 ])
 
+const NON_API_KEY_NATIVE_PROVIDERS: ReadonlySet<string> = new Set([
+  "amazon-bedrock",
+  "google-vertex",
+])
+
 function usesAPIKeyAuth(packageName: string | undefined) {
   const name = Provider.packageName(packageName)
   if (name === undefined) return false
-  return (
-    API_KEY_AUTH_PACKAGES.has(name) ||
-    name.startsWith("@opencode/ai/providers/openai/") ||
-    name.startsWith("@opencode/ai/providers/azure/")
-  )
+  if (API_KEY_AUTH_PACKAGES.has(name) || Provider.isAISDK(name)) return true
+  if (name.startsWith("@opencode/ai/providers/")) {
+    const providerSegment = name.slice("@opencode/ai/providers/".length).split("/")[0]
+    return providerSegment !== "" && !NON_API_KEY_NATIVE_PROVIDERS.has(providerSegment)
+  }
+  return false
 }
 
 export const node = makeLocationNode({

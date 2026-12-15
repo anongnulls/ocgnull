@@ -1049,7 +1049,7 @@ export const dict = {
     "ວາງລິ້ງຈັບຄູ່ແບບເຕັມຈາກຄຳສັ່ງ ocgnull pair ຫຼື ຈາກ ການຕັ້ງຄ່າ → ການຈັບຄູ່ ໃນຄອມພິວເຕີທີ່ໃຊ້ເປັນເຊີບເວີ.",
   "server.connect.password.prompt": "ບໍ່ມີລິ້ງຈັບຄູ່ບໍ?",
   "server.connect.password.use": "ໃຊ້ລະຫັດຜ່ານ",
-  "server.connect.password.hint": "ຫາກຕ້ອງການເບິ່ງລະຫັດຜ່ານ ໃຫ້ໃຊ້ຄຳສັ່ງ ocgnull service get password ໃນຄອມພິວເຕີທີ່ໃຊ້ເປັນເຊີບເວີ.",
+  "server.connect.password.hint": "ຫາກຕ້ອງການເບິ່ງລະຫັດຜ່ານ ໃຫ້ໃຊ້ຄຳສັ່ງ ocgnull pair ໃນຄອມພິວເຕີທີ່ໃຊ້ເປັນເຊີບເວີ.",
   "server.connect.link.prompt": "ມີລິ້ງຈັບຄູ່ບໍ?",
   "server.connect.link.use": "ໃຊ້ລິ້ງຈັບຄູ່",
   "server.connect.pair.link": "ແລ່ນຄຳສັ່ງນີ້ໃນຄອມພິວເຕີຂອງເຊີບເວີເພື່ອຮັບລິ້ງຈັບຄູ່ ແລະ QR code.",

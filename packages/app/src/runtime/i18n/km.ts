@@ -1054,7 +1054,7 @@ export const dict = {
     "បិទភ្ជាប់តំណផ្គូផ្គងពេញលេញពី ocgnull pair ឬពី ការកំណត់ → ការផ្គូផ្គង នៅលើកុំព្យូទ័ររបស់ម៉ាស៊ីនមេ។",
   "server.connect.password.prompt": "គ្មានតំណផ្គូផ្គង?",
   "server.connect.password.use": "ប្រើពាក្យសម្ងាត់",
-  "server.connect.password.hint": "ដើម្បីមើលវា សូមដំណើរការ ocgnull service get password នៅលើកុំព្យូទ័ររបស់ម៉ាស៊ីនមេ។",
+  "server.connect.password.hint": "ដើម្បីមើលវា សូមដំណើរការ ocgnull pair នៅលើកុំព្យូទ័ររបស់ម៉ាស៊ីនមេ។",
   "server.connect.link.prompt": "មានតំណផ្គូផ្គង?",
   "server.connect.link.use": "ប្រើតំណផ្គូផ្គង",
   "server.connect.pair.link": "ដំណើរការពាក្យបញ្ជានេះនៅលើកុំព្យូទ័ររបស់ម៉ាស៊ីនមេ ដើម្បីទទួលបានតំណផ្គូផ្គង និងកូដ QR។",

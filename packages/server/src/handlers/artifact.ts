@@ -217,9 +217,9 @@ export const makeArtifact = Effect.gen(function* () {
             status: 200,
             contentType: file.mime,
             headers: {
-              "access-control-allow-origin": "*",
               "cache-control": "private, no-cache",
-              "content-security-policy": "sandbox allow-scripts",
+              "content-security-policy":
+                "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'",
               "x-content-type-options": "nosniff",
             },
           })

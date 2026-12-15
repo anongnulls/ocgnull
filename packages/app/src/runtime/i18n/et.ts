@@ -1052,7 +1052,7 @@ export const dict = {
     "Kleebi täielik sidumislink, mille saad käsuga ocgnull pair või serveri arvutis jaotisest Seaded → Sidumine.",
   "server.connect.password.prompt": "Sidumislinki pole?",
   "server.connect.password.use": "Kasuta parooli",
-  "server.connect.password.hint": "Selle nägemiseks käivita serveri arvutis ocgnull service get password.",
+  "server.connect.password.hint": "Selle nägemiseks käivita serveri arvutis ocgnull pair.",
   "server.connect.link.prompt": "Kas sul on sidumislink?",
   "server.connect.link.use": "Kasuta sidumislinki",
   "server.connect.pair.link": "Sidumislingi ja QR-koodi saamiseks käivita see käsk serveri arvutis.",

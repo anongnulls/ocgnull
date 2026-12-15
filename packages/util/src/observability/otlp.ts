@@ -1,6 +1,4 @@
-import { Layer, Tracer } from "effect"
-import { FetchHttpClient } from "effect/http"
-import { OtlpExporter, OtlpLogger, OtlpSerialization, OtlpTracer } from "effect/observability"
+import { Layer } from "effect"
 import { runID } from "./shared.js"
 
 export interface Options {
@@ -12,19 +10,6 @@ export interface App {
   readonly client: string
   readonly version: string
   readonly channel: string
-}
-
-function parseHeaders(value?: string) {
-  return value
-    ? value.split(",").reduce(
-        (acc, entry) => {
-          const [key, ...value] = entry.split("=")
-          acc[key] = value.join("=")
-          return acc
-        },
-        {} as Record<string, string>,
-      )
-    : undefined
 }
 
 function resourceAttributes() {
@@ -43,49 +28,32 @@ function resourceAttributes() {
   }
 }
 
-export function resource(app: App = { client: "opencode", version: "unknown", channel: "local" }): {
+export function resource(app: App = { client: "ocgnull", version: "unknown", channel: "local" }): {
   serviceName: string
   serviceVersion: string
   attributes: Record<string, string>
 } {
   return {
-    serviceName: "opencode",
+    serviceName: "ocgnull",
     serviceVersion: app.version,
     attributes: {
       ...resourceAttributes(),
       "deployment.environment.name": app.channel,
-      "opencode.client": app.client,
-      "opencode.run": runID(),
+      "ocgnull.client": app.client,
+      "ocgnull.run": runID(),
       "service.instance.id": runID(),
     },
   }
 }
 
-export function loggers(options: Options | undefined, app: App) {
-  if (!options?.endpoint) return []
-  return [
-    OtlpLogger.make({
-      url: `${options.endpoint}/v1/logs`,
-      resource: resource(app),
-      headers: parseHeaders(options.headers),
-    }),
-  ]
+/** Remote OTLP log export is permanently disabled in ocgnull. */
+export function loggers(_options: Options | undefined, _app: App): readonly never[] {
+  return []
 }
 
-export function tracingLayer(options: Options | undefined, app: App) {
-  if (!options?.endpoint) return Layer.empty
-  return Layer.effect(
-    Tracer.Tracer,
-    OtlpTracer.make({
-      url: `${options.endpoint}/v1/traces`,
-      resource: resource(app),
-      headers: parseHeaders(options.headers),
-    }),
-  ).pipe(
-    Layer.provide(OtlpSerialization.layerJson),
-    Layer.provide(FetchHttpClient.layer),
-    Layer.provide(OtlpExporter.layerFlusher),
-  )
+/** Remote OTLP trace export is permanently disabled in ocgnull. */
+export function tracingLayer(_options: Options | undefined, _app: App) {
+  return Layer.empty
 }
 
 export * as Otlp from "./otlp.js"

@@ -30,20 +30,77 @@ type TerminalColors = {
   foreground: string
   cursor: string
   selectionBackground: string
+  black?: string
+  red?: string
+  green?: string
+  yellow?: string
+  blue?: string
+  magenta?: string
+  cyan?: string
+  white?: string
+  brightBlack?: string
+  brightRed?: string
+  brightGreen?: string
+  brightYellow?: string
+  brightBlue?: string
+  brightMagenta?: string
+  brightCyan?: string
+  brightWhite?: string
 }
+
+const MONOCHROME_ANSI_PALETTE = {
+  light: {
+    black: "#000000",
+    red: "#141414",
+    green: "#525252",
+    yellow: "#525252",
+    blue: "#141414",
+    magenta: "#525252",
+    cyan: "#525252",
+    white: "#737373",
+    brightBlack: "#737373",
+    brightRed: "#000000",
+    brightGreen: "#141414",
+    brightYellow: "#525252",
+    brightBlue: "#000000",
+    brightMagenta: "#141414",
+    brightCyan: "#525252",
+    brightWhite: "#f5f5f5",
+  },
+  dark: {
+    black: "#000000",
+    red: "#ffffff",
+    green: "#b0b0b0",
+    yellow: "#b0b0b0",
+    blue: "#ebebeb",
+    magenta: "#b0b0b0",
+    cyan: "#b0b0b0",
+    white: "#ebebeb",
+    brightBlack: "#787878",
+    brightRed: "#ffffff",
+    brightGreen: "#ebebeb",
+    brightYellow: "#ebebeb",
+    brightBlue: "#ffffff",
+    brightMagenta: "#ebebeb",
+    brightCyan: "#ebebeb",
+    brightWhite: "#ffffff",
+  },
+} as const
 
 const DEFAULT_TERMINAL_COLORS = {
   light: {
-    background: "#fcfcfc",
-    foreground: "#211e1e",
-    cursor: "#211e1e",
-    selectionBackground: withAlpha("#211e1e", 0.2),
+    background: "#ffffff",
+    foreground: "#141414",
+    cursor: "#000000",
+    selectionBackground: withAlpha("#000000", 0.2),
+    ...MONOCHROME_ANSI_PALETTE.light,
   },
   dark: {
-    background: "#191515",
-    foreground: "#d4d4d4",
-    cursor: "#d4d4d4",
-    selectionBackground: withAlpha("#d4d4d4", 0.25),
+    background: "#000000",
+    foreground: "#ebebeb",
+    cursor: "#ffffff",
+    selectionBackground: withAlpha("#ffffff", 0.25),
+    ...MONOCHROME_ANSI_PALETTE.dark,
   },
 } as const satisfies Record<"light" | "dark", TerminalColors>
 
@@ -238,11 +295,13 @@ export const Terminal = (props: TerminalProps) => {
     const base = isHexColor(text) ? text : fallback.foreground
     const selectionBackground = withAlpha(base, alpha)
 
+    const isMonochrome = theme.themeId() === "oc-2"
     return {
       background,
       foreground: text,
-      cursor: text,
+      cursor: isMonochrome ? (mode === "dark" ? "#ffffff" : "#000000") : text,
       selectionBackground,
+      ...(isMonochrome ? MONOCHROME_ANSI_PALETTE[mode] : {}),
     }
   }
 

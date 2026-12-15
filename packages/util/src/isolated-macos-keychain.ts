@@ -323,6 +323,26 @@ function runSecurityCommand(
   })
 }
 
+const DEFINITIVE_KEYCHAIN_AUTH_OR_CORRUPT_PATTERNS: ReadonlyArray<RegExp> = [
+  /errSecAuthFailed/i,
+  /-25293\b/,
+  /user name or passphrase you entered is not correct/i,
+  /invalid passphrase/i,
+  /errSecInvalidKeychain/i,
+  /-25295\b/,
+  /not a valid keychain/i,
+  /errSecNoSuchKeychain/i,
+  /-25294\b/,
+  /errSecDecode/i,
+  /-26275\b/,
+  /keychain.*corrupt/i,
+]
+
+function isDefinitiveAuthOrCorruptStderr(stderr: string | undefined): boolean {
+  if (!stderr) return false
+  return DEFINITIVE_KEYCHAIN_AUTH_OR_CORRUPT_PATTERNS.some((pattern) => pattern.test(stderr))
+}
+
 function unlockAndConfigureKeychain(
   securityBin: string,
   canonicalHome: string,
@@ -361,7 +381,9 @@ function unlockAndConfigureKeychain(
     return "transient_error"
   }
   if (unlockResult.status !== 0) {
-    return "auth_or_corrupt"
+    // Only classify as auth_or_corrupt when stderr definitively reports wrong passphrase or corrupt keychain.
+    // Transient errors (sandbox Mach-lookup denial, lock contention, I/O errors, generic exit codes) must NEVER wipe user credentials.
+    return isDefinitiveAuthOrCorruptStderr(unlockResult.stderr) ? "auth_or_corrupt" : "transient_error"
   }
 
   if (!skipConfigure) {
@@ -525,10 +547,15 @@ export function ensureIsolatedMacOsKeychainSync(
     }
   }
 
+  let createdPassFile = false
   if (pass === null) {
-    pass =
-      createFreshPassFileSync(canonicalHome, paths.passFilePath) ??
-      readExistingPassFileSync(canonicalHome, paths.passFilePath)
+    const freshPass = createFreshPassFileSync(canonicalHome, paths.passFilePath)
+    if (freshPass !== null) {
+      pass = freshPass
+      createdPassFile = true
+    } else {
+      pass = readExistingPassFileSync(canonicalHome, paths.passFilePath)
+    }
   }
   if (pass === null) {
     configuredKeychains.delete(paths.keychainPath)
@@ -544,6 +571,10 @@ export function ensureIsolatedMacOsKeychainSync(
     false,
   )
   if (outcome !== "ok") {
+    // Do not leave an orphaned passfile behind if creating a brand-new keychain failed.
+    if (createdPassFile && !pathExistsNoFollow(paths.keychainPath)) {
+      safeUnlinkInsideHome(canonicalHome, paths.passFilePath)
+    }
     configuredKeychains.delete(paths.keychainPath)
     return false
   }

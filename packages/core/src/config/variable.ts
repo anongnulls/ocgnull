@@ -1,10 +1,11 @@
 export * as ConfigVariable from "./variable.js"
 
-import os from "os"
 import path from "path"
 import { Effect } from "effect"
 import { type ParseError, parse } from "jsonc-parser"
 import { FSUtil } from "@opencode/util/fs-util"
+import { storageRoot } from "@opencode/util/global-roots"
+import { isAmbientAuthAllowed } from "@opencode/util/isolation"
 
 type ParseSource =
   | {
@@ -20,13 +21,22 @@ type ParseSource =
 type SubstituteInput = ParseSource & {
   text: string
   env?: Record<string, string | undefined>
+  /** When true, `{file:...}` may resolve paths outside `configDir` and `OCGNULL_HOME`. Defaults to false. */
+  allowExternalFiles?: boolean
   /** Collects the resolved path of every {file:path} the text reads. */
   references?: Set<string>
 }
 
+const isWithinDir = (target: string, root: string) => {
+  const resolvedRoot = path.resolve(root)
+  const resolvedTarget = path.resolve(target)
+  return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + path.sep)
+}
+
 const replaceEnv = (text: string, env: Record<string, string | undefined> | undefined, escape: boolean) =>
   text.replace(/\{env:([^}]+)\}/g, (_, name: string) => {
-    const value = (env?.[name] ?? process.env[name]) || ""
+    const ambient = isAmbientAuthAllowed() ? process.env[name] : undefined
+    const value = (env?.[name] ?? ambient) || ""
     return escape ? JSON.stringify(value).slice(1, -1) : value
   })
 
@@ -55,6 +65,8 @@ const substituteFiles = Effect.fnUntraced(function* (input: SubstituteInput, tex
   const fs = yield* FSUtil.Service
   const configDir = input.type === "path" ? path.dirname(input.path) : input.dir
   const configSource = input.type === "path" ? input.path : input.source
+  const forkRoot = storageRoot()
+  const allowExternal = input.allowExternalFiles === true || isAmbientAuthAllowed()
   let out = ""
   let cursor = 0
 
@@ -72,8 +84,18 @@ const substituteFiles = Effect.fnUntraced(function* (input: SubstituteInput, tex
     }
 
     const filePath = token.slice("{file:".length, -1)
-    const expandedPath = filePath.startsWith("~/") ? path.join(os.homedir(), filePath.slice(2)) : filePath
+    // Expand `~/` strictly inside OCGNULL_HOME (never host os.homedir()).
+    const expandedPath = filePath.startsWith("~/") ? path.join(forkRoot, filePath.slice(2)) : filePath
     const resolvedPath = path.resolve(configDir, expandedPath)
+    if (!allowExternal && !isWithinDir(resolvedPath, configDir) && !isWithinDir(resolvedPath, forkRoot)) {
+      yield* Effect.logWarning("blocked config file reference outside config directory and OCGNULL_HOME", {
+        source: configSource,
+        reference: token,
+        path: resolvedPath,
+      })
+      cursor = index + token.length
+      continue
+    }
     input.references?.add(resolvedPath)
     // Like a missing {env:VAR}, a missing or unreadable file substitutes empty so one stale secret
     // reference cannot take down every Location that loads this config.

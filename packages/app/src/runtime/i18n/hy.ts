@@ -1062,7 +1062,7 @@ export const dict = {
     "Տեղադրեք զուգակցման ամբողջական հղումը՝ պատճենելով այն ocgnull pair հրամանի արդյունքից կամ սերվերի համակարգչի «Կարգավորումներ → Զուգակցում» բաժնից։",
   "server.connect.password.prompt": "Զուգակցման հղում չկա՞",
   "server.connect.password.use": "Օգտագործել գաղտնաբառ",
-  "server.connect.password.hint": "Այն տեսնելու համար սերվերի համակարգչում գործարկեք ocgnull service get password։",
+  "server.connect.password.hint": "Այն տեսնելու համար սերվերի համակարգչում գործարկեք ocgnull pair։",
   "server.connect.link.prompt": "Ունե՞ք զուգակցման հղում",
   "server.connect.link.use": "Օգտագործել զուգակցման հղում",
   "server.connect.pair.link": "Գործարկեք այս հրամանը սերվերի համակարգչում՝ զուգակցման հղում և QR կոդ ստանալու համար։",

@@ -80,8 +80,29 @@ const bundledCli = path.join(helpersDir, "ocgnull")
 fs.copyFileSync(cliBin, bundledCli)
 fs.chmodSync(bundledCli, 0o755)
 
-// 2b. Copy license and third-party notices into Contents/Resources/ and Contents/Resources/licenses/
+// 2a. Copy unmodified externalized @anthropic-ai/claude-agent-sdk next to Contents/Helpers/ocgnull
 const cliDistDir = path.dirname(path.dirname(cliBin))
+const externalSdkSrc = path.join(cliDistDir, "node_modules", "@anthropic-ai", "claude-agent-sdk")
+if (!fs.existsSync(path.join(externalSdkSrc, "package.json"))) {
+  console.error(`FAIL: Externalized @anthropic-ai/claude-agent-sdk not found at ${externalSdkSrc}. Run 'just build' first.`)
+  process.exit(1)
+}
+const externalSdkDest = path.join(helpersDir, "node_modules", "@anthropic-ai", "claude-agent-sdk")
+fs.mkdirSync(path.dirname(externalSdkDest), { recursive: true })
+fs.cpSync(externalSdkSrc, externalSdkDest, {
+  recursive: true,
+  dereference: true,
+  filter: (source) => {
+    const rel = path.relative(externalSdkSrc, source)
+    if (!rel) return true
+    const segments = rel.split(path.sep)
+    if (segments.includes("node_modules")) return false
+    if (segments.some((seg) => seg.startsWith("claude-agent-sdk-"))) return false
+    return true
+  },
+})
+
+// 2b. Copy license and third-party notices into Contents/Resources/ and Contents/Resources/licenses/
 const appLicensesDir = path.join(resourcesDir, "licenses")
 fs.mkdirSync(appLicensesDir, { recursive: true })
 for (const file of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {

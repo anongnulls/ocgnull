@@ -1076,7 +1076,7 @@ export const dict = {
   "server.connect.link.invalid": "請貼上完整的配對連結。你可以執行 ocgnull pair，或在伺服器電腦上前往「設定 → 配對」取得連結。",
   "server.connect.password.prompt": "沒有配對連結？",
   "server.connect.password.use": "使用密碼",
-  "server.connect.password.hint": "若要查看密碼，請在伺服器電腦上執行 ocgnull service get password。",
+  "server.connect.password.hint": "若要查看密碼，請在伺服器電腦上執行 ocgnull pair。",
   "server.connect.link.prompt": "有配對連結？",
   "server.connect.link.use": "使用配對連結",
   "server.connect.pair.link": "在伺服器電腦上執行此命令，以取得配對連結和 QR 碼。",

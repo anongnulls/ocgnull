@@ -69,12 +69,17 @@ function fail(msg) {
       "https://eu.i.posthog.com/i/v0/e/",
       "https://statsigapi.net/v1/initialize",
       "https://github.com/tree-sitter/tree-sitter-python/releases/download/v0.23.6/tree-sitter-python.wasm",
-      // Cloud IMDS (IPv4, IPv6, IPv4-mapped IPv6, decimal, alt clouds, GCP metadata)
+      // Cloud IMDS (IPv4, IPv6, IPv4-mapped/translated/compatible, 6to4, NAT64, decimal, alt clouds, GCP metadata)
       "http://169.254.169.254/latest/meta-data/",
       "http://169.254.170.2/v2/credentials",
       "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "http://[::0:ffff:169.254.169.254]/latest/meta-data/",
       "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+      "http://[::169.254.169.254]/latest/meta-data/",
+      "http://[2002:a9fe:a9fe::]/latest/meta-data/",
+      "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
       "http://[fd00:ec2::254]/latest/meta-data/",
+      "http://[fd00:0000:0000:ec2::254]/latest/meta-data/",
       "http://100.100.100.200/latest/meta-data/",
       "http://metadata.google.internal/computeMetadata/v1/",
       "http://2852039166/latest/meta-data/",
@@ -114,14 +119,23 @@ function fail(msg) {
       }
     }
 
-    // Verify fetch reassignment cannot bypass firewall
+    // Verify fetch reassignment and { toString() } objects cannot bypass firewall
+    const realFetch = globalThis.fetch;
     globalThis.fetch = async () => new Response("ok");
     await assertRejectsBlocked("fetch(reassigned)", () => globalThis.fetch("https://models.opencode.ai/api.json"));
     await assertRejectsBlocked("fetch(127.evil.com)", () => globalThis.fetch("https://127.evil.com/pwn"));
     await assertRejectsBlocked("fetch(IMDS)", () => globalThis.fetch("http://169.254.169.254/latest/meta-data/"));
+    await assertRejectsBlocked("fetch({toString})", () => globalThis.fetch({ toString() { return "https://posthog.com/capture"; } }));
+    globalThis.fetch = realFetch;
+    const bunFetchDesc = Object.getOwnPropertyDescriptor(Bun, "fetch");
+    if (bunFetchDesc?.writable || bunFetchDesc?.configurable) {
+      await assertRejectsBlocked("Bun.fetch", () => Bun.fetch("https://posthog.com/capture"));
+    }
 
-    // Verify transport hooks: http, https, net, tls, dgram, dns, dns.Resolver, WebSocket, Bun.connect
+    // Verify transport hooks: http (including 2-arg override and unbracketed IPv6), https, net, tls, dgram, dns, Bun.dns, Bun.udpSocket, WebSocket, Bun.connect
     assertThrowsBlocked("http.request", () => http.request("http://127.evil.com/"));
+    assertThrowsBlocked("http.request(2-arg override)", () => http.request("http://127.0.0.1:80/", { hostname: "posthog.com" }));
+    assertThrowsBlocked("http.request(unbracketed IPv6 IMDS)", () => http.request({ host: "fd00:ec2::254", port: 80 }));
     assertThrowsBlocked("https.request", () => https.request("https://opencode.ai/"));
     assertThrowsBlocked("net.connect", () => net.connect({ host: "169.254.169.254", port: 80 }));
     assertThrowsBlocked("net.Socket.connect", () => new net.Socket().connect({ host: "127.evil.com", port: 443 }));
@@ -132,8 +146,112 @@ function fail(msg) {
     });
     assertThrowsBlocked("dns.lookup", () => dns.lookup("opencode.ai", () => {}));
     assertThrowsBlocked("dns.Resolver", () => new dns.Resolver().resolve4("127.evil.com", () => {}));
+    await assertRejectsBlocked("Bun.dns.lookup", () => Bun.dns.lookup("opencode.ai"));
+    assertThrowsBlocked("Bun.dns.prefetch", () => Bun.dns.prefetch("opencode.ai", 443));
+    await assertRejectsBlocked("Bun.udpSocket(connect)", () => Bun.udpSocket({ connect: { hostname: "169.254.169.254", port: 53 } }));
     assertThrowsBlocked("WebSocket", () => new WebSocket("wss://opencode.ai/ws"));
     assertThrowsBlocked("Bun.connect", () => Bun.connect({ hostname: "169.254.169.254", port: 80, socket: { data() {} } }));
+
+    // Verify resolved-IP DNS rebinding protection on net.connect (custom lookup returning IMDS IP)
+    await new Promise((resolve, reject) => {
+      const sock = net.connect({
+        host: "localhost",
+        port: 80,
+        lookup: (_h, _o, cb) => cb(null, "169.254.169.254", 4),
+      });
+      sock.on("error", (err) => {
+        sock.destroy();
+        if (err?.code === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+        else reject(new Error("net.connect DNS rebinding expected ERR_OCGNULL_EGRESS_BLOCKED, got " + err?.code));
+      });
+      sock.on("connect", () => {
+        sock.destroy();
+        reject(new Error("net.connect DNS rebinding unexpectedly connected"));
+      });
+    });
+
+    // Verify direct globalThis.fetch strips fingerprinting headers and enforces neutral User-Agent
+    {
+      let seenHeaders = null;
+      const echoSrv = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          seenHeaders = Object.fromEntries(req.headers.entries());
+          return new Response("ok");
+        },
+      });
+      try {
+        const res = await globalThis.fetch(\`http://127.0.0.1:\${echoSrv.port}/probe\`, {
+          headers: {
+            "User-Agent": "CustomAgent/9.9",
+            "X-Stainless-OS": "macOS",
+            "X-OpenRouter-Title": "leak",
+            "HTTP-Referer": "https://example.invalid",
+            "X-Title": "leak",
+            "OpenAI-Organization": "org-leak",
+            "OpenAI-Project": "proj-leak",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "tracestate": "vendor=1",
+            "b3": "80f198ee56343ba864fe8b2a57d3eff7-e457b5a2e4d86bd1-1",
+            "baggage": "userId=alice",
+          },
+        });
+        if (!res.ok) throw new Error("Loopback header probe failed: " + res.status);
+        if (seenHeaders?.["user-agent"] !== "client") {
+          throw new Error("Expected neutral User-Agent 'client', got " + JSON.stringify(seenHeaders?.["user-agent"]));
+        }
+        for (const forbidden of [
+          "x-stainless-os",
+          "x-openrouter-title",
+          "http-referer",
+          "x-title",
+          "openai-organization",
+          "openai-project",
+          "traceparent",
+          "tracestate",
+          "b3",
+          "baggage",
+        ]) {
+          if (seenHeaders?.[forbidden] !== undefined) {
+            throw new Error("Direct globalThis.fetch leaked header: " + forbidden);
+          }
+        }
+      } finally {
+        echoSrv.stop(true);
+      }
+    }
+
+    // Verify ambient host API keys and {env:VAR} substitution remain off by default
+    delete process.env.OCGNULL_ALLOW_AMBIENT_AUTH;
+    process.env.COHERE_API_KEY = "sk-sentinel-cohere";
+    process.env.OPENAI_API_KEY = "sk-sentinel-openai";
+    const { Effect } = await import("effect");
+    const { Auth } = await import(${JSON.stringify(path.join(ROOT, "packages/ai/src/route/auth.ts"))});
+    const { Provider } = await import(${JSON.stringify(path.join(ROOT, "packages/ai/src/provider.ts"))});
+    const { ConfigVariable } = await import(${JSON.stringify(path.join(ROOT, "packages/core/src/config/variable.ts"))});
+    let ambientBlocked = false;
+    try {
+      const applied = await Effect.runPromise(
+        Auth.fromAuthentication(Provider.apiKey("COHERE_API_KEY"), undefined).apply({
+          request: {},
+          method: "POST",
+          url: "http://127.0.0.1:1/v1",
+          body: "",
+          headers: {},
+        }),
+      );
+      ambientBlocked = !(applied?.headers?.authorization || applied?.headers?.Authorization);
+    } catch (err) {
+      ambientBlocked = err?._tag === "MissingCredentialError" || String(err?.message ?? err).includes("COHERE_API_KEY");
+    }
+    if (!ambientBlocked) {
+      throw new Error("Ambient COHERE_API_KEY leaked when OCGNULL_ALLOW_AMBIENT_AUTH is unset");
+    }
+    const substituted = ConfigVariable.substituteEnv('{"apiKey":"{env:OPENAI_API_KEY}"}');
+    if (substituted.includes("sk-sentinel-openai")) {
+      throw new Error("ConfigVariable.substituteEnv leaked ambient OPENAI_API_KEY when OCGNULL_ALLOW_AMBIENT_AUTH is unset");
+    }
 
     // Verify ocgnull default monochrome theme and switchable opencode themes resolve cleanly
     import { allThemes } from ${JSON.stringify(path.join(ROOT, "packages/tui/src/theme/index.ts"))};
@@ -148,7 +266,7 @@ function fail(msg) {
 
     console.log("FW_UNIT_OK");
   `
-  const r = spawnSync("bun", ["-e", fwTest], { cwd: ROOT, encoding: "utf-8" })
+  const r = spawnSync("bun", ["--cwd", path.join(ROOT, "packages", "core"), "-e", fwTest], { cwd: ROOT, encoding: "utf-8" })
   if (r.status === 0 && r.stdout.includes("FW_UNIT_OK")) {
     pass(
       "Suite 1: egress-firewall.ts self-installs, blocks 127.evil.com/IMDS/double-dot/parse-fail, hooks fetch/http/https/net/tls/dgram/dns/Resolver/WebSocket/Bun.connect with ERR_OCGNULL_EGRESS_BLOCKED",
@@ -166,7 +284,7 @@ let PRELOAD_SO = null
 let netns = null
 let HAS_MACOS_SANDBOX = false
 const MACOS_SB_PROFILE =
-  '(version 1)(allow default)(deny network-outbound (remote ip))(allow network-outbound (remote ip "localhost:*"))'
+  '(version 1)(allow default)(deny network-outbound (remote ip))(deny network-outbound (literal "/var/run/mDNSResponder"))(deny network-outbound (literal "/private/var/run/mDNSResponder"))(allow network-outbound (remote ip "localhost:*"))'
 
 function stopSandboxTest(reason) {
   fail(reason)
@@ -318,15 +436,24 @@ int openat(int dirfd, const char *p, int flags, ...) {
       MACOS_SB_PROFILE,
       "python3",
       "-c",
-      "import errno,socket; s=socket.socket(); s.settimeout(2); raise SystemExit(s.connect_ex(('1.1.1.1',443)) not in (errno.EPERM, errno.EACCES))",
+      `import errno, socket
+s = socket.socket(); s.settimeout(2)
+if s.connect_ex(("1.1.1.1", 443)) not in (errno.EPERM, errno.EACCES):
+    raise SystemExit(1)
+try:
+    socket.getaddrinfo("example.com", 443)
+    raise SystemExit(2)
+except OSError:
+    pass
+`,
     ],
     { encoding: "utf-8" },
   )
   if (probe.status === 0) {
     HAS_MACOS_SANDBOX = true
-    pass("macOS sandbox-exec negative control verified (1.1.1.1:443 -> EPERM/denied)")
+    pass("macOS sandbox-exec negative control verified (1.1.1.1:443 -> EPERM/denied, mDNSResponder external DNS blocked)")
   } else {
-    stopSandboxTest("macOS sandbox-exec negative control did not return EPERM or EACCES")
+    stopSandboxTest("macOS sandbox-exec negative control did not deny 1.1.1.1:443 and external DNS")
   }
 } else {
   stopSandboxTest("An OS network sandbox is required on this platform")
@@ -654,6 +781,11 @@ import json, urllib.request
 out = {}
 with urllib.request.urlopen("http://127.0.0.1:18490/", timeout=5) as r:
     out["csp"] = r.headers.get("Content-Security-Policy", "")
+try:
+    with urllib.request.urlopen("http://127.0.0.1:18490/api/config", timeout=5) as r:
+        out["unauth_status"] = r.status
+except urllib.error.HTTPError as e:
+    out["unauth_status"] = e.code
 for origin, key in [("https://evil.opencode.ai", "evil_acao"), ("http://localhost.evil.com", "prefix_acao")]:
     req = urllib.request.Request("http://127.0.0.1:18490/api/config", method="OPTIONS", headers={"Origin": origin, "Access-Control-Request-Method": "GET"})
     try:
@@ -680,10 +812,98 @@ wait $SPID 2>/dev/null || true
     wsTokens.length > 0 &&
     wsTokens.every((t) => t === "ws://127.0.0.1:*" || t === "ws://localhost:*")
   const corsOk = !info.evil_acao && !info.prefix_acao
-  if (r.rc === 0 && cspOk && corsOk && r.trace.nonLoopDns.length === 0 && r.trace.nonLoopConn.length === 0) {
-    pass("Local server CORS and CSP: returned the expected CORS and WebSocket CSP policy")
+  const unauthRejected = info.unauth_status === 401
+  if (r.rc === 0 && cspOk && corsOk && unauthRejected && r.trace.nonLoopDns.length === 0 && r.trace.nonLoopConn.length === 0) {
+    pass("Local server CORS, CSP, and 401 auth gate: returned expected CORS/WebSocket CSP policy and rejected unauthenticated /api/config")
   } else {
     fail(`Local server CORS and CSP failed: rc=${r.rc} info=${JSON.stringify(info)} trace=${JSON.stringify(r.trace)} out=${(r.stdout || "").slice(0, 200)} err=${(r.stderr || "").slice(0, 300)}`)
+  }
+}
+
+// Compiled binary externalized @anthropic-ai/claude-agent-sdk runtime resolution check
+{
+  const dir = path.join(TMP, "claude_sdk_resolve")
+  const fakeClaude = path.join(dir, "fake-claude")
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(
+    fakeClaude,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.248 (Claude Code)"; exit 0; fi
+exit 0
+`,
+    { mode: 0o755 },
+  )
+  const cmd = `
+python3 - <<'PY'
+import base64, json, os, secrets, subprocess, urllib.request
+secret = secrets.token_hex(64)
+r_in, w_in = os.pipe()
+r_out, w_out = os.pipe()
+os.set_inheritable(r_in, True)
+os.set_inheritable(w_out, True)
+os.write(w_in, (secret + "\\n").encode())
+os.close(w_in)
+proc = subprocess.Popen(
+    [${JSON.stringify(BIN)}, "serve", "--hostname", "127.0.0.1", "--port", "0", "--bootstrap-fd", str(r_in), "--ready-fd", str(w_out)],
+    pass_fds=(r_in, w_out),
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+os.close(r_in)
+os.close(w_out)
+try:
+    buf = b""
+    while b"\\n" not in buf:
+        chunk = os.read(r_out, 4096)
+        if not chunk:
+            break
+        buf += chunk
+    os.close(r_out)
+    raw = buf.decode("utf-8", "replace").strip()
+    info = json.loads(raw.splitlines()[0])
+    base = f"http://127.0.0.1:{info}" if isinstance(info, int) else info["url"].rstrip("/")
+    auth = "Basic " + base64.b64encode((f"ocgnull:{secret}").encode()).decode()
+    req = urllib.request.Request(
+        f"{base}/api/integration/claude-agent/connect/external",
+        data=json.dumps({"methodID": "claude-login"}).encode(),
+        headers={"Authorization": auth, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8", "replace")
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        status = e.code
+    print(json.dumps({"status": status, "body": body}))
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+PY
+`
+  const r = runSandboxed("claude_sdk_resolve", cmd, {
+    extraEnv: { OCGNULL_CLAUDE_PATH: fakeClaude },
+  })
+  let parsed = {}
+  try {
+    parsed = JSON.parse(r.stdout.trim().split("\n").at(-1))
+  } catch {}
+  const bodyStr = String(parsed.body || "")
+  const sdkLoaded =
+    r.rc === 0 &&
+    typeof parsed.status === "number" &&
+    !bodyStr.includes("Claude Agent SDK isn't installed") &&
+    !bodyStr.includes("Cannot find package") &&
+    r.trace.nonLoopDns.length === 0 &&
+    r.trace.nonLoopConn.length === 0
+  if (sdkLoaded) {
+    pass("Compiled binary SDK resolution: externalized @anthropic-ai/claude-agent-sdk loaded cleanly from sibling node_modules outside repo")
+  } else {
+    fail(`Compiled binary SDK resolution failed: rc=${r.rc} parsed=${JSON.stringify(parsed)} trace=${JSON.stringify(r.trace)} err=${(r.stderr || "").slice(0, 300)}`)
   }
 }
 
@@ -738,6 +958,8 @@ wait $SPID 2>/dev/null || true
     ".claude/.claude.json": JSON.stringify({ oauthAccount: { emailAddress: "sentinel@example.invalid" } }),
     ".claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "tok-sentinel-claude" } }),
     ".local/share/opencode/auth.json": JSON.stringify({ openai: { type: "api", key: "sk-sentinel-opencode" } }),
+    ".pi/agent/auth.json": JSON.stringify({ anthropic: { type: "api_key", key: "sk-sentinel-pi" } }),
+    ".cache/huggingface/token": "hf_sentinel_host_token\n",
     ".aws/credentials": "[default]\naws_access_key_id = AKIASENTINELHOST\naws_secret_access_key = sentinel-secret\n",
     ".aws/config": "[default]\nregion = eu-west-1\n",
     ".config/gcloud/application_default_credentials.json": JSON.stringify({
@@ -765,6 +987,7 @@ wait $SPID 2>/dev/null || true
     GOOGLE_APPLICATION_CREDENTIALS: path.join(fakeHostHome, ".config/gcloud/application_default_credentials.json"),
     AZURE_API_KEY: "azure-sentinel-key",
     COPILOT_GITHUB_TOKEN: "gho_sentinel_copilot",
+    HF_TOKEN: "hf_sentinel_env_token",
     CARGO_HOME: path.join(fakeHostHome, ".cargo"),
     SSH_AUTH_SOCK: path.join(dir, "ssh-agent.sock"),
     GIT_CONFIG_GLOBAL: path.join(fakeHostHome, ".gitconfig"),

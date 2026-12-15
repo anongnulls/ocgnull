@@ -1066,7 +1066,7 @@ export const dict = {
     "ჩასვით დაწყვილების სრული ბმული, რომელიც მიიღეთ ocgnull pair ბრძანებით ან სერვერის კომპიუტერზე განყოფილებიდან „პარამეტრები → დაწყვილება“.",
   "server.connect.password.prompt": "არ გაქვთ დაწყვილების ბმული?",
   "server.connect.password.use": "პაროლის გამოყენება",
-  "server.connect.password.hint": "მის სანახავად სერვერის კომპიუტერზე გაუშვით ocgnull service get password.",
+  "server.connect.password.hint": "მის სანახავად სერვერის კომპიუტერზე გაუშვით ocgnull pair.",
   "server.connect.link.prompt": "გაქვთ დაწყვილების ბმული?",
   "server.connect.link.use": "დაწყვილების ბმულის გამოყენება",
   "server.connect.pair.link": "დაწყვილების ბმულისა და QR კოდის მისაღებად გაუშვით ეს ბრძანება სერვერის კომპიუტერზე.",

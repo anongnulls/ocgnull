@@ -1047,7 +1047,7 @@ export const dict = {
   "server.connect.link.invalid": "הדבק את קישור הצימוד המלא מ-ocgnull pair, או מתוך הגדרות ← צימוד במחשב של השרת.",
   "server.connect.password.prompt": "אין קישור צימוד?",
   "server.connect.password.use": "השתמש בסיסמה",
-  "server.connect.password.hint": "כדי לראות אותה, הרץ ocgnull service get password במחשב של השרת.",
+  "server.connect.password.hint": "כדי לראות אותה, הרץ ocgnull pair במחשב של השרת.",
   "server.connect.link.prompt": "יש לך קישור צימוד?",
   "server.connect.link.use": "השתמש בקישור צימוד",
   "server.connect.pair.link": "הרץ פקודה זו במחשב של השרת כדי לקבל קישור צימוד וקוד QR.",

@@ -1059,7 +1059,7 @@ export const dict = {
     "پیوند کامل جفت‌سازی را از ocgnull pair یا از «تنظیمات ← جفت‌سازی» در رایانه سرور بچسبانید.",
   "server.connect.password.prompt": "پیوند جفت‌سازی ندارید؟",
   "server.connect.password.use": "استفاده از گذرواژه",
-  "server.connect.password.hint": "برای دیدن آن، در رایانه سرور ocgnull service get password را اجرا کنید.",
+  "server.connect.password.hint": "برای دیدن آن، در رایانه سرور ocgnull pair را اجرا کنید.",
   "server.connect.link.prompt": "پیوند جفت‌سازی دارید؟",
   "server.connect.link.use": "استفاده از پیوند جفت‌سازی",
   "server.connect.pair.link": "این دستور را در رایانه سرور اجرا کنید تا پیوند جفت‌سازی و کد QR بگیرید.",
