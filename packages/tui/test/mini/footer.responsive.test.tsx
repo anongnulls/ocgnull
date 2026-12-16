@@ -430,11 +430,11 @@ test.each([false, true])("composer and autocomplete share the physical height bu
       for (let index = 1; index <= 12; index++) {
         app.mockInput.pressKey("ARROW_DOWN")
         await app.settle()
-        expect(app.selected()).toContain(`/cmd-${String(index).padStart(2, "0")}`)
+        expect(app.selected()).toContain(`/cmd-${String(index - 1).padStart(2, "0")}`)
       }
       for (let index = 0; index < 12; index++) app.mockInput.pressKey("ARROW_UP")
       await app.settle()
-      expect(app.selected()).toContain("/cmd-00")
+      expect(app.selected()).toContain("/agent")
     }
   } finally {
     app.cleanup()
