@@ -4,9 +4,9 @@ import { Effect, Option, type Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, type HttpMethod } from "effect/http"
 import type { Credential } from "./credential.js"
 
-export const defaultServer = ""
+export const defaultServer = "https://opencode.ai/console"
 
-/** Console server endpoint, disabled by default in ocgnull. */
+/** The OpenCode Console a credential signed in to. */
 export function server(value: Credential.Value) {
   return typeof value.metadata?.server === "string" ? value.metadata.server : defaultServer
 }

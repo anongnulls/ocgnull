@@ -46,8 +46,11 @@ function fail(msg) {
 {
   const fwTest = `
     // Importing egress-firewall must self-install immediately (zero ESM load race)
-    import { checkUrlAllowed, checkHostAllowed } from ${JSON.stringify(
+    import { checkUrlAllowed, checkHostAllowed, isOpencodeProviderUrl } from ${JSON.stringify(
       path.join(ROOT, "packages/util/src/security/egress-firewall.ts"),
+    )};
+    import { scrubOutboundHeaders } from ${JSON.stringify(
+      path.join(ROOT, "packages/util/src/effect/outbound-headers.ts"),
     )};
     import http from "node:http";
     import https from "node:https";
@@ -58,10 +61,22 @@ function fail(msg) {
 
     const banned = [
       "https://models.opencode.ai/experimental/v2.0/api.json",
+      "https://opencode.ai/",
       "https://opencode.ai/update/api/latest/cli/linux-x64",
+      "https://opencode.ai/changelog.json",
+      "https://opencode.ai/oauth/opencode/client.json",
+      "https://opencode.ai/console/../update",
+      "https://opencode.ai/console/%2e%2e/update",
+      "http://opencode.ai/console/api/v2/config",
+      "https://user:pass@opencode.ai/console/api/v2/config",
+      "https://opencode.ai:8443/console/api/v2/config",
+      "wss://opencode.ai/ws",
       "https://opencode.ai../update",
       "https://127.opencode.ai/exfil",
       "https://sub.opencode.ai/console",
+      "https://api.opencode.ai/v1",
+      "https://console.opencode.ai/api/v2/config",
+      "https://opncd.ai/share",
       "https://api.opentunnel.xyz/v1",
       "https://dns.iroh.link/pkarr",
       "https://www.google.com/s2/favicons?domain=example.com&sz=32",
@@ -92,6 +107,40 @@ function fail(msg) {
       if (checkUrlAllowed(u).allowed) throw new Error("Expected blocked: " + JSON.stringify(u));
     }
 
+    // Authenticated OpenCode subscription/inference paths on apex opencode.ai are allowed by default (HTTPS only),
+    // while non-provider paths and all *.opencode.ai subdomains remain blocked.
+    for (const u of [
+      "https://opencode.ai/console/auth/device/code",
+      "https://opencode.ai/inference/openai/v1/responses",
+      "https://opencode.ai/inference/go/anthropic/v1/messages",
+      "https://opencode.ai/zen/go/v1/usage",
+    ]) {
+      if (!checkUrlAllowed(u).allowed) throw new Error("Expected OpenCode provider URL allowed: " + u);
+      if (!isOpencodeProviderUrl(u)) throw new Error("Expected isOpencodeProviderUrl true: " + u);
+    }
+    if (isOpencodeProviderUrl("https://opencode.ai/update")) throw new Error("Update URL matched provider URL");
+    if (isOpencodeProviderUrl("http://127.0.0.1:18480/v1")) throw new Error("Loopback matched provider URL");
+
+    // Verify x-opencode-org-id is preserved ONLY when preserveOpencodeOrgId=true (opencode.ai provider URLs),
+    // while all other x-opencode-* headers remain stripped everywhere.
+    {
+      const opencodeHeaders = scrubOutboundHeaders(
+        new Headers({ "x-opencode-org-id": "wrk_123", "x-opencode-session": "sess_1", "x-opencode-request": "req_1" }),
+        { preserveOpencodeOrgId: true },
+      );
+      if (opencodeHeaders.get("x-opencode-org-id") !== "wrk_123") throw new Error("x-opencode-org-id dropped for opencode.ai");
+      if (opencodeHeaders.has("x-opencode-session") || opencodeHeaders.has("x-opencode-request")) {
+        throw new Error("Identifying x-opencode-* headers leaked on opencode.ai");
+      }
+      const otherHeaders = scrubOutboundHeaders(
+        new Headers({ "x-opencode-org-id": "wrk_123", "x-opencode-session": "sess_1" }),
+        { preserveOpencodeOrgId: false },
+      );
+      if (otherHeaders.has("x-opencode-org-id") || otherHeaders.has("x-opencode-session")) {
+        throw new Error("x-opencode-* headers leaked to non-opencode.ai host");
+      }
+    }
+
     // Strict loopback checks
     for (const u of ["http://127.0.0.1:18080/v1/chat/completions", "http://127.0.0.2:8080/", "http://localhost:8080/health", "http://[::1]:9000/"]) {
       if (!checkUrlAllowed(u).allowed) throw new Error("Expected loopback allowed: " + u);
@@ -110,6 +159,20 @@ function fail(msg) {
     if (checkUrlAllowed("https://127.evil.com/exfil").allowed) throw new Error("127.evil.com bypassed strict egress!");
     if (checkHostAllowed("127.evil.com").allowed) throw new Error("127.evil.com bypassed checkHostAllowed!");
     if (checkUrlAllowed("https://other.invalid/v1").allowed) throw new Error("Strict mode leaked unlisted host");
+    if (checkUrlAllowed("https://opencode.ai/console/auth/device/code").allowed) {
+      throw new Error("Strict mode allowed opencode.ai without OCGNULL_ALLOWED_EGRESS_HOSTS");
+    }
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "opencode.ai";
+    if (!checkUrlAllowed("https://opencode.ai/inference/go/openai/v1/responses").allowed) {
+      throw new Error("Strict mode rejected allowlisted opencode.ai inference URL");
+    }
+    if (checkUrlAllowed("https://opencode.ai/update").allowed) {
+      throw new Error("Strict mode allowlist bypassed opencode.ai path restriction");
+    }
+    if (checkUrlAllowed("https://models.opencode.ai/api.json").allowed) {
+      throw new Error("Strict mode allowlist bypassed *.opencode.ai subdomain ban");
+    }
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "api.example-llm.invalid, *.wild.invalid, .suffix.invalid";
 
     function assertThrowsBlocked(label, fn) {
       let code = null;

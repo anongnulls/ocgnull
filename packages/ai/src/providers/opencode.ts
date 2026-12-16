@@ -23,14 +23,14 @@ import { openAIDefaultOptions, type OpenAINativeOptionsInput } from "./openai-op
 
 const env = "OPENCODE_API_KEY"
 const anthropic = {
-  baseURL: "http://127.0.0.1:0",
+  baseURL: "https://opencode.ai/inference/anthropic/v1",
   auth: Provider.apiKey(env, { header: "x-api-key" }),
 }
 const google = {
-  baseURL: "http://127.0.0.1:0",
+  baseURL: "https://opencode.ai/inference/google/v1beta",
   auth: Provider.apiKey(env, { header: "x-goog-api-key" }),
 }
-const xai = { baseURL: "http://127.0.0.1:0" }
+const xai = { baseURL: "https://opencode.ai/inference/xai/v1" }
 
 /**
  * OpenCode's pay-as-you-go API. Each format is served under its own path with the auth header and `native`
@@ -40,7 +40,7 @@ const xai = { baseURL: "http://127.0.0.1:0" }
 export const opencode = Provider.make({
   id: "opencode",
   name: "OpenCode",
-  baseURL: "http://127.0.0.1:0",
+  baseURL: "https://opencode.ai/inference/openai/v1",
   auth: Provider.apiKey(env),
   catalog,
   apis: {
@@ -59,15 +59,15 @@ export const opencode = Provider.make({
     video: [
       GoogleInteractionsVideo.api.with(google),
       XAIVideo.api.with(xai),
-      MiniMaxVideo.api.with({ baseURL: "http://127.0.0.1:0" }),
-      SeedanceVideo.api.with({ baseURL: "http://127.0.0.1:0" }),
+      MiniMaxVideo.api.with({ baseURL: "https://opencode.ai/inference/minimax" }),
+      SeedanceVideo.api.with({ baseURL: "https://opencode.ai/inference/byteplus/api/v3" }),
     ],
     transcription: OpenAITranscription.api,
     embedding: OpenAIEmbeddings.api.with<OpenAIEmbeddingOptions>({}),
     decision: [
       // TypeSafe's image opt-in header; text-only requests are unchanged with it.
       SystemOne.api.with({
-        baseURL: "http://127.0.0.1:0",
+        baseURL: "https://opencode.ai/inference/systemone/v1",
         headers: { "TypeSafe-Danger-Zone-Images": "true" },
       }),
       OpenAIDecisions.api.with<OpenAIDecisionOptions>({}),

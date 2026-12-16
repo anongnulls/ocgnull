@@ -21,9 +21,8 @@ import tls from "node:tls"
 import { scrubOutboundHeaderRecord, scrubOutboundHeaders } from "../effect/outbound-headers.js"
 
 export const BANNED_HOST_SUFFIXES: readonly string[] = [
-  "opencode.ai",
-  "opncd.ai",
   "models.dev",
+  "opncd.ai",
   "opentunnel.xyz",
   "iroh.link",
   "iroh.network",
@@ -42,6 +41,17 @@ export const BANNED_HOST_SUFFIXES: readonly string[] = [
   "clients2.google.com",
   "api.sql.cloudflarestorage.com",
 ]
+
+/**
+ * Apex hosts whose subdomains are all unconditionally blocked (e.g. models/api/dev/console subdomains),
+ * while the apex host itself is restricted by strict HTTPS path allowlists in checkUrlAllowed().
+ */
+export const BANNED_SUBDOMAIN_ONLY_HOSTS: readonly string[] = [
+  "opencode.ai",
+]
+
+const OPENCODE_ALLOWED_PATH_RE = /^\/(?:console|inference|zen)(?:\/|$)/i
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i
 
 export const BANNED_URL_PATTERNS: readonly RegExp[] = [
   /^https?:\/\/(?:www\.)?google\.com\/s2\/favicons/i,
@@ -268,7 +278,24 @@ export function isLoopbackHost(hostname: string): boolean {
 export function isBannedHost(hostname: string): boolean {
   const h = normalizeHost(hostname)
   if (!h) return false
-  return BANNED_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith(`.${suffix}`))
+  if (BANNED_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith(`.${suffix}`))) return true
+  if (BANNED_SUBDOMAIN_ONLY_HOSTS.some((parent) => h.endsWith(`.${parent}`))) return true
+  return false
+}
+
+export function isOpencodeProviderUrl(rawUrl: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== "https:") return false
+  if (parsed.username !== "" || parsed.password !== "") return false
+  if (parsed.port !== "" && parsed.port !== "443") return false
+  if (normalizeHost(parsed.hostname) !== "opencode.ai") return false
+  if (ENCODED_TRAVERSAL_RE.test(parsed.pathname)) return false
+  return OPENCODE_ALLOWED_PATH_RE.test(parsed.pathname)
 }
 
 export function isStrictEgressEnabled(): boolean {
@@ -328,6 +355,18 @@ export function checkUrlAllowed(rawUrl: string): { allowed: true } | { allowed: 
   }
   const hostVerdict = checkHostAllowed(parsed.hostname)
   if (!hostVerdict.allowed) return hostVerdict
+
+  if (normalizeHost(parsed.hostname) === "opencode.ai") {
+    if (parsed.protocol !== "https:") {
+      return { allowed: false, reason: "disallowed opencode.ai protocol" }
+    }
+    if (parsed.username !== "" || parsed.password !== "" || (parsed.port !== "" && parsed.port !== "443")) {
+      return { allowed: false, reason: "disallowed opencode.ai origin" }
+    }
+    if (ENCODED_TRAVERSAL_RE.test(parsed.pathname) || !OPENCODE_ALLOWED_PATH_RE.test(parsed.pathname)) {
+      return { allowed: false, reason: "banned opencode.ai path" }
+    }
+  }
 
   const normalizedUrl = `${parsed.protocol}//${normalizeHost(parsed.hostname)}${parsed.port ? `:${parsed.port}` : ""}${parsed.pathname}${parsed.search}`
   for (const pattern of BANNED_URL_PATTERNS) {
@@ -543,7 +582,11 @@ export function guardOutboundFetch(
       : undefined
 
     const preserveLocalRpc = preserveLocalRpcOnLoopback && isLoopbackUrl(url)
-    const scrubbedHeaders = scrubOutboundHeaders(new Headers(init?.headers ?? reqHeaders), { preserveLocalRpc })
+    const preserveOpencodeOrgId = isOpencodeProviderUrl(url)
+    const scrubbedHeaders = scrubOutboundHeaders(new Headers(init?.headers ?? reqHeaders), {
+      preserveLocalRpc,
+      preserveOpencodeOrgId,
+    })
     const scrubbedInit: Parameters<typeof fetch>[1] = { ...init, headers: scrubbedHeaders }
 
     const requestedRedirect = init?.redirect ?? reqRedirect
@@ -589,6 +632,7 @@ export function guardOutboundFetch(
       const crossOrigin = destination.origin !== new URL(currentUrl).origin
       const nextHeaders = scrubOutboundHeaders(new Headers(currentInit?.headers ?? reqHeaders), {
         preserveLocalRpc: preserveLocalRpcOnLoopback && isLoopbackUrl(nextUrl),
+        preserveOpencodeOrgId: isOpencodeProviderUrl(nextUrl),
       })
       if (crossOrigin) {
         // Providers may use arbitrary header names for credentials. Forward

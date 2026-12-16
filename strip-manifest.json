@@ -206,10 +206,7 @@
     "opencode.ai/files/bin",
     "opencode.ai/v2/install",
     "opencode.ai/changelog.json",
-    "opencode.ai/console",
     "console.opencode.ai",
-    "opencode.ai/inference",
-    "opencode.ai/zen",
     "opencode.ai/oauth/opencode/client.json",
     "opencode.ai/favicon-96x96-v3.png",
     "opencode.ai/favicon.svg",
@@ -374,6 +371,12 @@
       "clientId": "b1a00492-073a-47ea-816f-4c329264a828",
       "envOverride": "OCGNULL_XAI_OAUTH_CLIENT_ID",
       "note": "Public xAI device OAuth client ID; overridable via env var."
+    },
+    {
+      "provider": "opencode",
+      "clientId": "opencode-cli",
+      "envOverride": "OCGNULL_OPENCODE_OAUTH_CLIENT_ID",
+      "note": "Public OpenCode account device OAuth client ID; overridable via env var."
     }
   ],
   "allowedVendorDirs": [

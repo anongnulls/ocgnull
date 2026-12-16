@@ -1,7 +1,13 @@
+export interface OutboundHeaderOptions {
+  readonly preserveLocalRpc?: boolean
+  readonly preserveOpencodeOrgId?: boolean
+}
+
 /** Transport metadata, including adapter-only state, stays local. */
-export function privateHeader(key: string, options?: { readonly preserveLocalRpc?: boolean }) {
+export function privateHeader(key: string, options?: OutboundHeaderOptions) {
   const lower = key.toLowerCase()
   if (options?.preserveLocalRpc && lower.startsWith("x-ocgnull-")) return false
+  if (options?.preserveOpencodeOrgId && lower === "x-opencode-org-id") return false
   return (
     lower === "b3" ||
     lower === "traceparent" ||
@@ -23,7 +29,7 @@ export function privateHeader(key: string, options?: { readonly preserveLocalRpc
   )
 }
 
-export function scrubOutboundHeaders(headers: Headers, options?: { readonly preserveLocalRpc?: boolean }): Headers {
+export function scrubOutboundHeaders(headers: Headers, options?: OutboundHeaderOptions): Headers {
   for (const key of [...headers.keys()]) {
     if (privateHeader(key, options)) headers.delete(key)
   }
@@ -33,7 +39,7 @@ export function scrubOutboundHeaders(headers: Headers, options?: { readonly pres
 
 export function scrubOutboundHeaderRecord(
   headers: Readonly<Record<string, string>> | undefined,
-  options?: { readonly preserveLocalRpc?: boolean },
+  options?: OutboundHeaderOptions,
 ): Record<string, string> {
   const out: Record<string, string> = {}
   if (headers) {
