@@ -396,6 +396,9 @@ export function RunFooterView(props: RunFooterViewProps) {
     onExitRequest: props.onExitRequest,
     onExit: props.onExit,
     onSettings: openSettings,
+    onModel: openModel,
+    onAgent: openAgent,
+    onVariant: openVariant,
     onRows: setPromptRows,
     onStatus: props.onStatus,
   })
