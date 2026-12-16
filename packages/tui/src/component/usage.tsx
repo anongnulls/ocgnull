@@ -50,9 +50,10 @@ export function useUsageLimits() {
     load: (refresh = false) => {
       setFailed(false)
       if (refresh) data.location.usage.invalidate(ref())
-      void data.location.usage.sync(ref()).catch(() => {
-        if (info() === undefined) setFailed(true)
-      })
+      void data.location.usage
+        .sync(ref())
+        .then(() => setFailed(false))
+        .catch(() => setFailed(true))
     },
     models: () => data.location.model.list(ref()) ?? [],
     usage,
@@ -113,6 +114,7 @@ export function DialogUsage() {
           <DialogSelect
             title="Usage"
             description={[
+              limits.failed() ? "Refresh failed (showing cached data) · Reopen /usage to retry" : undefined,
               info().workspace.name ? `Workspace: ${info().workspace.name}` : undefined,
               rows().length > 0
                 ? `${go().length > 0 ? "Model limits reset" : "Resets"} ${formatReset(resets())}`
@@ -151,17 +153,17 @@ export function DialogUsage() {
           />
         )}
       </Match>
-      <Match when={limits.info() === null}>
-        <DialogLayout header={<DialogHeader title="Usage" />}>
-          <text fg={theme.text.muted} wrapMode="word">
-            No usage data is available. Use /connect to manage your providers.
-          </text>
-        </DialogLayout>
-      </Match>
       <Match when={limits.failed()}>
         <DialogLayout header={<DialogHeader title="Usage" />}>
           <text fg={theme.text.muted} wrapMode="word">
             Unable to load usage data right now. Reopen /usage to retry.
+          </text>
+        </DialogLayout>
+      </Match>
+      <Match when={limits.info() === null}>
+        <DialogLayout header={<DialogHeader title="Usage" />}>
+          <text fg={theme.text.muted} wrapMode="word">
+            No usage data is available. Use /connect to manage your providers.
           </text>
         </DialogLayout>
       </Match>

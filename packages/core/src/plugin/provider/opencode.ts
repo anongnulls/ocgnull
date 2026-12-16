@@ -470,6 +470,20 @@ export const OpencodePlugin = define<
               }
             }
             if (resolvedWorkspace && !(cause instanceof SignedOutError)) {
+              // First check SharedCache for the exact stored workspace (covers transient OAuth refresh failures
+              // in a fresh location graph even when disk persistence is unavailable), then fall back to disk.
+              const cached = yield* cache.peek<
+                { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined } | { readonly failed: unknown }
+              >(`opencode-console:${resolvedWorkspace}`)
+              if (cached && "remote" in cached && cached.remote) {
+                return {
+                  remote: { ...cached.remote, instructions: [], skills: [] },
+                  connection,
+                  organization: resolvedOrg,
+                  workspace: resolvedWorkspace,
+                  catalog: {},
+                }
+              }
               const persisted = yield* loadPersistedRemote(resolvedWorkspace)
               if (persisted) {
                 return {
@@ -511,8 +525,8 @@ export const OpencodePlugin = define<
         ? yield* config.integration(Integration.ID.make("opencode"), document, checked)
         : (yield* checked)
           ? ({ _tag: "Cleared" as const })
-          : ({ _tag: "Cleared" as const })
-      if (!committed) return { committed: false as const, result }
+          : ({ _tag: "Failed" as const })
+      if (!committed || result._tag === "Failed") return { committed: false as const, result }
       integrated = result._tag === "Cleared" ? undefined : result.document
       return { committed: true as const, result }
     })
@@ -1028,12 +1042,13 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): voi
   const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-    const encoded = Schema.encodeSync(ConfigIntegration.Remote)({
+    const sanitized = ConfigIntegration.sanitizeRemote({
       providers: remote.providers,
       mcp: remote.mcp,
       policies: remote.policies,
       websearch: remote.websearch,
     })
+    const encoded = Schema.encodeSync(ConfigIntegration.Remote)(sanitized)
     fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
     fs.renameSync(tmp, file)
   } catch {

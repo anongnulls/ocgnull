@@ -5,7 +5,7 @@ import path from "path"
 import { isDeepStrictEqual } from "node:util"
 import { isRecord } from "@opencode/util/record"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
-import { Context, Effect, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
+import { Context, Effect, Exit, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
 import { App } from "./app.js"
 import { Credential } from "./credential.js"
@@ -126,11 +126,7 @@ export const testLayer = (
         integration: (integrationID, document, verify) =>
           Effect.gen(function* () {
             if (verify && !(yield* verify)) {
-              const documents = yield* Ref.get(integrations)
-              const existing = documents.get(integrationID)
-              return existing
-                ? ({ _tag: "Applied", document: existing } as const)
-                : ({ _tag: "Cleared" } as const)
+              return { _tag: "Failed" as const }
             }
             yield* Ref.update(integrations, (current) => {
               // Like config, keeps the document it holds when handed a deep-equal one.
@@ -600,7 +596,7 @@ export const layer = (options?: Options) =>
             // Re-verify caller ownership inside the reload lock before mutating integration state so a
             // credential or organization switch during the lock wait can never commit a stale document.
             if (verify && !(yield* verify)) {
-              return integrationResults.get(integrationID) ?? { _tag: "Cleared" as const }
+              return { _tag: "Failed" as const }
             }
             if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
               const previous = integrations.get(integrationID)
@@ -614,12 +610,19 @@ export const layer = (options?: Options) =>
                     Effect.as(true),
                   ),
                 ),
+                // Restore the previous integration entry on EVERY non-successful exit — including fiber
+                // interruption — before reloadLock's permit is released.
+                Effect.onExit((exit) =>
+                  Exit.isSuccess(exit) && !exit.value
+                    ? Effect.void
+                    : Effect.sync(() => {
+                        integrations.delete(integrationID)
+                        if (previous) integrations.set(integrationID, previous)
+                      }),
+                ),
               )
               if (failed) {
-                integrations.delete(integrationID)
-                if (previous) integrations.set(integrationID, previous)
-                // Fail closed with a stripped policies-only document so a failed reload never registers denied providers.
-                return document ? ConfigIntegration.result(document, false) : { _tag: "Cleared" as const }
+                return { _tag: "Failed" as const }
               }
             }
             return integrationResults.get(integrationID) ?? { _tag: "Cleared" as const }

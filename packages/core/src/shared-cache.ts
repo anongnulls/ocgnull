@@ -30,6 +30,10 @@ export interface Interface {
    */
   readonly get: <A, E>(input: Input<A, E>) => Effect.Effect<A, E>
   /**
+   * Returns the last successful cached value for `key` without triggering a fetch or changing freshness.
+   */
+  readonly peek: <A>(key: string) => Effect.Effect<A | undefined>
+  /**
    * Marks every cached entry stale so the next read re-fetches fresh data while preserving both
    * last-known-good fallback values and in-flight single-flight deduplication.
    */
@@ -65,8 +69,10 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const run = yield* FiberSet.makeRuntime<never, unknown, unknown>()
     const entries = new Map<string, Entry>()
+    let generation = 0
 
     const start = Effect.fnUntraced(function* (key: string, entry: Entry, load: Effect.Effect<unknown, unknown>) {
+      const startedGen = generation
       const exit = yield* Effect.exit(
         Effect.retry(load, { schedule: Schedule.exponential("1 second"), times: 3, while: transient }),
       )
@@ -76,7 +82,13 @@ const layer = Layer.effect(
       if (Exit.isFailure(exit)) yield* Effect.logWarning("failed to load shared value", { key, cause: exit.cause })
       if (Exit.isFailure(exit) && Cause.hasDies(exit.cause)) return yield* exit
       const previous = entry.last?.exit
-      entry.last = { exit: Exit.isFailure(exit) && previous && Exit.isSuccess(previous) ? previous : exit, time }
+      // If `expire` ran while this load was in flight, retain the value as fallback but leave it stale so
+      // the next caller fetches post-expiration data instead of reusing a pre-expiration response.
+      const stampedTime = startedGen < generation ? Number.NEGATIVE_INFINITY : time
+      entry.last = {
+        exit: Exit.isFailure(exit) && previous && Exit.isSuccess(previous) ? previous : exit,
+        time: stampedTime,
+      }
       return yield* entry.last.exit
     })
 
@@ -106,17 +118,25 @@ const layer = Layer.effect(
       return yield* Fiber.join(entry.loading as Fiber.Fiber<A, E>)
     })
 
+    const peek = <A>(key: string) =>
+      Effect.sync((): A | undefined => {
+        const last = entries.get(key)?.last?.exit
+        return last && Exit.isSuccess(last) ? (last.value as A) : undefined
+      })
+
     const expire = Effect.sync(() => {
+      generation += 1
       for (const entry of entries.values()) {
         if (entry.last) entry.last = { ...entry.last, time: Number.NEGATIVE_INFINITY }
       }
     })
 
     const clear = Effect.sync(() => {
+      generation += 1
       entries.clear()
     })
 
-    return Service.of({ get, expire, clear })
+    return Service.of({ get, peek, expire, clear })
   }),
 )
 

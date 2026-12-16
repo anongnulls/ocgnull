@@ -800,10 +800,15 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     Effect.gen(function* () {
       let failRefresh = false
       let failLiveModels = false
+      let liveModelOutageCalls = 0
+      let refreshOutageCalls = 0
       const handler = async (req: Request) => {
         const url = new URL(req.url)
         if (url.pathname === "/auth/device/token") {
-          if (failRefresh) return new Response("upstream refresh outage", { status: 520 })
+          if (failRefresh) {
+            refreshOutageCalls += 1
+            return new Response("upstream refresh outage", { status: 520 })
+          }
           return Response.json({
             access_token: "tok_ok",
             refresh_token: "ref_ok",
@@ -824,7 +829,10 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           })
         }
         if (url.pathname === "/inference/go/openai/v1/models") {
-          if (failLiveModels) return new Response("live models outage", { status: 520 })
+          if (failLiveModels) {
+            liveModelOutageCalls += 1
+            return new Response("live models outage", { status: 520 })
+          }
           return Response.json({
             object: "list",
             data: [
@@ -851,7 +859,11 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         return new Response(null, { status: 404 })
       }
 
+      const bus = yield* Bus.Service
       const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const sharedCache = yield* SharedCache.Service
+      const server = "http://127.0.0.1:19992"
       const created = yield* credentials.create({
         integrationID: Integration.ID.make("opencode"),
         value: Credential.OAuth.make({
@@ -860,42 +872,70 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           access: "tok_live",
           refresh: "ref_live",
           expires: Date.now() + 3600_000,
-          metadata: { server: "http://127.0.0.1:19992", orgID: "wrk_resilient", orgName: "Resilient" },
+          metadata: { server, orgID: "wrk_resilient", orgName: "Resilient" },
         }),
       })
-      yield* addPlugin().pipe(inProcess(handler))
-      yield* drain
 
-      const models = yield* Model.Service
-      expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(true)
-      expect((yield* models.available()).some((m) => m.id === "cached-live-model")).toBe(true)
+      const sharedGraphLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, sharedCache)),
+        ])
 
-      // Expire SharedCache (simulating location.reload) while live models endpoint returns 520 ->
-      // SharedCache MUST retain the last good live model catalog instead of replacing it with undefined.
-      failLiveModels = true
-      const sharedCache = yield* SharedCache.Service
-      yield* sharedCache.expire
-      yield* addPlugin().pipe(inProcess(handler))
-      yield* drain
-      expect((yield* models.available()).some((m) => m.id === "cached-live-model")).toBe(true)
+      const workspace = JSON.stringify([server, `credential:${created.id}`, "wrk_resilient"])
+      const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+      try {
+        // 1. First location graph loads Console config + live models into SharedCache, then closes its scope completely.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            const models = yield* Model.Service
+            expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(true)
+            expect((yield* models.available()).some((m) => m.id === "cached-live-model")).toBe(true)
+          }).pipe(Effect.provide(sharedGraphLayer())),
+        )
 
-      // Now expire the OAuth token and make /auth/device/token fail with 520 ->
-      // stored workspace identity must still be determined independently of refresh and retain Console config.
-      failRefresh = true
-      yield* credentials.update(created.id, {
-        value: Credential.OAuth.make({
-          type: "oauth",
-          methodID: Integration.MethodID.make("device"),
-          access: "tok_expired",
-          refresh: "ref_expired",
-          expires: 1,
-          metadata: { server: "http://127.0.0.1:19992", orgID: "wrk_resilient", orgName: "Resilient" },
-        }),
-      })
-      yield* sharedCache.expire
-      yield* credentials.activate(created.id)
-      yield* drain
-      expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(true)
+        // 2. Expire SharedCache and activate a brand-new location graph while /inference/go/openai/v1/models returns 520 ->
+        // proves SharedCache itself retains the live model catalog without any surviving transform from scope 1.
+        failLiveModels = true
+        yield* sharedCache.expire
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(liveModelOutageCalls).toBeGreaterThanOrEqual(1)
+            const models = yield* Model.Service
+            expect((yield* models.available()).some((m) => m.id === "cached-live-model")).toBe(true)
+          }).pipe(Effect.provide(sharedGraphLayer())),
+        )
+
+        // 3. Remove persisted disk file, expire the OAuth token, and make /auth/device/token return 520 in a brand-new graph ->
+        // proves load() resolves stored workspace identity independently of refresh and falls back to SharedCache.peek.
+        fs.rmSync(cacheFile, { recursive: true, force: true })
+        failRefresh = true
+        yield* credentials.update(created.id, {
+          value: Credential.OAuth.make({
+            type: "oauth",
+            methodID: Integration.MethodID.make("device"),
+            access: "tok_expired",
+            refresh: "ref_expired",
+            expires: 1,
+            metadata: { server, orgID: "wrk_resilient", orgName: "Resilient" },
+          }),
+        })
+        yield* sharedCache.expire
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(refreshOutageCalls).toBeGreaterThanOrEqual(1)
+            const models = yield* Model.Service
+            expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(true)
+          }).pipe(Effect.provide(sharedGraphLayer())),
+        )
+      } finally {
+        fs.rmSync(cacheFile, { recursive: true, force: true })
+      }
     }),
   )
 
@@ -1039,10 +1079,14 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
   test("SharedCache.expire preserves provider.use deny policies on reload outage even when disk persistence fails", async () => {
     const runScenario = async (blockDiskWrite: boolean) => {
       let outage = false
+      let outageConfigCalls = 0
       const handler = async (req: Request) => {
         const url = new URL(req.url)
         if (url.pathname === "/api/v2/config") {
-          if (outage) return new Response("console outage", { status: 520 })
+          if (outage) {
+            outageConfigCalls += 1
+            return new Response("console outage", { status: 520 })
+          }
           return Response.json({
             policies: [{ action: "provider.use", resource: "openai", effect: "deny" }],
             providers: {
@@ -1118,7 +1162,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
                     (p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny",
                   )
                   const openaiProvider = yield* catalog.get(Provider.ID.openai)
-                  return { deniesOpenai, openaiAvailable: openaiProvider !== undefined }
+                  return { deniesOpenai, openaiAvailable: openaiProvider !== undefined, outageConfigCalls }
                 }).pipe(Effect.provide(reloadedLayer)),
               )
             }).pipe(Effect.provide(makePluginTestLayer())),
@@ -1131,11 +1175,13 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
 
     // Successful-write control
     const okControl = await runScenario(false)
+    expect(okControl.outageConfigCalls).toBeGreaterThanOrEqual(1)
     expect(okControl.deniesOpenai).toBe(true)
     expect(okControl.openaiAvailable).toBe(false)
 
     // Failed persistence write + SharedCache.expire + Console outage must still deny openai
     const failedDisk = await runScenario(true)
+    expect(failedDisk.outageConfigCalls).toBeGreaterThanOrEqual(1)
     expect(failedDisk.deniesOpenai).toBe(true)
     expect(failedDisk.openaiAvailable).toBe(false)
   })
@@ -1152,8 +1198,18 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             "opencode-go": {
               name: `Go ${org}`,
               package: "@opencode/ai/providers/openai-compatible",
-              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
-              models: { [`persisted-${org}`]: { name: `Persisted ${org}` } },
+              settings: {
+                baseURL: "https://opencode.ai/inference/go/openai/v1",
+                apiKey: "provider_secret_should_strip",
+                authToken: "auth_secret_should_strip",
+                accessToken: "access_secret_should_strip",
+              },
+              models: {
+                [`persisted-${org}`]: {
+                  name: `Persisted ${org}`,
+                  settings: { apiKey: "model_secret_should_strip" },
+                },
+              },
             },
           },
         })
@@ -1188,11 +1244,19 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
 
     let createdFile: string | undefined
     try {
-      // 1. Online start populates persisted cache on disk.
+      // 1. Online start populates persisted cache on disk and strips credential-bearing settings.
       expect(await runFreshGraph("wrk_persist_a", "sk_persist_a")).toBe(true)
       const afterFiles = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : []
       createdFile = afterFiles.find((f) => !beforeFiles.has(f))
       expect(createdFile).toBeDefined()
+      const persistedRaw = fs.readFileSync(path.join(cacheDir, createdFile!), "utf8")
+      expect(persistedRaw).not.toContain("provider_secret_should_strip")
+      expect(persistedRaw).not.toContain("auth_secret_should_strip")
+      expect(persistedRaw).not.toContain("access_secret_should_strip")
+      expect(persistedRaw).not.toContain("model_secret_should_strip")
+      expect(persistedRaw).not.toContain('"apiKey"')
+      expect(persistedRaw).not.toContain('"authToken"')
+      expect(persistedRaw).not.toContain('"accessToken"')
 
       // 2. Completely fresh service graph during a 520 outage restores wrk_persist_a from disk.
       outage = true
