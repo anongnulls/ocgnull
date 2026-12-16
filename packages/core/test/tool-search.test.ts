@@ -57,6 +57,7 @@ const withTools = <A, E, R>(
         ),
         Permission.node.replace(
           permissionLayer({
+            allows: () => Effect.succeed(true),
             assert: (input) =>
               Effect.sync(() => {
                 assertions?.push(input)
@@ -293,6 +294,7 @@ describe("search tools", () => {
                 "grep",
                 "external_directory",
                 "grep",
+                "read",
               ])
               expect(assertions[0]?.resources).toEqual([path.join(outside.path, "*").replaceAll("\\", "/")])
               expect(assertions[2]?.resources).toEqual([path.join(outside.path, "*").replaceAll("\\", "/")])
@@ -373,7 +375,7 @@ describe("search tools", () => {
     ),
   )
 
-  it.live("globs through an in-location external symlink without external approval", () =>
+  it.live("globs through an in-location external symlink with external approval", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
       ([active, outside]) => {
@@ -393,7 +395,7 @@ describe("search tools", () => {
           Effect.tap((result) =>
             Effect.sync(() => {
               expect(result.status).toBe("completed")
-              expect(assertions.map((input) => input.action)).toEqual(["glob"])
+              expect(assertions.map((input) => input.action)).toEqual(["external_directory", "glob"])
               expect(result).toMatchObject({
                 output: [{ path: path.join("linked", "outside.txt"), type: "file" }],
                 content: [{ type: "text", text: path.join(active.path, "linked", "outside.txt") }],

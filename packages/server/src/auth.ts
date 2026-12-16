@@ -1,7 +1,7 @@
 export * as ServerAuth from "./auth"
 
 import { Context, Layer, Option, Redacted } from "effect"
-import { createHash, createHmac, timingSafeEqual } from "node:crypto"
+import { createHmac, timingSafeEqual } from "node:crypto"
 
 export type DecodedCredentials = {
   readonly username: string
@@ -32,8 +32,25 @@ function passwordOf(config: Info) {
   return config.password.value
 }
 
+// Compare raw UTF-16 code units, including lone surrogates, in bounded blocks.
+// Only the caller's input determines how many blocks we compare.
 export function equalSecret(actual: string, expected: string) {
-  return timingSafeEqual(createHash("sha256").update(actual).digest(), createHash("sha256").update(expected).digest())
+  const left = new Uint16Array(256)
+  const right = new Uint16Array(left.length)
+  let different = 0
+  let offset = 0
+  do {
+    // Uint16Array converts out-of-range charCodeAt results (NaN) to zero padding.
+    for (let i = 0; i < left.length; i++) {
+      left[i] = actual.charCodeAt(offset + i)
+      right[i] = expected.charCodeAt(offset + i)
+    }
+    different |= Number(!timingSafeEqual(left, right))
+    offset += left.length
+  } while (offset < actual.length)
+  left.fill(0)
+  right.fill(0)
+  return different === 0 && actual.length === expected.length
 }
 
 // Bound to this boot and this listener. Desktop cookies cannot authenticate as a

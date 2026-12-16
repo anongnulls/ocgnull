@@ -39,9 +39,8 @@ export const elsewhere = (
   // Resolves and authorizes exactly as the session does, then places each target in the other environment, on that
   // machine as a resolved machine path is.
   const placed = (target: FileAccess.Target) =>
-    environment.id === Environment.localID
-      ? { ...target, environment }
-      : { ...target, environment, machine: environment.id }
+    // Keep file bindings when the target is already on the host.
+    environment.id === Environment.localID ? target : { ...target, environment, machine: environment.id }
   const access = Layer.effect(
     FileAccess.Service,
     Effect.gen(function* () {

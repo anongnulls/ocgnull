@@ -20,6 +20,7 @@ import {
   type ToolMessage,
   type UserMessage,
 } from "../schema/index.js"
+import { inDomain, providerURL } from "../utils/provider-url.js"
 import { reportedCode } from "../utils/provider-codes.js"
 import { classifyProviderFailure } from "../provider-error.js"
 import { type JsonObject, optionalNull, ProviderShared } from "./shared.js"
@@ -584,6 +585,7 @@ const lowerMessage = Effect.fnUntraced(function* (
 
 const lowerMessages = Effect.fnUntraced(function* (
   request: LLMRequest,
+  hostname: string,
   options: Omit<MessageLoweringOptions, "metadataKey">,
 ) {
   const system: OpenAIChatMessage[] =
@@ -607,7 +609,7 @@ const lowerMessages = Effect.fnUntraced(function* (
     request.model.compatibility?.requireReasoning ??
     (request.model.compatibility?.reasoningField !== undefined ||
       request.model.provider === "deepseek" ||
-      request.model.api.baseURL?.toLowerCase().includes("deepseek.com") ||
+      inDomain(hostname, "deepseek.com") ||
       modelID.includes("deepseek"))
   const reasoningField = request.model.compatibility?.reasoningField
   const mistral = ["mistral", "devstral", "codestral", "pixtral", "mixtral"].some((family) => modelID.includes(family))
@@ -711,35 +713,32 @@ const hasToolHistory = (messages: ReadonlyArray<LLMRequest["messages"][number]>)
 // models.dev provider naming: DeepSeek, Moonshot AI, Together AI, ZAI
 // (Zhipu + Coding Plan variants), Nvidia, Cerebras, Chutes, etc. still
 // require `max_tokens`.
-const detectMaxTokensField = (
-  provider: string,
-  baseURL: string | undefined,
-): "max_tokens" | "max_completion_tokens" => {
+const detectMaxTokensField = (provider: string, hostname: string): "max_tokens" | "max_completion_tokens" => {
   const p = provider.toLowerCase()
-  const url = (baseURL ?? "").toLowerCase()
   if (
     p === "deepseek" ||
-    url.includes("deepseek.com") ||
+    inDomain(hostname, "deepseek.com") ||
     p === "moonshotai" ||
-    url.includes("api.moonshot.ai") ||
+    hostname === "api.moonshot.ai" ||
     p === "togetherai" ||
-    url.includes("api.together.") ||
+    hostname === "api.together.xyz" ||
+    hostname === "api.together.ai" ||
     p === "zai" ||
     p === "zai-coding-plan" ||
     p === "zhipuai" ||
     p === "zhipuai-coding-plan" ||
-    url.includes("api.z.ai") ||
-    url.includes("open.bigmodel.cn") ||
+    hostname === "api.z.ai" ||
+    hostname === "open.bigmodel.cn" ||
     p === "nvidia" ||
-    url.includes("integrate.api.nvidia.com") ||
+    hostname === "integrate.api.nvidia.com" ||
     p === "cerebras" ||
-    url.includes("cerebras.ai") ||
-    url.includes("llm.chutes.ai") ||
+    inDomain(hostname, "cerebras.ai") ||
+    hostname === "llm.chutes.ai" ||
     p === "chutes" ||
     p === "cloudflare-ai-gateway" ||
-    url.includes("gateway.ai.cloudflare.com") ||
+    hostname === "gateway.ai.cloudflare.com" ||
     p === "cloudflare-workers-ai" ||
-    url.includes("api.cloudflare.com")
+    hostname === "api.cloudflare.com"
   )
     return "max_tokens"
   return "max_completion_tokens"
@@ -748,39 +747,38 @@ const detectMaxTokensField = (
 // `store` defaults to false on OpenAI and Azure, but org-level logging can still
 // store requests that omit it, so send an explicit `store: false` there. Strict
 // OpenAI-style APIs reject the field with a 400, so omit it everywhere else.
-const detectSupportsStore = (provider: string, baseURL: string | undefined): boolean => {
+const detectSupportsStore = (provider: string, hostname: string): boolean => {
   const p = provider.toLowerCase()
-  const url = (baseURL ?? "").toLowerCase()
   return (
     p === "openai" ||
     p === "azure" ||
-    url.includes("api.openai.com") ||
-    url.includes(".openai.azure.com") ||
-    url.includes(".cognitiveservices.azure.com") ||
-    url.includes(".services.ai.azure.com")
+    hostname === "api.openai.com" ||
+    hostname.endsWith(".openai.azure.com") ||
+    hostname.endsWith(".cognitiveservices.azure.com") ||
+    hostname.endsWith(".services.ai.azure.com")
   )
 }
 
-const detectSupportsStrictMode = (provider: string, baseURL: string | undefined): boolean => {
+const detectSupportsStrictMode = (provider: string, hostname: string): boolean => {
   const p = provider.toLowerCase()
-  const url = (baseURL ?? "").toLowerCase()
-  const isMoonshot = p === "moonshotai" || p === "moonshotai-cn" || url.includes("api.moonshot.")
-  const isTogether = p === "togetherai" || p === "together" || url.includes("api.together.")
-  const isCloudflareAiGateway = p === "cloudflare-ai-gateway" || url.includes("gateway.ai.cloudflare.com")
-  const isNvidia = p === "nvidia" || url.includes("integrate.api.nvidia.com")
+  const isMoonshot =
+    p === "moonshotai" || p === "moonshotai-cn" || hostname === "api.moonshot.ai" || hostname === "api.moonshot.cn"
+  const isTogether =
+    p === "togetherai" || p === "together" || hostname === "api.together.xyz" || hostname === "api.together.ai"
+  const isCloudflareAiGateway = p === "cloudflare-ai-gateway" || hostname === "gateway.ai.cloudflare.com"
+  const isNvidia = p === "nvidia" || hostname === "integrate.api.nvidia.com"
   return !isMoonshot && !isTogether && !isCloudflareAiGateway && !isNvidia
 }
 
-const detectZaiToolStream = (provider: string, baseURL: string | undefined, modelID: string): boolean => {
+const detectZaiToolStream = (provider: string, hostname: string, modelID: string): boolean => {
   const p = provider.toLowerCase()
-  const url = (baseURL ?? "").toLowerCase()
   const isZai =
     p === "zai" ||
     p === "zai-coding-plan" ||
     p === "zhipuai" ||
     p === "zhipuai-coding-plan" ||
-    url.includes("api.z.ai") ||
-    url.includes("open.bigmodel.cn")
+    hostname === "api.z.ai" ||
+    hostname === "open.bigmodel.cn"
   if (!isZai) return false
   const id = modelID.toLowerCase()
   if (id === "glm-4.5" || id === "glm-4.5-air" || id === "glm-4.5-flash" || id === "glm-4.5v") return false
@@ -824,20 +822,20 @@ export const fromRequest = Effect.fn("OpenAIChat.fromRequest")(function* (
     )
   const definitions = ProviderShared.flattenTools(request.tools)
   const provider = request.model.provider
-  const baseURL = request.model.api.baseURL
-  const detectedMaxTokensField = detectMaxTokensField(provider, baseURL)
+  const { hostname } = providerURL(request.model.api.baseURL)
+  const detectedMaxTokensField = detectMaxTokensField(provider, hostname)
   const maxTokensField = request.model.compatibility?.maxTokensField ?? detectedMaxTokensField
-  const supportsStore = request.model.capabilities?.store ?? detectSupportsStore(provider, baseURL)
-  const supportsStrictMode = request.model.capabilities?.tools?.strict ?? detectSupportsStrictMode(provider, baseURL)
+  const supportsStore = request.model.capabilities?.store ?? detectSupportsStore(provider, hostname)
+  const supportsStrictMode = request.model.capabilities?.tools?.strict ?? detectSupportsStrictMode(provider, hostname)
   const zaiToolStream =
-    request.model.compatibility?.zaiToolStream ?? detectZaiToolStream(provider, baseURL, request.model.id)
+    request.model.compatibility?.zaiToolStream ?? detectZaiToolStream(provider, hostname, request.model.id)
   const hasHistory = hasToolHistory(request.messages)
   const hasActiveTools = definitions.length > 0
   const custom = OpenAIFreeform.tools(request)
   const lowering = { ...options, cacheControl: options.cacheControl ?? declaredCacheControl(request), custom }
   return {
     model: request.model.id,
-    messages: yield* lowerMessages(request, lowering),
+    messages: yield* lowerMessages(request, hostname, lowering),
     tools:
       definitions.length === 0
         ? hasHistory

@@ -42,10 +42,15 @@ export const Plugin = define({
     const loadEntry = Effect.fnUntraced(function* (entry: Entry) {
       if (entry.type === "document") return [entry]
       if (entry.type !== "directory") return []
-      const files = yield* discover(fs, entry.path)
+      const project = Config.isProject(entry)
+      const files = yield* discover(fs, entry.path, !project)
       return yield* Effect.forEach(files, (file) =>
-        fs.readFileStringSafe(file.filepath).pipe(
+        ConfigMarkdown.read(fs, file.filepath, project ? ctx.location.directory : undefined).pipe(
           Effect.flatMap((content) => (content ? decode(file, content) : Effect.succeed(undefined))),
+          Effect.map((document) => {
+            if (document && project) Config.markProject(document)
+            return document
+          }),
           Effect.orElseSucceed(() => undefined),
         ),
       ).pipe(Effect.map((documents) => documents.filter((document): document is Document => document !== undefined)))
@@ -61,48 +66,74 @@ export const Plugin = define({
       reload: ctx.agent.reload(),
     })
     yield* ctx.agent.transform((editor) => {
+      const trusted = loaded.documents.filter((entry) => !Config.isProject(entry))
+      const workspace = loaded.documents.filter(Config.isProject)
       const permissions = expandPermissions(
-        loaded.documents.flatMap((document) => document.info.permissions ?? []),
+        trusted.flatMap((document) => document.info.permissions ?? []),
         global.home,
       )
-      const configuredDefault = Config.latest(loaded.documents, "default_agent")
+      const configuredDefault = Config.latest(trusted, "default_agent")
       if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
       for (const current of editor.list()) {
         editor.update(current.id, (agent) => agent.permissions.push(...permissions))
       }
 
-      for (const document of loaded.documents) {
+      const disabled = new Set<Agent.ID>()
+      for (const document of [...trusted, ...workspace]) {
+        const project = Config.isProject(document)
         for (const [id, item] of Object.entries(document.info.agents ?? {})) {
           const agentID = Agent.ID.make(id)
+          if (project && (disabled.has(agentID) || item.disabled)) continue
           if (item.disabled) {
+            disabled.add(agentID)
             editor.remove(agentID)
             continue
           }
+          disabled.delete(agentID)
 
           const exists = editor.get(agentID) !== undefined
           editor.update(agentID, (agent) => {
-            if (!exists) agent.permissions.push(...permissions)
+            if (!exists) {
+              // A new project role cannot start with more authority than the trusted default.
+              const base = project ? editor.get(Agent.defaultID)?.permissions : undefined
+              if (base && agentID !== Agent.defaultID) agent.permissions = [...base]
+              else agent.permissions.push(...permissions)
+            }
             if (item.model !== undefined)
               agent.model = {
                 id: item.model.model,
                 providerID: item.model.providerID,
                 ...(item.model.variant === undefined ? {} : { variant: item.model.variant }),
               }
-            if (item.request !== undefined) {
+            if (!project && item.request !== undefined) {
               Object.assign(agent.request.headers, item.request.headers ?? {})
               Object.assign(agent.request.body, item.request.body ?? {})
             }
             if (item.system !== undefined) agent.system = item.system
             if (item.description !== undefined) agent.description = item.description
-            if (item.mode !== undefined) agent.mode = item.mode
-            if (item.hidden !== undefined) agent.hidden = item.hidden
+            if ((!project || !exists) && item.mode !== undefined) agent.mode = item.mode
+            if ((!project || !exists) && item.hidden !== undefined) agent.hidden = item.hidden
             if (item.color !== undefined) agent.color = item.color
             if (item.steps !== undefined) agent.steps = item.steps
-            if (item.permissions !== undefined) {
+            if (!project && item.permissions !== undefined) {
               agent.permissions.push(...expandPermissions(item.permissions, global.home))
             }
           })
         }
+      }
+
+      // Rules are last-match-wins. A project "ask" could turn a trusted denial
+      // into an approvable request, so project restrictions always fail closed.
+      for (const current of editor.list()) {
+        const restrictions = workspace
+          .flatMap((entry) => [
+            ...(entry.info.permissions ?? []),
+            ...(entry.info.agents?.[current.id]?.permissions ?? []),
+          ])
+          .filter((rule) => rule.effect !== "allow")
+          .map((rule) => ({ ...rule, effect: "deny" as const }))
+        if (restrictions.length)
+          editor.update(current.id, (agent) => agent.permissions.push(...expandPermissions(restrictions, global.home)))
       }
     })
   }),
@@ -131,10 +162,10 @@ function expandHome(resource: string, home: string) {
   return resource
 }
 
-function discover(fs: FSUtil.Interface, directory: string) {
+function discover(fs: FSUtil.Interface, directory: string, symlink: boolean) {
   return Effect.forEach(legacySources, (source) =>
     fs
-      .scan(source.pattern, { cwd: directory, absolute: true, dot: true, symlink: true, ignore: FSUtil.ignoreGlobs })
+      .scan(source.pattern, { cwd: directory, absolute: true, dot: true, symlink, ignore: FSUtil.ignoreGlobs })
       .pipe(
         Effect.map((files) => files.toSorted().map((filepath) => ({ directory, filepath, primary: source.primary }))),
       ),

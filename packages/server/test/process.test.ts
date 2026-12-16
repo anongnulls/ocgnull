@@ -14,7 +14,7 @@ it.live("authenticates API requests behind the frontend transform while allowing
         hostname: "127.0.0.1",
         port: 0,
         password: "secret",
-        cors: ["http://192.168.1.10:3001", "https://example.com"],
+        cors: ["http://localhost:3000", "http://192.168.1.10:3001", "https://example.com"],
         app: { version: "test-version" },
         database: { path: ":memory:" },
       },
@@ -71,7 +71,7 @@ it.live("authenticates API requests behind the frontend transform while allowing
               },
             }),
           )
-          expect(preflight.status).toBe(204)
+          expect(preflight.status).toBe(allowed ? 204 : 403)
           expect(preflight.headers.get("access-control-allow-origin")).toBe(allowed)
 
           const status = yield* Effect.promise(() =>
@@ -79,14 +79,14 @@ it.live("authenticates API requests behind the frontend transform while allowing
               headers: { origin, authorization: `Basic ${btoa("ocgnull:secret")}` },
             }),
           )
-          expect(status.status).toBe(200)
+          expect(status.status).toBe(allowed ? 200 : 403)
           expect(status.headers.get("access-control-allow-origin")).toBe(allowed)
           yield* Effect.promise(() => status.arrayBuffer())
 
           const denied = yield* Effect.promise(() =>
             fetch(new URL("/api/info", HttpServer.formatAddress(server.address)), { headers: { origin } }),
           )
-          expect(denied.status).toBe(401)
+          expect(denied.status).toBe(allowed ? 401 : 403)
           expect(denied.headers.get("access-control-allow-origin")).toBe(allowed)
           yield* Effect.promise(() => denied.arrayBuffer())
         }),
@@ -218,7 +218,7 @@ it.live("pairing links sign in browsers with a cookie and API clients with a tok
 
     expect((yield* request("/api/info", { headers: { cookie } })).status).toBe(200)
     expect((yield* request("/api/info", { headers: { cookie, origin: base } })).status).toBe(200)
-    expect((yield* request("/api/info", { headers: { cookie, origin: "http://127.0.0.1:1" } })).status).toBe(401)
+    expect((yield* request("/api/info", { headers: { cookie, origin: "http://127.0.0.1:1" } })).status).toBe(403)
     expect((yield* request("/api/info", { headers: { cookie: `${cookie}x` } })).status).toBe(401)
 
     const client = yield* pair

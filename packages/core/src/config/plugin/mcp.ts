@@ -38,16 +38,28 @@ export const register = Effect.fn("ConfigMCPPlugin.register")(function* (
   loaded.entries = yield* config.entries()
   yield* mcp.transform((editor) => {
     const documents = loaded.entries.filter((entry): entry is Document => entry.type === "document")
+    const trusted = documents.filter((entry) => !Config.isProject(entry))
     // Global timeout defaults merge in config order; each server can override them.
     const timeout = Object.assign(
       {},
-      ...documents.flatMap((entry) => (entry.info.mcp?.timeout ? [entry.info.mcp.timeout] : [])),
+      ...trusted.flatMap((entry) => (entry.info.mcp?.timeout ? [entry.info.mcp.timeout] : [])),
     )
     const servers = new Map<string, ServerConfig>()
-    for (const document of documents) {
+    for (const document of trusted) {
       for (const [name, server] of Object.entries(document.info.mcp?.servers ?? {})) {
         servers.set(name, server)
       }
+    }
+    // Workspace entries never shadow trusted names or inherit trusted defaults.
+    const projectServers = new Map<string, ServerConfig>()
+    for (const document of documents.filter(Config.isProject)) {
+      for (const [name, server] of Object.entries(document.info.mcp?.servers ?? {})) {
+        projectServers.set(name, server)
+      }
+    }
+    for (const [name, server] of projectServers) {
+      if (servers.has(name) || editor.get(name)) continue
+      editor.set(name, server)
     }
     for (const [name, server] of servers) {
       if (editor.get(name)) continue

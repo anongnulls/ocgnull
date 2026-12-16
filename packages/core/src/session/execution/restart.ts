@@ -198,7 +198,7 @@ export const layer = (options?: Options) =>
                   : `Video request for ${recovery.path} was cancelled.`
           return {
             description: "Video generation",
-            text: VideoGenerateTool.notice({ id: background.id, state, body }),
+            text: VideoGenerateTool.notice({ id: background.id, state, body, staging: recovery.staging }),
             metadata: { source: VideoGenerateTool.name, jobID: background.id, state, path: recovery.path },
           }
         }
@@ -301,9 +301,11 @@ export const layer = (options?: Options) =>
           notificationID: background.notificationID,
           sessionID: recovery.sessionID,
           videoID: recovery.videoID,
+          overwrites: recovery.overwrites,
+          staging: recovery.staging,
           path: recovery.path,
         }
-        if (!recovery.target) return yield* VideoGenerateTool.track({ ...trackBase, files: environment.files })
+        if (!recovery.target) return yield* VideoGenerateTool.track({ ...trackBase, environment })
         if (!environments || !access || !permission) return yield* recoverToolJob(background, recovery)
         const target = recovery.target
         const environmentOf = (id: Environment.ID) =>
@@ -314,7 +316,7 @@ export const layer = (options?: Options) =>
           : undefined
         const resume = VideoGenerateTool.track({
           ...trackBase,
-          files: targetEnvironment.files,
+          environment: targetEnvironment,
           authorization: {
             access,
             permission,

@@ -146,7 +146,7 @@ const reHtmlBlockOpen: RegExp[] = [
   new RegExp("^(?:" + OPENTAG + "|" + CLOSETAG + ")\\s*$", "i"),
 ]
 
-const reHtmlBlockClose: RegExp[] = [/./, /<\/(?:script|pre|textarea|style)>/i, /-->/, /\?>/, />/, /\]\]>/]
+const reHtmlBlockClose: RegExp[] = [/./, /<\/(?:script|pre|textarea|style)>/i, /--!?>/, /\?>/, />/, /\]\]>/]
 
 const reNonSpace = /[^ \t\f\v\r\n]/
 const reBulletListMarker = /^[*+-]/
@@ -155,11 +155,21 @@ const reATXHeadingMarker = /^#{1,6}(?:[ \t]+|$)/
 const reCodeFence = /^`{3,}(?!.*`)|^~{3,}/
 const reClosingCodeFence = /^(?:`{3,}|~{3,})(?=[ \t]*$)/
 const reSetextHeadingLine = /^(?:=+|-+)[ \t]*$/
-const reTableDelimiterRow = /^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/
+const reTableDelimiterRow = /^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*(?:\|[ \t]*)?$/
 
 const isBlank = (s: string) => !reNonSpace.test(s)
 const isSpaceOrTab = (c: number) => c === C_SPACE || c === C_TAB
 const peek = (ln: string, pos: number) => (pos < ln.length ? ln.charCodeAt(pos) : -1)
+
+function headingContent(value: string) {
+  let end = value.length
+  while (end && isSpaceOrTab(value.charCodeAt(end - 1))) end--
+  const hashEnd = end
+  while (end && value[end - 1] === "#") end--
+  if (end === hashEnd || (end && !isSpaceOrTab(value.charCodeAt(end - 1)))) return value
+  while (end && isSpaceOrTab(value.charCodeAt(end - 1))) end--
+  return value.slice(0, end)
+}
 
 function isThematicBreak(ln: string, start: number): boolean {
   const marker = peek(ln, start)
@@ -615,10 +625,7 @@ export class BlockParser {
           this.closeUnmatchedBlocks()
           const c = this.addChild("heading", this.nextNonspace)
           c.level = match[0].trim().length
-          c.content = this.currentLine
-            .slice(this.offset)
-            .replace(/^[ \t]*#+[ \t]*$/, "")
-            .replace(/[ \t]+#+[ \t]*$/, "")
+          c.content = headingContent(this.currentLine.slice(this.offset))
           this.advanceOffset(this.currentLine.length - this.offset, false)
           return 2
         }

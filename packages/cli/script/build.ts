@@ -191,11 +191,18 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     },
   }
   const parcelWatcherPackage = `@parcel/watcher-${item.os}-${item.arch}${item.os === "linux" ? `-${item.abi ?? "glibc"}` : ""}`
+  if (
+    !/^@parcel\/watcher-(?:linux-(?:arm64|x64)-(?:glibc|musl)|(?:darwin|win32)-(?:arm64|x64))$/.test(
+      parcelWatcherPackage,
+    )
+  ) {
+    throw new Error("Unsupported watcher target")
+  }
   const parcelWatcherPlugin: BunPlugin = {
     name: "parcel-watcher-binding",
     setup(build) {
       build.onLoad({ filter: /filesystem[/\\]watcher-binding\.ts$/ }, () => ({
-        contents: `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
+        contents: `export default () => require("${parcelWatcherPackage}")`,
         loader: "js",
       }))
     },

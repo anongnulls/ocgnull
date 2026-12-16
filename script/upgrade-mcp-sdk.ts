@@ -19,6 +19,7 @@
 import { rm } from "node:fs/promises"
 import path from "node:path"
 import { $ } from "bun"
+import { valid } from "semver"
 
 type Edit = {
   readonly name: string
@@ -178,14 +179,14 @@ const edits: ReadonlyArray<Edit> = [
 
 const usage = "Usage: bun run script/upgrade-mcp-sdk.ts <version>"
 const version = process.argv[2]?.replace(/^v/, "")
-if (!version || process.argv.length > 3) {
+if (!version || !valid(version) || process.argv.length > 3) {
   console.error(usage)
   process.exit(1)
 }
 
 const root = path.resolve(import.meta.dir, "..")
 const pkg = "@modelcontextprotocol/client"
-const patchFile = `patches/${pkg.replace("/", "%2F")}@${version}.patch`
+const patchFile = `patches/${pkg.replaceAll("/", "%2F")}@${version}.patch`
 const manifests = ["package.json", "packages/core/package.json", "packages/client/package.json", "bun.lock"]
 
 // Every file this script changes, restored if any step fails so the SDK is never left unpatched.
@@ -243,7 +244,7 @@ async function verify() {
 
   const store = path.join(root, "node_modules/.bun")
   for (const entry of await Array.fromAsync(
-    new Bun.Glob(`${pkg.replace("/", "+")}@${version}*`).scan({ cwd: store, onlyFiles: false }),
+    new Bun.Glob(`${pkg.replaceAll("/", "+")}@${version}*`).scan({ cwd: store, onlyFiles: false }),
   ))
     await rm(path.join(store, entry), { recursive: true, force: true })
   await $`bun install`.cwd(root)

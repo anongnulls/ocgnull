@@ -2,10 +2,14 @@ export * as Ripgrep from "./ripgrep.js"
 
 import { Context, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { ChildProcess } from "effect/process"
+import { Workspace } from "@opencode/schema/workspace"
 import { Entry, Match } from "@opencode/schema/filesystem"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { collectStream, waitForAbort } from "@opencode/util/process"
 import { TextBoundary } from "@opencode/util/text-boundary"
+import type { FileAccess } from "./file-access.js"
+import { windowsGlob, windowsGrep, PatternError } from "./ripgrep/windows.js"
+import { restrictedSearch } from "./ripgrep/restricted.js"
 import type { Environment } from "./environment/index.js"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
 import { RipgrepBinary } from "./ripgrep/binary.js"
@@ -94,7 +98,12 @@ export interface FindInput {
   readonly onEntry?: (entry: Entry) => Effect.Effect<void>
 }
 
-export interface GlobInput {
+interface SearchScope {
+  readonly restricted?: FileAccess.Target
+  readonly readable?: (path: string) => Effect.Effect<boolean>
+}
+
+export interface GlobInput extends SearchScope {
   readonly environment: Environment.Interface
   readonly cwd: string
   readonly pattern: string
@@ -104,7 +113,7 @@ export interface GlobInput {
   readonly signal?: AbortSignal
 }
 
-export interface GrepInput {
+export interface GrepInput extends SearchScope {
   readonly environment: Environment.Interface
   readonly cwd: string
   readonly pattern: string
@@ -132,6 +141,13 @@ const normalizePath = (value: string) =>
     .replace(/^[\\/]+/u, "")
     .replaceAll("\\", "/")
 
+const workspace = Schema.is(Workspace.ID)
+
+// Workspace providers own the sandbox. Never send a host binary to them or
+// treat an arbitrary paired machine as an isolated workspace.
+const sandboxedWorkspace = (target: FileAccess.Target | undefined) =>
+  target !== undefined && !target.environment.local && workspace(target.environment.id)
+
 const isInvalidPattern = (stderr: string) =>
   stderr.includes("regex parse error") || stderr.includes("error parsing regex")
 
@@ -141,6 +157,9 @@ const layer = Layer.effect(
     const binary = yield* RipgrepBinary.Service
 
     const run = <A>(input: {
+      readonly restricted?: FileAccess.Target
+      readonly file?: string
+      readonly includeResult?: (result: A) => Effect.Effect<boolean>
       readonly environment: Environment.Interface
       readonly cwd: string
       readonly args: string[]
@@ -159,9 +178,19 @@ const layer = Layer.effect(
               : yield* input.environment.rg.pipe(
                   Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
                 )
-          const handle = yield* input.environment.spawner.spawn(
-            ChildProcess.make(command, input.args, { cwd: input.cwd, extendEnv: true, stdin: "ignore" }),
-          )
+          const remote = sandboxedWorkspace(input.restricted)
+          if (input.restricted && input.restricted.environment !== input.environment)
+            return yield* failure("Search target does not belong to this environment.")
+          const handle =
+            input.restricted && !remote
+              ? yield* restrictedSearch(input.restricted, command, input.args, input.file !== undefined)
+              : yield* input.environment.spawner.spawn(
+                  ChildProcess.make(command, input.args, {
+                    cwd: input.cwd,
+                    ...(remote ? { env: {}, extendEnv: false } : { extendEnv: true }),
+                    stdin: "ignore",
+                  }),
+                )
           const stderrFiber = yield* collectStream(handle.stderr, ERROR_BYTES).pipe(
             Effect.map((output) => output.buffer.toString("utf8")),
             Effect.forkScoped,
@@ -172,6 +201,7 @@ const layer = Layer.effect(
             Stream.filter((line) => line.length > 0),
             Stream.mapEffect(input.parse),
             Stream.filter((row): row is A => row !== undefined),
+            Stream.filterEffect((row) => input.includeResult?.(row) ?? Effect.succeed(true)),
             Stream.tap((row) => {
               if (!input.onItem || observed++ >= input.limit) return Effect.void
               return input.onItem(row)
@@ -192,6 +222,8 @@ const layer = Layer.effect(
           if (input.pattern && code === 2 && isInvalidPattern(stderr)) {
             return yield* new InvalidPatternError({ pattern: input.pattern, message: stderr.trim() })
           }
+          if (input.restricted && code !== 0 && stderr.trim())
+            return yield* failure("Restricted search failed. Check the system sandbox and ripgrep installation.")
           if (code !== 0 && code !== 1 && code !== 2) {
             return yield* failure(stderr.trim() || `ripgrep failed with code ${code}`)
           }
@@ -209,17 +241,24 @@ const layer = Layer.effect(
     }
 
     return Service.of({
-      glob: (input) =>
-        run<string>({
+      glob: (input) => {
+        if (input.restricted?.environment.local && process.platform === "win32")
+          return windowsGlob(input, input.restricted).pipe(
+            Effect.mapError((cause) => failure("Unable to search the approved directory.", cause)),
+          )
+        return run<string>({
+          restricted: input.restricted,
+          includeResult: input.readable,
           environment: input.environment,
           cwd: input.cwd,
           limit: input.limit,
           signal: input.signal,
           args: [
             "--no-config",
+            ...(sandboxedWorkspace(input.restricted) ? ["--no-ignore-parent", "--no-ignore-global"] : []),
             "--files",
             ...(input.hidden ? ["--hidden"] : []),
-            ...(input.follow ? ["--follow"] : []),
+            ...(input.follow && !input.restricted ? ["--follow"] : []),
             `--glob=${input.pattern}`,
             // Positive globs override rg's hidden-file filter; exclude before applying the result limit.
             ...(input.hidden ? [] : ["--glob=!**/.*"]),
@@ -237,7 +276,8 @@ const layer = Layer.effect(
             ),
           ),
           Effect.catchTag("Ripgrep.InvalidPatternError", (cause) => Effect.fail(failure(cause.message, cause))),
-        ),
+        )
+      },
       find: (input) =>
         run<Entry>({
           environment: input.environment,
@@ -265,11 +305,20 @@ const layer = Layer.effect(
           },
           onItem: input.onEntry,
         }).pipe(Effect.catchTag("Ripgrep.InvalidPatternError", (cause) => Effect.fail(failure(cause.message, cause)))),
-      grep: (input) =>
-        run({
+      grep: (input) => {
+        if (input.restricted?.environment.local && process.platform === "win32")
+          return windowsGrep(input, input.restricted, preview, MAX_SUBMATCHES).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof PatternError
+                ? new InvalidPatternError({ pattern: input.pattern, message: cause.message })
+                : failure("Unable to search the approved files.", cause),
+            ),
+          )
+        return run({
           ...input,
           args: [
             "--no-config",
+            ...(sandboxedWorkspace(input.restricted) ? ["--no-ignore-parent", "--no-ignore-global"] : []),
             "--json",
             "--hidden",
             "--no-messages",
@@ -279,7 +328,7 @@ const layer = Layer.effect(
             "--glob=!**/.git/**",
             "--",
             input.pattern,
-            input.file ?? ".",
+            input.restricted?.environment.local && input.file ? "-" : (input.file ?? "."),
           ],
           parse: (line) =>
             decodeJsonRecord(line).pipe(
@@ -291,13 +340,20 @@ const layer = Layer.effect(
                   Effect.map((match) => ({
                     ...match.data,
                     lines: { text: preview(match.data.lines, match.data.submatches[0]?.start) },
-                    path: { text: normalizePath(rawText(match.data.path)) },
+                    path: {
+                      text: input.restricted && input.file ? input.file : normalizePath(rawText(match.data.path)),
+                    },
                     submatches: match.data.submatches.slice(0, MAX_SUBMATCHES).map((submatch) => ({
                       ...submatch,
                       match: { text: rawText(submatch.match) },
                     })),
                   })),
                   Effect.mapError((cause) => failure("Invalid ripgrep match output", cause)),
+                  Effect.flatMap((match) =>
+                    input.readable
+                      ? Effect.map(input.readable(match.path.text), (allowed) => (allowed ? match : undefined))
+                      : Effect.succeed(match),
+                  ),
                 )
               }),
             ),
@@ -320,7 +376,8 @@ const layer = Layer.effect(
               }),
             ),
           ),
-        ),
+        )
+      },
     })
   }),
 )

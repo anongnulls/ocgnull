@@ -1,5 +1,28 @@
 import { describe, expect, test } from "bun:test"
 import { createMarkdownStream, renderBlocksToHtml, splitPendingMarker, type MarkdownBlock } from "../src/index"
+import { parseReference, type RefMap } from "../src/inline"
+
+describe("link reference line endings", () => {
+  test("consumes only trailing spaces and one line ending", () => {
+    const spaces = " ".repeat(8192)
+    const refs: RefMap = new Map()
+    const first = '[x]: /a "ok"' + spaces + "\n"
+    expect(parseReference(first + "next", refs)).toBe(first.length)
+    expect([...refs.values()][0]?.title).toBe("ok")
+    const last = "[y]: /b" + spaces
+    expect(parseReference(last, refs)).toBe(last.length)
+    expect(parseReference("[z]: /c" + spaces + "extra", refs)).toBe(0)
+    expect(parseReference("[z]: /c\t", refs)).toBe(0)
+    expect(refs.size).toBe(2)
+  })
+
+  test("keeps the destination when the next line is not a complete title", () => {
+    const refs: RefMap = new Map()
+    const first = "[x]: /a  \n"
+    expect(parseReference(first + ' "title"  extra', refs)).toBe(first.length)
+    expect([...refs.values()]).toEqual([{ href: "/a", raw: "[x]: /a" }])
+  })
+})
 
 describe("patchmark streaming parser", () => {
   test("preserves exact object references for settled blocks across streaming deltas", () => {

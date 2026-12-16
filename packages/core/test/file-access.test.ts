@@ -29,7 +29,7 @@ const invocation = {
 }
 const slash = (file: string) => file.replaceAll("\\", "/")
 
-function provide(requests: Permission.AssertInput[], denied?: string) {
+function provide(requests: Permission.AssertInput[], denied?: string, protectedFile?: string) {
   return Effect.provide(
     AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node]), [
       Location.node.replace(tempLocationLayer),
@@ -38,7 +38,7 @@ function provide(requests: Permission.AssertInput[], denied?: string) {
           assert: (input) =>
             Effect.gen(function* () {
               requests.push(input)
-              if (input.action === denied)
+              if (input.action === denied || (protectedFile && input.resources.includes(protectedFile)))
                 yield* new Permission.BlockedError({
                   rules: [],
                   permission: input.action,
@@ -109,6 +109,45 @@ describe("FileAccess.authorizeRead", () => {
       }).pipe(provide(requests, action))
     })
   }
+
+  it.live("enforces protected-file rules on both the requested and resolved read resources", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      if (process.platform === "win32") return
+      const access = yield* FileAccess.Service
+      const location = yield* Location.Service
+      yield* Effect.promise(async () => {
+        await fs.writeFile(path.join(location.directory, "protected.txt"), "fixture")
+        await fs.symlink("protected.txt", path.join(location.directory, "alias.txt"))
+        await fs.symlink("alias.txt", path.join(location.directory, "chain.txt"))
+      })
+      const error = yield* access.authorizeRead("chain.txt", invocation).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Permission.BlockedError)
+      expect(requests).toMatchObject([{ action: "read", resources: ["chain.txt", "protected.txt"] }])
+    }).pipe(provide(requests, undefined, "protected.txt"))
+  })
+
+  it.live("does not reuse a sibling's approval for an alias to an external directory", () => {
+    const requests: Permission.AssertInput[] = []
+    return Effect.gen(function* () {
+      if (process.platform === "win32") return
+      const access = yield* FileAccess.Service
+      const location = yield* Location.Service
+      const outside = yield* tmpdirScoped()
+      const file = path.join(outside.path, "private.txt")
+      yield* Effect.promise(async () => {
+        await fs.writeFile(file, "fixture")
+        await fs.symlink(file, path.join(location.directory, "alias.txt"))
+      })
+      const siblingOf = yield* access.authorizeRead("missing.txt", invocation)
+      const error = yield* access.authorizeRead("alias.txt", invocation, { siblingOf }).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Permission.BlockedError)
+      expect(requests).toMatchObject([
+        { action: "read", resources: ["missing.txt"] },
+        { action: "external_directory", resources: [path.join(outside.path, "*")] },
+      ])
+    }).pipe(provide(requests, "external_directory"))
+  })
 
   it.live("reuses a sibling's directory approval only for the supplied recovery call", () => {
     const requests: Permission.AssertInput[] = []

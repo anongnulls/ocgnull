@@ -11,6 +11,7 @@ import { ToolFailure } from "@opencode/ai/effect"
 import { Effect, Schema } from "effect"
 import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
+import { FileAccess } from "../../file-access.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileWrite } from "../../file-write.js"
 import { Permission } from "../../permission.js"
@@ -352,7 +353,7 @@ export const Plugin = {
                 // The hint shows file contents, so only when reading this file is already allowed.
                 const readable = yield* permission.allows({
                   action: "read",
-                  resources: [target.resource],
+                  resources: FileAccess.resources(target),
                   save: ["*"],
                   ...Permission.invocation(context),
                 })
@@ -375,7 +376,17 @@ export const Plugin = {
               }
               const result = yield* fileWrite.commit(target, replaced)
               const formatted =
-                result.formatted ?? (yield* FileMutation.readText(target.environment.files, target.absolute)).text
+                result.formatted ??
+                (yield* FileMutation.readText(target.environment.files, target.absolute).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new FileWrite.PostSaveError({
+                        resource: result.resource,
+                        operation: "reading the saved file",
+                        cause,
+                      }),
+                  ),
+                )).text
               const diff =
                 preview && result.resource === target.resource && formatted === replaced
                   ? preview
@@ -384,7 +395,13 @@ export const Plugin = {
                 output: `Edited ${result.resource} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
                 metadata: { files: [diff] },
               }
-            }).pipe(fileMutation.withLock([input.path]), Effect.mapError(toolFailure(`Unable to edit ${input.path}`)))
+            }).pipe(
+              fileMutation.withLock([input.path]),
+              Effect.catchTag("FileWrite.PostSaveError", (error) =>
+                Effect.fail(new ToolFailure({ message: error.message })),
+              ),
+              Effect.mapError(toolFailure(`Unable to edit ${input.path}`)),
+            )
           },
         }),
       )

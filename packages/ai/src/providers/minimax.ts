@@ -6,6 +6,7 @@ import { OpenAIChat } from "../protocols/openai-chat.js"
 import { OpenResponses } from "../protocols/open-responses.js"
 import { ProviderShared } from "../protocols/shared.js"
 import { Provider } from "../provider.js"
+import { Endpoint } from "../route/endpoint.js"
 import { Protocol } from "../route/protocol.js"
 import { HttpTransport } from "../route/transport/http.js"
 import type { LLMRequest } from "../schema/index.js"
@@ -71,7 +72,9 @@ export const minimax = ({ baseURL, ...settings }: Provider.Settings<MessagesOpti
         OpenResponses.api.with<ResponsesOptionsInput>({}),
       ],
       image: MiniMaxImages.api,
-      video: MiniMaxVideo.api.with({ baseURL: baseURL?.replace(/(\/v1)?\/*$/, "") ?? "https://api.minimax.io" }),
+      video: MiniMaxVideo.api.with({
+        baseURL: baseURL === undefined ? "https://api.minimax.io" : Endpoint.trimBaseUrl(baseURL).replace(/\/v1$/, ""),
+      }),
     },
   })(settings)
 

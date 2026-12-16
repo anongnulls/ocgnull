@@ -127,3 +127,10 @@ body`)
     expect(parsed.data).toEqual({})
   })
 })
+
+test("frontmatter accepts data formats only", () => {
+  for (const language of ["js", "javascript", "JavaScript"]) {
+    expect(ConfigMarkdown.parseOption(`---${language}\n{}\n---\nbody`)).toBeUndefined()
+  }
+  expect(ConfigMarkdown.parse("---json\n{}\n---\nbody").content).toBe("body")
+})

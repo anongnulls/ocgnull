@@ -8,10 +8,11 @@ use windows_sys::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+    EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, GetTokenInformation, IsValidAcl, IsValidSid,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -64,6 +65,13 @@ impl PrivateSecurity {
         {
             return Err(io::Error::last_os_error());
         }
+        // A null DACL would grant everyone full access.
+        if present == 0 || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid private PTY DACL",
+            ));
+        }
         // SAFETY: the live handle is opened with WRITE_DAC; dacl is valid above.
         let error = unsafe {
             SetSecurityInfo(
@@ -96,31 +104,48 @@ impl PrivateSecurity {
         {
             return Err(io::Error::last_os_error());
         }
-        if present == 0 || dacl.is_null() || control & SE_DACL_PROTECTED == 0 {
+        if present == 0
+            || dacl.is_null()
+            || control & SE_DACL_PROTECTED == 0
+            || unsafe { IsValidAcl(dacl) } == 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "unprotected PTY storage DACL",
             ));
         }
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: the validated DACL belongs to actual, which remains live.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut info).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         let mut ace = null_mut();
-        // SAFETY: dacl is non-null and belongs to the live actual descriptor.
-        if unsafe { (*dacl).AceCount } != 1 || unsafe { GetAce(dacl, 0, &mut ace) } == 0 {
+        // SAFETY: the validated DACL must contain exactly one entry at index 0.
+        if info.AceCount != 1 || unsafe { GetAce(dacl, 0, &mut ace) } == 0 || ace.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "PTY storage must grant only the current user",
             ));
         }
-        // ACCESS_ALLOWED_ACE_TYPE is zero. Other ACE layouts must not be cast.
-        // SAFETY: Windows returned an ACE from a validated security descriptor.
-        if unsafe { (*ace.cast::<ACE_HEADER>()).AceType } != 0 {
-            return Err(io::Error::new(
+        // SAFETY: AclBytesInUse includes the ACL header and its single ACE,
+        // excluding any trailing free space. Both belong to the live descriptor.
+        let len = (info.AclBytesInUse as usize).saturating_sub(size_of::<ACL>());
+        let bytes = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), len) };
+        let sid = allowed_ace_sid(bytes).ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "unexpected PTY storage ACE",
-            ));
-        }
-        // SAFETY: an ACCESS_ALLOWED_ACE has an inline SID beginning at SidStart.
-        let sid = unsafe { (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast() };
-        if !self.is_current_user(sid)? {
+            )
+        })?;
+        if !self.is_current_user(sid.as_ptr().cast_mut().cast())? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "PTY storage grants another principal",
@@ -165,8 +190,29 @@ impl PrivateSecurity {
         if unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { EqualSid(owner, sid) } != 0)
+        // SAFETY: both SIDs belong to live descriptors. The inline variant
+        // has also been checked against the enclosing ACE's byte count.
+        Ok(!owner.is_null()
+            && !sid.is_null()
+            && unsafe {
+                IsValidSid(owner) != 0 && IsValidSid(sid) != 0 && EqualSid(owner, sid) != 0
+            })
     }
+}
+
+/// Only an ACCESS_ALLOWED_ACE (type 0) has the inline SID layout we accept.
+/// Check the 8-byte SID prefix and all declared 32-bit subauthorities before
+/// handing its address to Windows, whose SID functions take no buffer length.
+fn allowed_ace_sid(ace: &[u8]) -> Option<&[u8]> {
+    let [0, _, low, high, ..] = *ace else {
+        return None;
+    };
+    if usize::from(u16::from_le_bytes([low, high])) != ace.len() {
+        return None;
+    }
+    let sid = ace.get(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)..)?;
+    let count = usize::from(*sid.get(1)?);
+    (sid.len() == 8 + count * 4).then_some(sid)
 }
 
 impl Drop for PrivateSecurity {
@@ -236,6 +282,21 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::{
         CREATE_NEW, CreateFileW, READ_CONTROL, WRITE_DAC,
     };
+
+    #[test]
+    fn only_accepts_complete_allow_aces() {
+        // ACCESS_ALLOWED_ACE for S-1-1-0.
+        let mut ace = [0, 0, 20, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert_eq!(allowed_ace_sid(&ace), Some(&ace[8..]));
+        for len in 0..ace.len() {
+            assert!(allowed_ace_sid(&ace[..len]).is_none());
+        }
+        ace[0] = 1;
+        assert!(allowed_ace_sid(&ace).is_none());
+        ace[0] = 0;
+        ace[9] = 2;
+        assert!(allowed_ace_sid(&ace).is_none());
+    }
 
     #[test]
     fn rejects_public_storage_acl_and_privatises_only_our_owned_file() {

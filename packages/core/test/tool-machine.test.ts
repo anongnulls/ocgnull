@@ -388,6 +388,29 @@ describe("MachineTools", () => {
     }),
   )
 
+  on.effect("a relay copy replaces the authorized dangling link without creating its referent", () =>
+    withTempDir((tmp) => {
+      const out = path.join(tmp.path, "out.bin")
+      return Effect.gen(function* () {
+        if (process.platform === "win32") return
+        yield* Effect.promise(() => fs.symlink("missing.bin", out))
+        const registry = yield* setup("machines")
+        const gpu = yield* paired(yield* Machines.Service, "gpu", makePeers())
+        yield* gpu.files.mkdir("/data")
+        yield* gpu.files.write("/data/source.bin", new TextEncoder().encode("copied"))
+        assertions.length = 0
+        yield* run(
+          registry,
+          `return await tools.machine.copy({ from: "gpu:/data/source.bin", to: ${JSON.stringify(out)} })`,
+        )
+        expect(approvals()).toContain("edit out.bin")
+        expect(yield* Effect.promise(() => fs.readdir(tmp.path))).toEqual(["out.bin"])
+        expect((yield* Effect.promise(() => fs.lstat(out))).isFile()).toBe(true)
+        expect(yield* Effect.promise(() => fs.readFile(out, "utf8"))).toBe("copied")
+      }).pipe(Effect.provide(makeGraph({ directory: tmp.path })))
+    }),
+  )
+
   on.effect("streams a machine file through this server in four-megabyte chunks and leaves no temporary file", () => {
     const work = path.join(filesystemRoot, "opencode-machine-chunks")
     const base = Environment.make(Environment.localID, Environment.makeMemoryDriver(), { local: true })

@@ -8,6 +8,7 @@ import { timelinePresets, type TimelineDetail } from "../../timeline/detail"
 import { terminalRunningDocument } from "../../lab/current-session-fixtures"
 import { SessionTimeline } from "../../timeline/session-timeline"
 import { StatusLane } from "../status-line"
+import { compareParentOrigin } from "./compare-page"
 import { NextSessionTimeline } from "./session-timeline"
 
 // One side of the compare page: the session as this build draws it, the New timeline when `activity` is set. Other
@@ -89,7 +90,9 @@ export const Renderer = {
     // A scroll this frame made to follow the other side is not reported back, so the two never chase each other.
     let following = 0
 
+    const parentOrigin = compareParentOrigin(import.meta.env.VITE_TIMELINE_COMPARE_PEER, location.origin, window.parent)
     const receive = (event: MessageEvent<Render | ScrollTo>) => {
+      if (event.source !== window.parent || event.origin !== parentOrigin) return
       if (event.data?.type === "timeline-compare:render") return setState("render", reconcile(event.data))
 
       if (event.data?.type !== "timeline-compare:scroll-to" || !scroller) return
@@ -117,13 +120,13 @@ export const Renderer = {
           anchor: anchor.dataset.messageId,
           offset: anchor.getBoundingClientRect().top - top,
         },
-        "*",
+        parentOrigin,
       )
     }
 
     onMount(() => {
       window.addEventListener("message", receive)
-      window.parent.postMessage({ type: "timeline-compare:ready" }, "*")
+      window.parent.postMessage({ type: "timeline-compare:ready" }, parentOrigin)
     })
     onCleanup(() => window.removeEventListener("message", receive))
 

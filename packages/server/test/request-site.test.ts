@@ -1,8 +1,10 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect, test } from "bun:test"
-import { Effect } from "effect"
-import { HttpServerRequest } from "effect/http"
+import { Effect, Option } from "effect"
+import { HttpServerRequest, HttpServerResponse } from "effect/http"
+import { ServerAuth } from "../src/auth"
+import { authorizedRequest } from "../src/middleware/authorization"
 import { RequestSite } from "../src/request-site"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -88,7 +90,7 @@ test("RequestSite rejects duplicate slashes, case/percent-encoding variants, and
     "sec-fetch-dest": "document",
   }
   const check = (url: string, headers: Record<string, string> = crossSiteNav) =>
-    RequestSite.rejected({ url, headers } as unknown as HttpServerRequest.HttpServerRequest)
+    RequestSite.rejected({ url, headers, method: "GET" } as unknown as HttpServerRequest.HttpServerRequest)
 
   expect(check("//api/experimental/machine/file/read")).toBe(true)
   expect(check("///api//path")).toBe(true)
@@ -104,4 +106,46 @@ test("RequestSite rejects duplicate slashes, case/percent-encoding variants, and
       { loopbackHostOnly: true },
     ),
   ).toBe(true)
+})
+
+test("checks origins before dispatch even without reliable Fetch Metadata", async () => {
+  const host = "service.example"
+  const base = `https://${host}`
+  const config = ServerAuth.Config.of({ username: "test", password: Option.some("fixture") })
+  const cookie = `${ServerAuth.sessionCookieName(host)}=${ServerAuth.issueSession(config)}`
+  let calls = 0
+  const app = RequestSite.middleware({ loopbackHostOnly: false })(
+    Effect.sync(() => {
+      calls++
+      return HttpServerResponse.empty({ status: 204 })
+    }),
+  )
+  const request = (headers: Record<string, string>, method = "POST") =>
+    HttpServerRequest.fromWeb(
+      new Request(`${base}/api/location/reload`, { method, headers: { host, cookie, ...headers } }),
+    )
+  const dispatch = (input: HttpServerRequest.HttpServerRequest) =>
+    Effect.runPromise(app.pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, input), Effect.scoped))
+
+  for (const metadata of [undefined, "unknown", "none", "same-origin"]) {
+    const input = request({
+      origin: "https://other.example",
+      ...(metadata === undefined ? {} : { "sec-fetch-site": metadata }),
+    })
+    expect((await dispatch(input)).status).toBe(403)
+  }
+  for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+    const input = request({}, method)
+    expect((await dispatch(input)).status).toBe(403)
+    expect(await Effect.runPromise(authorizedRequest(input, config))).toBe(false)
+  }
+  expect((await dispatch(request({ origin: "null" }))).status).toBe(403)
+  const wrongScheme = request({ origin: "http://service.example" })
+  expect((await dispatch(wrongScheme)).status).toBe(403)
+  expect(await Effect.runPromise(authorizedRequest(wrongScheme, config))).toBe(false)
+  expect(calls).toBe(0)
+  const trusted = request({ origin: base })
+  expect(await Effect.runPromise(authorizedRequest(trusted, config))).toBe(true)
+  expect((await dispatch(trusted)).status).toBe(204)
+  expect(calls).toBe(1)
 })

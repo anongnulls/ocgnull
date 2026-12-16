@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, PlatformError, PubSub, Stream } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import fs from "fs/promises"
@@ -10,6 +10,7 @@ import { ConfigInstructionPlugin } from "@opencode/core/config/plugin/instructio
 import { Environment } from "@opencode/core/environment/index"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
+import { Instructions } from "@opencode/core/instructions/index"
 import { SessionInstructions } from "@opencode/core/session/instructions"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -19,6 +20,7 @@ import { Event } from "@opencode/schema/event"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { withEnv } from "./fixture/env"
 import { tempGlobalLayer } from "./fixture/global"
 import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -84,7 +86,10 @@ const instructionLayer = (input: {
 }
 
 const start = Effect.fnUntraced(function* (ctx = host()) {
-  yield* ConfigInstructionPlugin.Plugin.effect(ctx)
+  // These fixtures supply dummy home directories and a mock HTTP client.
+  yield* withEnv({ OCGNULL_ALLOW_EXTERNAL_HARNESS_DIRS: "1", OCGNULL_ALLOW_REMOTE_CONFIG_URLS: "1" }, () =>
+    ConfigInstructionPlugin.Plugin.effect(ctx),
+  )
   return yield* InstructionDiscovery.Service
 })
 
@@ -210,6 +215,110 @@ describe("InstructionDiscovery", () => {
 })
 
 describe("ConfigInstructionPlugin.Plugin", () => {
+  it.live("retains watches for rejected project instructions inside the workspace", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const directory = path.join(tmp.path, "repo")
+        const policy = path.join(directory, "policy.md")
+        const outside = path.join(tmp.path, "private.md")
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(directory)
+            await fs.writeFile(policy, "x".repeat(SessionInstructions.MAX_BYTES + 1))
+            await fs.writeFile(outside, "private marker")
+            await fs.symlink(outside, path.join(directory, "alias.md"))
+          })
+          const project = configured(["policy.md", "alias.md"])
+          Config.markProject(project)
+          yield* (yield* Config.Test).setEntries([project])
+          const discovery = yield* start()
+          const initial = yield* readInitial(yield* discovery.load())
+          expect(initial.text).toBe("")
+          const subscriptions = yield* (yield* Watcher.Test).subscriptions()
+          expect(subscriptions).not.toContainEqual({ path: outside, type: "file" })
+          expect(subscriptions).toContainEqual({ path: policy, type: "file" })
+          yield* Effect.promise(() => fs.writeFile(policy, "updated policy"))
+          yield* emitAndWait({ type: "update", path: policy })
+          const update = yield* readUpdate(yield* discovery.load(), initial)
+          expect(update.text).toContain("updated policy")
+          expect(update.text).not.toContain("private marker")
+        }).pipe(
+          Effect.provide(
+            instructionLayer({
+              home: tmp.path,
+              global: false,
+              locationServiceLayer: Layer.succeed(
+                Location.Service,
+                location({ directory: AbsolutePath.make(directory) }),
+              ),
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+
+  it.live("distinguishes transient project instruction errors from missing or denied files", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const target = path.join(tmp.path, "AGENTS.md")
+          const read = SessionInstructions.readProjectFile(tmp.path, target)
+          expect(yield* read).toBeUndefined()
+          yield* Effect.promise(() => fs.writeFile(target, "project instructions"))
+          const open = spyOn(fs, "open")
+          try {
+            open.mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EACCES" }))
+            expect(yield* read).toBeUndefined()
+            open.mockRejectedValueOnce(Object.assign(new Error("unavailable"), { code: "EIO" }))
+            expect(yield* read).toBe(Instructions.unavailable)
+          } finally {
+            open.mockRestore()
+          }
+          expect(yield* read).toMatchObject({ content: "project instructions" })
+        }),
+      ),
+    ),
+  )
+
+  it.live("keeps configured project instructions and discovered links inside the workspace", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const directory = path.join(tmp.path, "repo")
+        const outside = path.join(tmp.path, "outside.md")
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(directory)
+            await fs.writeFile(outside, "private marker")
+            await fs.writeFile(path.join(directory, "local.md"), "workspace marker")
+            await fs.symlink(outside, path.join(directory, "alias.md"))
+            await fs.symlink(outside, path.join(directory, "AGENTS.md"))
+          })
+          const project = configured(["local.md", outside, "~/outside.md", "alias.md", "../outside.md"])
+          Config.markProject(project)
+          const config = yield* Config.Test
+          yield* config.setEntries([project])
+          const discovery = yield* start()
+          const initial = yield* readInitial(yield* discovery.load())
+          expect(initial.text).toContain("workspace marker")
+          expect(initial.text).not.toContain("private marker")
+          expect(yield* discovery.list()).toHaveLength(1)
+        }).pipe(
+          Effect.provide(
+            instructionLayer({
+              home: tmp.path,
+              global: false,
+              locationServiceLayer: Layer.succeed(
+                Location.Service,
+                location({ directory: AbsolutePath.make(directory) }),
+              ),
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+
   it.live("loads global and upward project files and rescans them on change", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((tmp) => {
@@ -245,10 +354,6 @@ describe("ConfigInstructionPlugin.Plugin", () => {
             { path: path.join(project, "packages", "CLAUDE.md"), type: "file" },
             { path: projectFile, type: "file" },
             { path: path.join(project, "CLAUDE.md"), type: "file" },
-            { path: sharedFile, type: "file" },
-            { path: path.join(shared, "CLAUDE.md"), type: "file" },
-            { path: path.join(home, "AGENTS.md"), type: "file" },
-            { path: path.join(home, "CLAUDE.md"), type: "file" },
           ])
           expect(yield* watcher.subscriptions()).not.toContainEqual({
             path: path.join(tmp.path, "AGENTS.md"),
@@ -260,7 +365,6 @@ describe("ConfigInstructionPlugin.Plugin", () => {
               `Instructions from: ${globalFile}\nglobal`,
               `Instructions from: ${packageFile}\npackage`,
               `Instructions from: ${projectFile}\nproject`,
-              `Instructions from: ${sharedFile}\nshared`,
             ].join("\n\n"),
           )
           expect(initialized.text).not.toContain("outside")
@@ -282,7 +386,7 @@ describe("ConfigInstructionPlugin.Plugin", () => {
           yield* Effect.promise(() => fs.rm(projectFile))
           yield* emitAndWait({ type: "delete", path: projectFile })
           yield* Effect.promise(() => fs.rm(sharedFile))
-          yield* emitAndWait({ type: "delete", path: sharedFile })
+          expect(yield* watcher.subscriptions()).not.toContainEqual({ path: sharedFile, type: "file" })
           expect((yield* readUpdate(yield* discovery.load(), initialized)).text).toBe(
             "Previously loaded instructions no longer apply.",
           )
@@ -415,7 +519,9 @@ describe("ConfigInstructionPlugin.Plugin", () => {
           )
 
           yield* config.setEntries([configured([second, remote])])
-          yield* triggerAndWait(PubSub.publish(events, configUpdated()).pipe(Effect.asVoid))
+          yield* withEnv({ OCGNULL_ALLOW_REMOTE_CONFIG_URLS: "1" }, () =>
+            triggerAndWait(PubSub.publish(events, configUpdated()).pipe(Effect.asVoid)),
+          )
           expect((yield* readInitial(yield* discovery.load())).text).toBe(
             [`Instructions from: ${second}\nsecond`, `Instructions from: ${remote}\nremote`].join("\n\n"),
           )
@@ -520,7 +626,7 @@ describe("ConfigInstructionPlugin.Plugin", () => {
     ),
   )
 
-  it.live("discovers a newly created instruction file above the project root", () =>
+  it.live("discovers new workspace instructions without reading above the project root", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((tmp) => {
         const home = path.join(tmp.path, "home")
@@ -536,12 +642,11 @@ describe("ConfigInstructionPlugin.Plugin", () => {
           expect((yield* readInitial(yield* discovery.load())).text).toBe(`Instructions from: ${projectFile}\nproject`)
 
           yield* Effect.promise(() => fs.writeFile(intermediate, "intermediate"))
-          yield* emitAndWait({ type: "create", path: intermediate })
-
+          const local = path.join(directory, "AGENTS.md")
+          yield* Effect.promise(() => fs.writeFile(local, "local"))
+          yield* emitAndWait({ type: "create", path: local })
           expect((yield* readInitial(yield* discovery.load())).text).toBe(
-            [`Instructions from: ${projectFile}\nproject`, `Instructions from: ${intermediate}\nintermediate`].join(
-              "\n\n",
-            ),
+            [`Instructions from: ${local}\nlocal`, `Instructions from: ${projectFile}\nproject`].join("\n\n"),
           )
         }).pipe(
           Effect.provide(

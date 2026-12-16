@@ -172,7 +172,9 @@ export const Plugin = {
                 const worktrees = target.externalDirectory
                   ? yield* ctx.worktree.list({ projectID: ctx.location.project.id })
                   : []
-                if (!worktrees.some((worktree) => FSUtil.contains(worktree.directory, directory)))
+                if (!worktrees.some((worktree) =>
+                  FSUtil.contains(worktree.directory, directory) && FSUtil.contains(worktree.directory, FileAccess.canonical(target)),
+                ))
                   yield* access.authorizeExternal([target], context)
                 yield* ctx.session.move({
                   sessionID,
@@ -224,7 +226,7 @@ export const Plugin = {
                 const target = yield* access.resolve({ path: input.directory, kind: "directory" })
                 yield* permission.assert({
                   action: "edit",
-                  resources: [target.resource],
+                  resources: FileAccess.resources(target),
                   save: [FileAccess.always(target)],
                   ...Permission.invocation(context),
                 })

@@ -1,7 +1,7 @@
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect, test } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Stream } from "effect"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Environment } from "@opencode/core/environment/index"
 import { Location } from "@opencode/core/location"
@@ -118,7 +118,7 @@ describe("FileAccess.resolve", () => {
     ),
   )
 
-  it.live("resolves a prospective target below an external symlink lexically", () =>
+  it.live("authorizes the resolved parent of a prospective target through a symlink", () =>
     withTempDir(({ path: directory }) =>
       Effect.gen(function* () {
         if (process.platform === "win32") return
@@ -130,7 +130,46 @@ describe("FileAccess.resolve", () => {
           absolute: path.join(directory, "escape", "new.txt"),
           resource: "escape/new.txt",
         })
-        expect(target.externalDirectory).toBeUndefined()
+        expect(target.externalDirectory?.directory).toBe(AbsolutePath.make(outside.path))
+        expect(FileAccess.resources(target)).toEqual(["escape/new.txt", path.join(outside.path, "new.txt")])
+      }).pipe(provide(directory)),
+    ),
+  )
+
+  it.live("refuses a swapped parent before reading, truncating or creating files", () =>
+    withTempDir(({ path: directory }) =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        const outside = yield* tmpdirScoped()
+        const parent = path.join(directory, "src")
+        const other = path.join(outside.path, "file.txt")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(parent)
+          await fs.writeFile(path.join(parent, "file.txt"), "local")
+          await fs.writeFile(other, "external")
+        })
+        const access = yield* FileAccess.Service
+        const existing = yield* access.resolve({ path: "src/file.txt" })
+        const missing = yield* access.resolve({ path: "src/sub/new.txt" })
+        yield* Effect.promise(async () => {
+          await fs.rename(parent, parent + "-old")
+          await fs.symlink(outside.path, parent)
+        })
+        const bytes = new TextEncoder().encode("changed")
+        expect(yield* Effect.isFailure(existing.environment.files.stat(existing.absolute))).toBe(true)
+        expect(
+          yield* Effect.isFailure(existing.environment.files.read(existing.absolute, { offset: 0, length: 0 })),
+        ).toBe(true)
+        expect(yield* Effect.isFailure(existing.environment.files.read(existing.absolute))).toBe(true)
+        expect(yield* Effect.isFailure(existing.environment.files.write(existing.absolute, bytes))).toBe(true)
+        expect(yield* Effect.isFailure(missing.environment.files.write(missing.absolute, bytes))).toBe(true)
+        expect(yield* Effect.isFailure(existing.environment.files.append(existing.absolute, bytes))).toBe(true)
+        expect(
+          yield* Effect.isFailure(existing.environment.files.writeStream!(existing.absolute, Stream.make(bytes))),
+        ).toBe(true)
+        expect(yield* Effect.isFailure(existing.environment.files.remove(existing.absolute))).toBe(true)
+        expect(yield* Effect.promise(() => fs.readFile(other, "utf8"))).toBe("external")
+        expect(yield* Effect.promise(() => fs.readdir(outside.path))).toEqual(["file.txt"])
       }).pipe(provide(directory)),
     ),
   )

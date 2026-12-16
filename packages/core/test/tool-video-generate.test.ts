@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import type { Media } from "@opencode/ai/effect"
@@ -6,6 +6,7 @@ import { BlobStore } from "@opencode/core/blob-store"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Environment } from "@opencode/core/environment/index"
+import { FileAccess } from "@opencode/core/file-access"
 import { Generate } from "@opencode/core/generate"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
@@ -17,15 +18,17 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
 import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Tool } from "@opencode/core/tool"
 import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { ClassifyTool } from "@opencode/core/tool/plugin/classify"
 import { VideoGenerateTool } from "@opencode/core/tool/plugin/video-generate"
+import { VideoGeneration } from "@opencode/core/video-generation"
 import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
-import type { DecisionRequest } from "@opencode/schema/generate"
-import { Effect, Layer, Schedule, Stream } from "effect"
+import { type DecisionRequest, VideoID } from "@opencode/schema/generate"
+import { Deferred, Effect, Layer, Schedule, Stream } from "effect"
 import { makeWorker } from "./fixture/machine-worker"
 import { advance } from "./lib/clock"
 import { testEffect } from "./lib/effect"
@@ -42,6 +45,7 @@ const fixture = {
   reads: [] as { model: Model.Ref; id: string }[],
   assertions: [] as Permission.AssertInput[],
   denyAction: undefined as string | undefined,
+  readOutcome: undefined as "decline" | "interrupt" | "defect" | undefined,
   denyResource: undefined as RegExp | undefined,
   /** How many videos a finished job returns. */
   videos: 1,
@@ -58,6 +62,11 @@ const it = testEffect(
           : Effect.void,
       assert: (input) => {
         fixture.assertions.push(input)
+        if (input.action === "read") {
+          if (fixture.readOutcome === "decline") return Effect.die(new Permission.DeclinedError())
+          if (fixture.readOutcome === "interrupt") return Effect.interrupt
+          if (fixture.readOutcome === "defect") return Effect.die(new Error("Unexpected read defect"))
+        }
         return fixture.denyAction === input.action ||
           (fixture.denyResource && input.resources.some((r) => fixture.denyResource?.test(r)))
           ? Effect.fail(
@@ -130,6 +139,7 @@ const setup = (providerID = "test") =>
     fixture.reads.length = 0
     fixture.assertions.length = 0
     fixture.denyAction = undefined
+    fixture.readOutcome = undefined
     fixture.denyResource = undefined
     fixture.videos = 1
     const plugins = yield* Plugin.Service
@@ -342,6 +352,76 @@ describe("generate_video", () => {
       }),
   )
 
+  it.effect("rejects a dangling primary output before submission and accepts usable local paths", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return
+      yield* videoModel("test", "director")
+      const { run, notice, directory } = yield* setup()
+      const primary = path.join(directory, "take.mp4")
+      const alias = path.join(directory, "take-1.mp4")
+      const body = path.join(directory, "body.mp4")
+      yield* Effect.promise(() => fs.symlink("body.mp4", alias))
+
+      const rejected = yield* run({ prompt: "dangling", path: "take-1.mp4" })
+      expect(rejected.status).toBe("error")
+      expect(rejected.error?.message).toContain("Use a direct file path")
+      expect(fixture.starts).toEqual([])
+      expect(yield* (yield* Job.Service).pendingBackground).toEqual([])
+      expect(yield* Effect.promise(() => fs.readlink(alias))).toBe("body.mp4")
+      expect(yield* Effect.promise(() => Bun.file(body).exists())).toBe(false)
+
+      // An unused numbered destination must not prevent a single-video export.
+      const direct = yield* run({ prompt: "direct", path: "take.mp4" })
+      expect(yield* notice(direct)).toContain(`Saved video: ${primary}`)
+      expect((yield* (yield* Environment.Service).files.read(primary)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+      expect(yield* Effect.promise(() => Bun.file(body).exists())).toBe(false)
+
+      // An existing regular referent can still be approved for an overwrite.
+      yield* Effect.promise(() => fs.writeFile(body, "original"))
+      const linked = yield* run({ prompt: "linked", path: "take-1.mp4" })
+      expect(yield* notice(linked)).toContain(`Saved video: ${alias}`)
+      expect((yield* (yield* Environment.Service).files.read(body)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+      expect(yield* Effect.promise(() => fs.readlink(alias))).toBe("body.mp4")
+      expect(fixture.starts.map((request) => request.prompt)).toEqual(["direct", "linked"])
+    }),
+  )
+
+  it.effect("rejects a regular file in the output directory chain before submitting a video", () =>
+    Effect.gen(function* () {
+      yield* videoModel("test", "director")
+      const { run, notice, directory } = yield* setup()
+      const folder = path.join(directory, "folder")
+      const blocker = path.join(folder, "file")
+      yield* Effect.promise(() => fs.mkdir(folder))
+      yield* Effect.promise(() => fs.writeFile(blocker, "keep"))
+      const blocked = ["folder/file/out.mp4", "folder/file/new/deeper/out.mp4"]
+      const valid = ["new/nested/out.mp4"]
+      if (process.platform !== "win32") {
+        yield* Effect.promise(() => fs.symlink(folder, path.join(directory, "alias")))
+        yield* Effect.promise(() => fs.symlink(blocker, path.join(directory, "file-alias")))
+        blocked.push("alias/file/child/out.mp4", "file-alias/out.mp4")
+        valid.push("alias/new/nested/out.mp4")
+      }
+      for (const file of blocked) {
+        const result = yield* run({ prompt: "blocked", path: file })
+        expect(result.status).toBe("error")
+        if (file.startsWith("folder/")) expect(result.error?.message).toContain("A file blocks the output directory")
+      }
+      expect(fixture.starts).toEqual([])
+      expect(fixture.assertions.some((item) => item.action === "edit")).toBe(false)
+      expect(yield* (yield* Job.Service).pendingBackground).toEqual([])
+      expect(yield* Effect.promise(() => fs.readFile(blocker, "utf8"))).toBe("keep")
+
+      for (const file of valid) {
+        const output = path.join(directory, file)
+        const result = yield* run({ prompt: "new", path: file })
+        expect(yield* notice(result)).toContain(`Saved video: ${output}`)
+        expect(new Uint8Array(yield* Effect.promise(() => fs.readFile(output)))).toEqual(Uint8Array.of(...MP4, 0))
+      }
+      expect(fixture.starts).toHaveLength(valid.length)
+    }),
+  )
+
   it.effect("enforces edit deny and overwrite checks on derived -1 outputs and blocks workspace-root escapes", () =>
     Effect.gen(function* () {
       yield* videoModel("test", "director")
@@ -358,8 +438,14 @@ describe("generate_video", () => {
         ["external_directory", [path.join(path.dirname(directory), "*").replaceAll("\\", "/")]],
       ])
 
-      // An edit deny rule matching *-1* rejects the derived output before writing it.
       fixture.denyAction = undefined
+      yield* Effect.promise(() => fs.mkdir(path.join(directory, "folder")))
+      const folder = yield* run({ prompt: "directory", path: "folder" })
+      expect(folder.status).toBe("error")
+      expect(folder.error?.message).toContain("must be a regular file")
+      expect(fixture.starts).toEqual([])
+
+      // An edit deny rule matching *-1* rejects the derived output before writing it.
       fixture.denyResource = /-1\.mp4$/
       const denied = yield* run({ prompt: "two takes", path: "take.mp4" })
       expect(yield* notice(denied)).toContain("Permission denied: edit")
@@ -374,6 +460,345 @@ describe("generate_video", () => {
         ["take.mp4"],
         ["take-1.mp4"],
       ])
+    }),
+  )
+
+  it.effect("keeps recovered video blobs without overwriting unverified output files", () =>
+    Effect.gen(function* () {
+      const { directory, session, notice } = yield* setup()
+      const environment = yield* Environment.Service
+      const blobs = yield* BlobStore.Service
+      const videos = yield* VideoGeneration.Service
+      const blob = yield* blobs.write(Stream.make(MP4))
+      const authorization = {
+        access: yield* FileAccess.Service,
+        permission: yield* Permission.Service,
+        context: { ...toolIdentity, sessionID: session.id, id: Tool.CallID.make("call_recovered") },
+        base: { absolute: directory, environment: { id: environment.id } },
+        authorizedExternal: new Set<string>(),
+      }
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      let stored: string | undefined
+      const resume = Effect.fnUntraced(function* (name: string, explicit = true) {
+        const videoID = VideoID.create()
+        yield* VideoGenerateTool.track({
+          jobs,
+          sessions: {
+            synthetic: (input) =>
+              Effect.gen(function* () {
+                stored = (yield* jobs.pendingBackground).find((row) => row.id === videoID)?.error
+                return yield* sessions.synthetic(input)
+              }),
+          },
+          videos: { ...videos, wait: (id) => Effect.succeed({ id, status: "completed", blobs: [blob, blob] }) },
+          blobs,
+          environment,
+          scope: yield* Effect.scope,
+          notificationID: SessionMessage.ID.create(),
+          sessionID: session.id,
+          videoID,
+          path: path.join(directory, name),
+          authorization: explicit ? authorization : undefined,
+        })
+        return yield* notice({ metadata: { jobID: videoID } })
+      })
+
+      const first = path.join(directory, "first.mp4")
+      yield* Effect.promise(() => fs.writeFile(first, "replacement"))
+      const refused = yield* resume("first.mp4")
+      expect(refused).toContain("Refusing to overwrite")
+      expect(refused).toContain(`Saved video: ${path.join(directory, "first-1.mp4")}`)
+      expect((yield* environment.files.read(path.join(directory, "first-1.mp4"))).bytes).toEqual(MP4)
+      expect(yield* resume("first.mp4", false)).toContain("Refusing to overwrite")
+      // Permission.assert surfaces rejection without feedback as a defect.
+      // It applies to this copy only. Interruption and unexpected defects still stop the batch.
+      for (const outcome of ["decline", "interrupt", "defect"] as const) {
+        const name = outcome + ".mp4"
+        const existing = path.join(directory, name)
+        const next = path.join(directory, outcome + "-1.mp4")
+        yield* environment.files.write(existing, MP4)
+        fixture.readOutcome = outcome
+        const result = yield* resume(name)
+        expect((yield* environment.files.read(existing)).bytes).toEqual(MP4)
+        if (outcome === "decline") {
+          expect(stored).toContain(`${existing}: Permission declined`)
+          expect(stored).toContain(`Saved video: ${next}`)
+          expect(result).toContain(stored!)
+          expect((yield* environment.files.read(next)).bytes).toEqual(MP4)
+        } else {
+          expect(result).toContain(outcome === "interrupt" ? 'state="cancelled"' : "Unexpected read defect")
+          expect(yield* Effect.promise(() => Bun.file(next).exists())).toBe(false)
+        }
+      }
+      fixture.readOutcome = undefined
+      const sibling = path.join(directory, "second-1.mp4")
+      yield* Effect.promise(() => fs.writeFile(sibling, "unrelated"))
+      const partial = yield* resume("second.mp4")
+      expect(partial).toContain("Refusing to overwrite")
+      expect(stored).toContain(`Saved video: ${path.join(directory, "second.mp4")}`)
+      expect(partial).toContain(stored!)
+      expect((yield* environment.files.read(path.join(directory, "second.mp4"))).bytes).toEqual(MP4)
+      expect(yield* Effect.promise(() => fs.readFile(sibling, "utf8"))).toBe("unrelated")
+      if (process.platform !== "win32") {
+        yield* Effect.promise(() => fs.symlink(first, path.join(directory, "alias.mp4")))
+        expect(yield* resume("alias.mp4")).toContain("Refusing to overwrite")
+        const folder = path.join(directory, "folder")
+        yield* Effect.promise(() => fs.mkdir(folder))
+        yield* Effect.promise(() => fs.symlink(folder, path.join(directory, "redirect")))
+        const redirected = path.join("redirect", "new.mp4")
+        expect(yield* resume(redirected, false)).toContain("Refusing to redirect")
+        fixture.denyAction = "edit"
+        expect(yield* resume(redirected)).toContain("Permission denied: edit")
+        expect(yield* Effect.promise(() => fs.readdir(folder))).toEqual([])
+        fixture.denyAction = undefined
+      }
+      expect(yield* Effect.promise(() => fs.readFile(first, "utf8"))).toBe("replacement")
+      expect(yield* blobs.get(blob.id)).toEqual(blob)
+      const primary = path.join(directory, "new.mp4")
+      const numbered = path.join(directory, "new-1.mp4")
+      expect(yield* resume("new.mp4")).toContain(`Saved 2 videos: ${primary}, ${numbered}`)
+      expect((yield* environment.files.read(primary)).bytes).toEqual(MP4)
+      expect((yield* environment.files.read(numbered)).bytes).toEqual(MP4)
+      // A restart between copies must not rewrite a completed primary output.
+      const prior = yield* Effect.promise(() => fs.stat(primary, { bigint: true }))
+      yield* Effect.promise(() => fs.unlink(numbered))
+      expect(yield* resume("new.mp4")).toContain("Saved 2 videos")
+      expect((yield* Effect.promise(() => fs.stat(primary, { bigint: true }))).ctimeNs).toBe(prior.ctimeNs)
+      expect((yield* environment.files.read(numbered)).bytes).toEqual(MP4)
+      // Neither a prefix nor same-length unrelated content proves this is our file.
+      for (const other of [MP4.slice(0, 3), new Uint8Array(MP4.length)]) {
+        yield* environment.files.write(primary, other)
+        expect(yield* resume("new.mp4")).toContain("Refusing to overwrite")
+        expect((yield* environment.files.read(primary)).bytes).toEqual(other)
+      }
+    }),
+  )
+
+  for (const failure of ["cleanup", "verification", "both"] as const) {
+    it.effect(`reports committed video bytes after a failure in ${failure}`, () =>
+      Effect.gen(function* () {
+        // The Linux driver unlinks the staged file through the pinned directory.
+        if (process.platform !== "linux") return
+        yield* videoModel("test", "director")
+        const { directory, run, notice } = yield* setup()
+        const file = path.join(directory, "published.mp4")
+        const unlink = fs.unlink
+        const stat = spyOn(fs, "stat")
+        const denied = Object.assign(new Error("Traversal denied"), { code: "EACCES" })
+        const cleanup = spyOn(fs, "unlink").mockImplementation(async (name) => {
+          if (typeof name !== "string" || !path.basename(name).startsWith(".opencode-copy-")) return unlink(name)
+          // Simulate traversal access being revoked after publication.
+          if (failure !== "cleanup") stat.mockRejectedValueOnce(denied)
+          if (failure !== "verification") throw denied
+          return unlink(name)
+        })
+        try {
+          const result = yield* notice(yield* run({ prompt: "a launch", path: "published.mp4" }))
+          expect(result).toContain('state="completed"')
+          expect(result).toContain(`Saved video: ${file}`)
+          if (failure !== "cleanup") {
+            expect(result).toContain(`Published ${file}, but could not verify it afterward.`)
+            expect(result).toContain("Inspect the destination before retrying.")
+          } else expect(result).not.toContain("could not verify")
+          const stage = (yield* Effect.promise(() => fs.readdir(directory))).find((name) =>
+            name.startsWith(".opencode-copy-"),
+          )
+          if (failure !== "verification") {
+            expect(stage).toBeDefined()
+            expect(result).toContain(`Could not safely remove the temporary file at ${path.join(directory, stage!)}`)
+          } else {
+            expect(stage).toBeUndefined()
+            expect(result).not.toContain(".opencode-copy-")
+          }
+          expect((yield* (yield* Environment.Service).files.read(file)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+        } finally {
+          cleanup.mockRestore()
+          stat.mockRestore()
+        }
+      }),
+    )
+  }
+
+  it.effect("rechecks a recovered symlink's referent after reading the approved descriptor", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return
+      const { directory, session, notice } = yield* setup()
+      const environment = yield* Environment.Service
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const blobs = yield* BlobStore.Service
+      const videos = yield* VideoGeneration.Service
+      const blob = yield* blobs.write(Stream.make(MP4))
+      const access = yield* FileAccess.Service
+      const permission = yield* Permission.Service
+      for (const change of ["none", "replace", "edit"] as const) {
+        const file = path.join(directory, change + ".mp4")
+        const body = file + ".body"
+        yield* Effect.promise(() => fs.writeFile(body, "original"))
+        yield* Effect.promise(() => fs.symlink(body, file))
+        const target = yield* access.resolve({ path: file, kind: "file" })
+        let overwrites: readonly string[] | undefined
+        const copy = Effect.fnUntraced(function* (initial: boolean) {
+          const videoID = VideoID.create()
+          yield* VideoGenerateTool.track({
+            jobs,
+            sessions: {
+              synthetic: (input) =>
+                Effect.gen(function* () {
+                  const recovery = (yield* jobs.pendingBackground).find((row) => row.id === videoID)?.recovery
+                  if (recovery?.kind === "video") overwrites = recovery.overwrites
+                  return yield* sessions.synthetic(input)
+                }),
+            },
+            videos: { ...videos, wait: (id) => Effect.succeed({ id, status: "completed", blobs: [blob] }) },
+            blobs,
+            environment,
+            scope: yield* Effect.scope,
+            notificationID: SessionMessage.ID.create(),
+            sessionID: session.id,
+            videoID,
+            path: file,
+            overwrites,
+            authorization: {
+              ...(initial ? { target } : {}),
+              access,
+              permission,
+              context: { ...toolIdentity, sessionID: session.id, id: Tool.CallID.make("call_alias") },
+              base: { absolute: directory, environment: { id: environment.id } },
+              authorizedExternal: new Set<string>(),
+            },
+          })
+          return yield* notice({ metadata: { jobID: videoID } })
+        })
+        expect(yield* copy(true)).toContain(`Saved video: ${file}`)
+        expect(overwrites).toHaveLength(1)
+        const stream = environment.files.stream!
+        const replacement = new Uint8Array(MP4.length)
+        const spy = spyOn(environment.files, "stream").mockImplementation((name, options) =>
+          stream(name, options).pipe(
+            Stream.tap(() =>
+              Effect.promise(async () => {
+                if (name !== file || change === "none") return
+                if (change === "replace") await fs.rename(body, body + ".old")
+                await fs.writeFile(body, replacement)
+              }),
+            ),
+          ),
+        )
+        try {
+          const result = yield* copy(false)
+          if (change === "none") expect(result).toContain(`Saved video: ${file}`)
+          else {
+            expect(result).toContain('state="error"')
+            expect(result).toContain("Could not verify the video file after reading it")
+            expect(result).not.toContain(`Saved video: ${file}`)
+            expect((yield* environment.files.read(file)).bytes).toEqual(replacement)
+          }
+        } finally {
+          spy.mockRestore()
+        }
+      }
+    }),
+  )
+
+  it.effect("restarts interrupted video copies only on their approved files", () =>
+    Effect.gen(function* () {
+      const { directory, session, notice } = yield* setup()
+      const environment = yield* Environment.Service
+      const blobs = yield* BlobStore.Service
+      const videos = yield* VideoGeneration.Service
+      const blob = yield* blobs.write(Stream.make(MP4))
+      const authorization = {
+        access: yield* FileAccess.Service,
+        permission: yield* Permission.Service,
+        context: { ...toolIdentity, sessionID: session.id, id: Tool.CallID.make("call_interrupted") },
+        base: { absolute: directory, environment: { id: environment.id } },
+        authorizedExternal: new Set<string>(),
+      }
+      for (const state of ["new", "empty", "partial", "successor", "changed", "readDenied", "denied"] as const) {
+        const file = path.join(directory, state + ".mp4")
+        if (state !== "new") yield* Effect.promise(() => fs.writeFile(file, "old"))
+        const target = yield* authorization.access.resolve({ path: file, kind: "file" })
+        const videoID = VideoID.create()
+        const input = {
+          sessions: yield* Session.Service,
+          videos: {
+            ...videos,
+            wait: (id: VideoID) => Effect.succeed({ id, status: "completed" as const, blobs: [blob] }),
+          },
+          environment,
+          notificationID: SessionMessage.ID.create(),
+          sessionID: session.id,
+          videoID,
+          path: file,
+        }
+        const prefix = MP4.slice(0, state === "empty" ? 0 : 4)
+        const recovery = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const jobs = yield* Job.make
+            const copying = yield* Deferred.make<void>()
+            const paused = Stream.make(prefix).pipe(
+              Stream.concat(Stream.fromEffect(Deferred.succeed(copying, undefined).pipe(Effect.andThen(Effect.never)))),
+            )
+            yield* VideoGenerateTool.track({
+              ...input,
+              jobs,
+              blobs: { ...blobs, content: () => Effect.succeed(paused) },
+              scope: yield* Effect.scope,
+              authorization: { ...authorization, target },
+            })
+            yield* Deferred.await(copying)
+            const row = (yield* jobs.pendingBackground).find((row) => row.id === videoID)
+            if (row?.recovery.kind !== "video") throw new Error("Missing video recovery")
+            if (state === "new") {
+              const stage = row.recovery.staging?.[0]
+              if (!stage) throw new Error("Missing staging checkpoint")
+              expect((yield* environment.files.read(stage)).bytes).toEqual(prefix)
+            }
+            return row.recovery
+          }),
+        )
+        if (state === "new") {
+          expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
+          // Simulate an abrupt exit where the normal scope cleanup could not run.
+          yield* environment.files.write(recovery.staging![0], prefix)
+        } else {
+          expect((yield* environment.files.read(file)).bytes).toEqual(prefix)
+          expect(recovery.overwrites).toHaveLength(1)
+        }
+        if (state === "successor") {
+          yield* Effect.promise(() => fs.rename(file, file + ".old"))
+          yield* environment.files.write(file, prefix)
+        }
+        if (state === "changed") yield* environment.files.write(file, Uint8Array.of(42))
+        fixture.assertions.length = 0
+        fixture.denyAction = state === "denied" ? "edit" : state === "readDenied" ? "read" : undefined
+        yield* VideoGenerateTool.track({
+          ...input,
+          jobs: yield* Job.Service,
+          blobs,
+          scope: yield* Effect.scope,
+          authorization,
+          overwrites: recovery.overwrites,
+          staging: recovery.staging,
+        })
+        const text = yield* notice({ metadata: { jobID: videoID } })
+        if (state === "successor" || state === "changed" || fixture.denyAction) {
+          expect(text).toContain(
+            fixture.denyAction ? `Permission denied: ${fixture.denyAction}` : "Refusing to overwrite",
+          )
+          if (state === "readDenied") expect(fixture.assertions.map((item) => item.action)).toEqual(["read"])
+          expect((yield* environment.files.read(file)).bytes).toEqual(state === "changed" ? Uint8Array.of(42) : prefix)
+        } else {
+          expect(text).toContain(`Saved video: ${file}`)
+          expect((yield* environment.files.read(file)).bytes).toEqual(MP4)
+          if (state === "new") {
+            expect(text).toContain(`Check for a leftover staging file at ${recovery.staging![0]}`)
+            expect((yield* environment.files.read(recovery.staging![0])).bytes).toEqual(prefix)
+          } else expect(fixture.assertions.map((item) => item.action)).toEqual(["read", "edit"])
+        }
+      }
     }),
   )
 

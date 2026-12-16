@@ -28,6 +28,21 @@ describe("Endpoint", () => {
     expect(url.toString()).toBe("https://api.example.test/v1/chat")
   })
 
+  test("rejects changes to the provider origin before authenticating", () => {
+    const baseURL = "https://api.example.test"
+    for (const url of [
+      "http://api.example.test/job",
+      "https://api.example.test:8443/job",
+      "https://different.example.test/job",
+      "https://name@api.example.test/job",
+    ]) {
+      expect(Effect.runSync(Effect.flip(Endpoint.parse(url, baseURL))).reason._tag).toBe("InvalidRequest")
+    }
+    const route = Endpoint.path(() => ".other.test/chat", { baseURL })
+    const failure = Effect.runSync(Effect.flip(Endpoint.render(route, { request: request(), body: {} })))
+    expect(failure.reason._tag).toBe("InvalidRequest")
+  })
+
   test("endpoint query params are appended to the rendered URL", () => {
     const url = Effect.runSync(
       Endpoint.render(

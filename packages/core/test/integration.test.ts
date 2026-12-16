@@ -237,7 +237,7 @@ describe("Integration", () => {
       const attempt = yield* integrations.command.connect({ integrationID, methodID, label: "Work" })
       const pending = yield* eventually(
         integrations.command.status({ integrationID, attemptID: attempt.attemptID }),
-        (status) => status.status === "pending" && status.message?.includes("https://example.com/login") === true,
+        (status) => status.status === "pending" && status.message === "https://example.com/login\n",
       )
       expect(pending).toMatchObject({ status: "pending", message: "https://example.com/login\n" })
       yield* Effect.promise(() => Bun.write(release, ""))

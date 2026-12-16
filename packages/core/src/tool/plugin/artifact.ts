@@ -118,11 +118,16 @@ export const Plugin = {
       const refuse = (message: string) => Effect.fail(new ToolFailure({ message }))
       if ((yield* files.stat(root)).type !== "directory") return yield* refuse(`${folder.resource} is not a folder`)
       const place = { absolute: folder.absolute, environment: { id: folder.environment.id } }
-      const resolve = (relative: string) => access.resolve({ path: relative, base: place, kind: "file" })
+      const resolve = Effect.fnUntraced(function* (relative: string) {
+        const target = yield* access.resolve({ path: relative, base: place, kind: "file" })
+        if (target.environment.local && FileAccess.canonical(target) !== absolute(relative))
+          return yield* refuse(`Can't publish ${relative}: symlinks and special files aren't published`)
+        return target
+      })
       const authorize = (targets: readonly FileAccess.Target[]) =>
         permission.assert({
           action: "read",
-          resources: targets.map((target) => target.resource),
+          resources: targets.flatMap(FileAccess.resources),
           save: [FileAccess.always(folder)],
           ...Permission.invocation(context),
         })
@@ -136,8 +141,8 @@ export const Plugin = {
         manifest === undefined
           ? undefined
           : yield* resolve(Artifact.manifestFile).pipe(
-              Effect.flatMap((target) => authorize([target])),
-              Effect.andThen(files.read(absolute(Artifact.manifestFile))),
+              Effect.tap((target) => authorize([target])),
+              Effect.flatMap((target) => target.environment.files.read(target.absolute)),
               Effect.map((result) => result.bytes),
             )
       const declared = raw === undefined ? undefined : yield* Artifact.readManifest(raw)
@@ -154,7 +159,8 @@ export const Plugin = {
           .pipe(Effect.catchTag("Environment.NotFound", () => Effect.undefined))
         if (info === undefined) continue
         if (info.type === "directory") {
-          for (const entry of yield* files.list(relative ? absolute(relative) : root))
+          const directory = relative ? yield* resolve(relative) : folder
+          for (const entry of yield* directory.environment.files.list(directory.absolute))
             if (!entry.name.startsWith(".") && entry.name !== "node_modules")
               pending.push(relative ? `${relative}/${entry.name}` : entry.name)
           continue
@@ -166,8 +172,10 @@ export const Plugin = {
       }
       if (found.reduce((total, file) => total + file.size, 0) > maxTotalBytes)
         return yield* refuse("The folder is over the 100 MiB limit")
-      if (found.length > 0) yield* authorize(yield* Effect.forEach(found, (file) => resolve(file.relative)))
-      for (const file of found) out[file.relative] = (yield* files.read(absolute(file.relative))).bytes
+      const targets = yield* Effect.forEach(found, (file) => resolve(file.relative))
+      if (targets.length > 0) yield* authorize(targets)
+      for (const [index, target] of targets.entries())
+        out[found[index].relative] = (yield* target.environment.files.read(target.absolute)).bytes
       return out
     })
 

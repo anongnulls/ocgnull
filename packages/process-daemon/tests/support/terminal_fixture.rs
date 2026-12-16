@@ -7,19 +7,22 @@
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddrV4, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use opencode_pty::service::CreatePty;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 const ADDRESS: &str = "OPENCODE_PTY_FIXTURE_ADDRESS";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Serialize, Deserialize)]
+// The largest command exercises 256 KiB of output in the daemon test.
+const MAX_PAYLOAD: usize = 256 * 1024;
+
+#[derive(Debug, PartialEq)]
 pub enum Command {
     Output(String),
     Read(usize),
@@ -27,6 +30,99 @@ pub enum Command {
     Context,
     Exit(i32),
     Flood,
+}
+
+// A one-byte opcode followed, where needed, by a fixed-width argument.
+// Validate lengths before allocating either output or stdin buffers.
+impl Command {
+    fn send(&self, mut stream: impl Write) -> io::Result<()> {
+        let (tag, len) = match self {
+            Self::Size => return stream.write_all(b"S"),
+            Self::Context => return stream.write_all(b"C"),
+            Self::Flood => return stream.write_all(b"F"),
+            Self::Exit(code) => {
+                stream.write_all(b"E")?;
+                return stream.write_all(&code.to_le_bytes());
+            }
+            Self::Output(text) => (b'O', text.len()),
+            Self::Read(len) => (b'R', *len),
+        };
+        if len > MAX_PAYLOAD {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        stream.write_all(&[tag])?;
+        stream.write_all(&(len as u32).to_le_bytes())?;
+        if let Self::Output(text) = self {
+            stream.write_all(text.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn receive(mut stream: impl Read) -> io::Result<Option<Self>> {
+        let mut tag = [0];
+        if stream.read(&mut tag)? == 0 {
+            return Ok(None);
+        }
+        let mut arg = [0; 4];
+        Ok(Some(match tag[0] {
+            b'S' => Self::Size,
+            b'C' => Self::Context,
+            b'F' => Self::Flood,
+            b'E' => {
+                stream.read_exact(&mut arg)?;
+                Self::Exit(i32::from_le_bytes(arg))
+            }
+            b'O' | b'R' => {
+                stream.read_exact(&mut arg)?;
+                let len = u32::from_le_bytes(arg) as usize;
+                if len > MAX_PAYLOAD {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if tag[0] == b'R' {
+                    Self::Read(len)
+                } else {
+                    let mut bytes = vec![0; len];
+                    stream.read_exact(&mut bytes)?;
+                    Self::Output(String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?)
+                }
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }))
+    }
+}
+
+#[test]
+fn command_frames_are_bounded_and_unambiguous() {
+    let commands = [
+        Command::Output("café\n\0".into()),
+        Command::Output("x".repeat(MAX_PAYLOAD)),
+        Command::Read(MAX_PAYLOAD),
+        Command::Size,
+        Command::Context,
+        Command::Exit(259),
+        Command::Flood,
+    ];
+    let mut frames = Vec::new();
+    for command in &commands {
+        command.send(&mut frames).unwrap();
+    }
+    let mut input = frames.as_slice();
+    for command in commands {
+        assert_eq!(Command::receive(&mut input).unwrap(), Some(command));
+    }
+    assert_eq!(Command::receive(input).unwrap(), None);
+
+    for tag in [b'R', b'O'] {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&((MAX_PAYLOAD + 1) as u32).to_le_bytes());
+        assert_eq!(
+            Command::receive(frame.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    for frame in [b"?".as_slice(), b"R\0", b"O\x01\0\0\0", b"O\x01\0\0\0\xff"] {
+        assert!(Command::receive(frame).is_err());
+    }
 }
 
 pub struct Fixture {
@@ -91,17 +187,18 @@ pub struct Connection(BufReader<TcpStream>);
 
 impl Connection {
     pub fn command(&mut self, command: Command) -> serde_json::Value {
-        send(self.0.get_mut(), &command);
+        command.send(self.0.get_mut()).unwrap();
         self.receive()
     }
 
     fn receive(&mut self) -> serde_json::Value {
         let mut line = String::new();
-        assert_ne!(
-            self.0.read_line(&mut line).unwrap(),
-            0,
-            "PTY child disconnected"
-        );
+        // Each byte in a JSON reply uses at most three digits plus a separator.
+        (&mut self.0)
+            .take((4 * MAX_PAYLOAD + 2) as u64)
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.ends_with('\n'), "missing or oversized PTY reply");
         serde_json::from_str(&line).unwrap()
     }
 }
@@ -143,18 +240,16 @@ fn child() {
     let Ok(address) = env::var(ADDRESS) else {
         return;
     };
+    let address: SocketAddrV4 = address.parse().unwrap();
+    assert!(address.ip().is_loopback());
     configure_console();
     let stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(TIMEOUT)).unwrap();
     let mut channel = BufReader::new(stream);
     send(channel.get_mut(), &"ready");
-    loop {
-        let mut line = String::new();
-        if channel.read_line(&mut line).unwrap() == 0 {
-            std::process::exit(0);
-        }
-        let result = match serde_json::from_str(&line).unwrap() {
+    while let Some(command) = Command::receive(&mut channel).unwrap() {
+        let result = match command {
             Command::Output(text) => {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(text.as_bytes()).unwrap();
@@ -191,6 +286,7 @@ fn child() {
         };
         send(channel.get_mut(), &result);
     }
+    std::process::exit(0);
 }
 
 #[cfg(unix)]

@@ -2119,6 +2119,14 @@ function streamEffectPortable(schema: Schema.Top) {
   return sameEncoding(schema.events.ast, rebuilt.events.ast)
 }
 
+// Quote metadata for JavaScript, including clients embedded in an HTML script.
+function stringLiteral(value: string) {
+  return JSON.stringify(value).replace(
+    /[<>\u2028\u2029]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  )
+}
+
 function renderGroup(group: Group) {
   const slots: Array<Slot> = []
   const adapters: Array<string> = []
@@ -2158,7 +2166,7 @@ function renderGroup(group: Group) {
         if (slot === undefined) {
           throw new GenerationError({ reason: `Missing input schema: ${group.identifier}.${endpoint.identifier}` })
         }
-        return `readonly ${JSON.stringify(field.name)}${field.optional ? "?" : ""}: ${isOpaquePayload(operation) && field.source === "payload" ? `typeof ${slot.name}.Type` : `(typeof ${slot.name}.Type)[${JSON.stringify(field.name)}]`}`
+        return `readonly ${stringLiteral(field.name)}${field.optional ? "?" : ""}: ${isOpaquePayload(operation) && field.source === "payload" ? `typeof ${slot.name}.Type` : `(typeof ${slot.name}.Type)[${stringLiteral(field.name)}]`}`
       })
       .join("; ")
     const argument =
@@ -2183,16 +2191,16 @@ function renderGroup(group: Group) {
     const opaquePayload = isOpaquePayload(operation)
     // HttpApiClient distributes union payloads into union request objects, while rebuilding a flattened input
     // produces one object containing a union value. The shapes are equivalent but TypeScript cannot correlate them.
-    const rawCall = `raw[${JSON.stringify(endpoint.identifier)}]({ ${request} }${opaquePayload ? ` as ${prefix}Request` : ""})`
+    const rawCall = `raw[${stringLiteral(endpoint.identifier)}]({ ${request} }${opaquePayload ? ` as ${prefix}Request` : ""})`
     const mapped = `${rawCall}.pipe(Effect.mapError(map${prefix}Error)${operation.unwrapData ? ", Effect.map((value) => value.data)" : ""})`
     const inputDeclaration =
       operation.operation.inputMode === "none"
         ? ""
-        : `${opaquePayload ? `type ${prefix}Request = Parameters<RawGroup[${JSON.stringify(endpoint.identifier)}]>[0] & { readonly responseMode?: "decoded-only" }\n` : ""}type ${prefix}Input = { ${inputType} }\n`
+        : `${opaquePayload ? `type ${prefix}Request = Parameters<RawGroup[${stringLiteral(endpoint.identifier)}]>[0] & { readonly responseMode?: "decoded-only" }\n` : ""}type ${prefix}Input = { ${inputType} }\n`
     adapters.push(
       `${inputDeclaration}const ${prefix}DeclaredError = ${declaredSchema}\nconst map${prefix}Error = (error: unknown) => HttpClientError.isHttpClientError(error) || Schema.isSchemaError(error) || Sse.Retry.is(error) ? new ClientError({ cause: error }) : Schema.is(${prefix}DeclaredError)(error) ? error : new ClientError({ cause: error })\nconst ${prefix} = (raw: RawGroup) => (${argument}) => ${operation.operation.success === "stream" ? `Stream.unwrap(${rawCall}.pipe(Effect.mapError(map${prefix}Error), Effect.map((stream) => stream.pipe(Stream.mapError(map${prefix}Error)))))` : mapped}`,
     )
-    return `HttpApiEndpoint.make(${JSON.stringify(endpoint.method)})(${JSON.stringify(endpoint.identifier)}, ${JSON.stringify(endpoint.path)}, { ${options.join(", ")} })`
+    return `HttpApiEndpoint.make(${stringLiteral(endpoint.method)})(${stringLiteral(endpoint.identifier)}, ${stringLiteral(endpoint.path)}, { ${options.join(", ")} })`
   })
 
   function addSlot(schema: Schema.Top | undefined, name: string) {
@@ -2208,7 +2216,7 @@ function renderGroup(group: Group) {
     const annotate = status === 200 ? "" : `.pipe(HttpApiSchema.status(${status}))`
     if (schema._tag === "StreamUint8Array") {
       return {
-        source: `HttpApiSchema.StreamUint8Array({ contentType: ${JSON.stringify(schema.contentType)} })${annotate}`,
+        source: `HttpApiSchema.StreamUint8Array({ contentType: ${stringLiteral(schema.contentType)} })${annotate}`,
       }
     }
     const value = addSlot(
@@ -2217,18 +2225,18 @@ function renderGroup(group: Group) {
     )!
     const error = addSlot(schema.error, `${name}Error`)!
     return {
-      source: `HttpApiSchema.StreamSse({ ${schema.sseMode}: ${value.name}, error: ${error.name}, contentType: ${JSON.stringify(schema.contentType)} })${annotate}`,
+      source: `HttpApiSchema.StreamSse({ ${schema.sseMode}: ${value.name}, error: ${error.name}, contentType: ${stringLiteral(schema.contentType)} })${annotate}`,
       streamError: error,
     }
   }
 
   const declarations = renderSchemas(slots)
-  const groupSource = `HttpApiGroup.make(${JSON.stringify(group.identifier)}, { topLevel: ${group.endpoints[0]?.topLevel ?? false} })${endpointSources.map((endpoint) => `.add(${endpoint})`).join("")}`
+  const groupSource = `HttpApiGroup.make(${stringLiteral(group.identifier)}, { topLevel: ${group.endpoints[0]?.topLevel ?? false} })${endpointSources.map((endpoint) => `.add(${endpoint})`).join("")}`
   const usesHttpApiSchema = endpointSources.some((source) => source.includes("HttpApiSchema."))
   const methods = renderClientTree(
     group.endpoints,
     (item) => `Endpoint${item.clientPath.map(identifierPart).join("")}(raw)`,
-    (name, value) => `${JSON.stringify(name)}: ${value}`,
+    (name, value) => `${stringLiteral(name)}: ${value}`,
     ", ",
   )
   const name = groupTypeName(group)
@@ -2248,9 +2256,9 @@ function renderEffectRequestPart(
 ) {
   const fields = input.filter((field) => field.source === source)
   if (fields.length === 0) return present ? `${source}: { }` : undefined
-  const access = (name: string) => `input${mode === "optional" ? "?." : ""}[${JSON.stringify(name)}]`
+  const access = (name: string) => `input${mode === "optional" ? "?." : ""}[${stringLiteral(name)}]`
   if (opaquePayload && source === "payload") return `${source}: ${access(fields[0].name)}`
-  return `${source}: { ${fields.map((field) => `${JSON.stringify(field.name)}: ${access(field.name)}`).join(", ")} }`
+  return `${source}: { ${fields.map((field) => `${stringLiteral(field.name)}: ${access(field.name)}`).join(", ")} }`
 }
 
 function renderSchemas(slots: ReadonlyArray<Slot>) {

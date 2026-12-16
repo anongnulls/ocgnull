@@ -27,18 +27,42 @@ export const Plugin = define({
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, formatter.reload())
 
     yield* formatter.transform((editor) => {
-      const configured = resolve(loaded.entries)
-      if (!configured) return
-      const builtIns = make({
-        directory: location.directory,
-        worktree: location.project.directory,
-        fs,
-        npm,
-        processes,
-        bin: global.bin,
-      })
+      // Approval applies only to the exact project command. It neither enables
+      // built-ins nor changes fields on a trusted formatter with the same name.
+      const configured = resolve(loaded.entries.filter((entry) => !Config.isProject(entry)))
+      const builtIns = configured
+        ? make({
+            directory: location.directory,
+            worktree: location.project.directory,
+            fs,
+            npm,
+            processes,
+            bin: global.bin,
+          })
+        : []
       builtIns.forEach(editor.set)
-      if (configured === true) return
+      const reserved = new Set(Object.keys(configured || {}))
+      // Approved definitions are complete units. Resolve precedence before
+      // applying disabled so a later opt-out cannot revive an earlier command.
+      const projects = new Map<string, { item: ConfigFormatter.Entry; workspace: string }>()
+      for (const entry of loaded.entries) {
+        const workspace = Config.projectWorkspace(entry)
+        if (!workspace || entry.type !== "document" || typeof entry.info.formatter !== "object") continue
+        for (const [name, item] of Object.entries(entry.info.formatter)) {
+          projects.set(name, { item, workspace })
+        }
+      }
+      for (const [name, { item, workspace }] of projects) {
+        if (reserved.has(name) || item.disabled || !item.command?.[0] || !item.extensions?.length) continue
+        editor.set({
+          name,
+          extensions: item.extensions,
+          environment: item.environment,
+          enabled: Effect.succeed([...item.command]),
+          project: { tmp: global.tmp, workspace },
+        })
+      }
+      if (!configured || configured === true) return
 
       for (const [name, entry] of Object.entries(configured)) {
         if (entry.disabled) {

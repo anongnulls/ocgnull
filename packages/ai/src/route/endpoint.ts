@@ -63,7 +63,11 @@ export const resolve = <Body, Request>(
         Effect.mapError((error) => new AIError({ reason: new AIError.InvalidRequest({ message: error.message }) })),
       )
 
-export const trimBaseUrl = (value: string) => value.replace(/\/+$/, "")
+export const trimBaseUrl = (value: string) => {
+  let end = value.length
+  while (end > 0 && value[end - 1] === "/") end--
+  return value.slice(0, end)
+}
 
 const renderPart = <Body, Request>(part: EndpointPart<Body, Request>, input: EndpointInput<Body, Request>) =>
   typeof part === "function" ? part(input) : part
@@ -73,19 +77,26 @@ export const render = <Body, Request = LLMRequest>(
   endpoint: Resolved<Body, Request>,
   input: EndpointInput<Body, Request>,
 ): Effect.Effect<URL, AIError> =>
-  parse(`${trimBaseUrl(endpoint.baseURL ?? "")}${renderPart(endpoint.path, input)}`).pipe(
+  parse(`${trimBaseUrl(endpoint.baseURL ?? "")}${renderPart(endpoint.path, input)}`, endpoint.baseURL).pipe(
     Effect.map((url) => {
       for (const [key, value] of Object.entries(endpoint.query ?? {})) url.searchParams.set(key, value)
       return url
     }),
   )
 
-/** `value` as a URL; one that does not parse fails as an invalid request. */
-export const parse = (value: string): Effect.Effect<URL, AIError> => {
+/** Check the final destination before adding auth, including paths derived from request data. */
+export const parse = (value: string, baseURL?: string): Effect.Effect<URL, AIError> => {
   const url = URL.parse(value)
-  return url === null
-    ? Effect.fail(new AIError({ reason: new AIError.InvalidRequest({ message: `Invalid request URL: ${value}` }) }))
-    : Effect.succeed(url)
+  if (
+    !url ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username ||
+    url.password ||
+    (baseURL !== undefined && url.origin !== URL.parse(baseURL)?.origin)
+  ) {
+    return Effect.fail(new AIError({ reason: new AIError.InvalidRequest({ message: "Invalid provider destination" }) }))
+  }
+  return Effect.succeed(url)
 }
 
 export * as Endpoint from "./endpoint.js"

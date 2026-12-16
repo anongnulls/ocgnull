@@ -59,7 +59,7 @@ const executor = (seen: Array<string>, requested?: (url: string) => void) =>
           : input.respond(JSON.stringify({ data: [{ b64_json: "AQID" }], output_format: "png" }), {
               headers: { "content-type": "application/json" },
             })
-      if (web.url.startsWith("https://slow.test"))
+      if (new URL(web.url).origin === "https://slow.test")
         return input.respond(
           new ReadableStream({
             start: (controller) =>

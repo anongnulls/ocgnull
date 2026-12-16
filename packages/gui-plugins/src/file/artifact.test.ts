@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import { bytesFromContent, contentBytes, parseDelimited, resolveArtifactPath, splitFrontmatter } from "./artifact"
+import {
+  bytesFromContent,
+  contentBytes,
+  leadingDoctype,
+  parseDelimited,
+  resolveArtifactPath,
+  splitFrontmatter,
+} from "./artifact"
 
 describe("binary content helpers", () => {
   test("reads size and independent byte copies from raw bytes", () => {
@@ -13,6 +20,14 @@ describe("binary content helpers", () => {
     copy[0] = 9
     expect(content.bytes[0]).toBe(0)
   })
+})
+
+test("preview search inserts its script after a leading doctype only", () => {
+  const prefix = "<!--a-->\n <!--b--!> <!--> <!---> <!DOCTYPE html>"
+  expect(leadingDoctype(prefix + "<body>")).toBe(prefix)
+  expect(leadingDoctype("<!--a-->".repeat(10_000) + "<body>")).toBe("")
+  expect(leadingDoctype("<!-- unfinished <!doctype html>")).toBe("")
+  expect(leadingDoctype("<!-- a -->text<!-- b --><!doctype html>")).toBe("")
 })
 
 describe("parseDelimited", () => {

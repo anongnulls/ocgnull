@@ -304,7 +304,9 @@ describe("native OpenAI-compatible providers", () => {
               }),
             ),
           ),
-          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: scenario.env }))),
+          Effect.provide(
+            ConfigProvider.layer(ConfigProvider.fromEnv({ env: { ...scenario.env, OCGNULL_ALLOW_AMBIENT_AUTH: "1" } })),
+          ),
           Effect.tap((response) => Effect.sync(() => expect(Message.text(response.message)).toBe("Hello"))),
         ),
       )

@@ -321,7 +321,9 @@ export function sanitizeMarkdown(html: MarkdownHTML) {
   // SAFETY: MarkdownHTML is the worker's typed union; strings have no out-of-band fragments.
   // oxlint-disable-next-line anti-slop/no-runtime-typeof -- see SAFETY above
   const plain = typeof html === "string"
-  template.content.append(purifier.sanitize(plain ? html : html.html, { RETURN_DOM_FRAGMENT: true }))
+  const sanitized = purifier.sanitize(plain ? html : html.html, { RETURN_DOM_FRAGMENT: true })
+  if (!sanitized) return ""
+  template.content.append(sanitized)
 
   if (plain) return template.innerHTML
 
@@ -348,6 +350,7 @@ function rendererFragment(output: string) {
   }
 
   const fragment = rendered.sanitize(output, { RETURN_DOM_FRAGMENT: true })
+  if (!fragment) return document.createDocumentFragment()
   renderedFragments.set(output, fragment.cloneNode(true))
 
   if (renderedFragments.size > 64) renderedFragments.delete(renderedFragments.keys().next().value ?? "")

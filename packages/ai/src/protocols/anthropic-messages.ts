@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer"
 import { Effect, Option, Schema, SchemaGetter } from "effect"
 import { Tool } from "@opencode/schema/tool"
 import { Api } from "../api.js"
+import { inDomain, providerURL } from "../utils/provider-url.js"
 import type { EndpointInput } from "../route/endpoint.js"
 import { Framing } from "../route/framing.js"
 import { Protocol } from "../route/protocol.js"
@@ -661,18 +662,18 @@ const requireThinkingSignature = (request: LLMRequest, signature: string | undef
   if (signature === "") return false
   const provider = request.model.provider.toLowerCase()
   const model = request.model.id.toLowerCase()
-  const baseURL = (request.model.api.baseURL ?? "").toLowerCase()
+  const { hostname, pathname } = providerURL(request.model.api.baseURL)
+  const route = pathname.split("/", 2)[1]?.toLowerCase()
   if (
     provider === "kimi-for-coding" ||
     provider === "moonshotai" ||
     provider === "moonshotai-cn" ||
     model.startsWith("kimi-") ||
-    baseURL.includes("api.kimi.com/coding") ||
-    baseURL.includes("api.moonshot.ai/anthropic") ||
-    baseURL.includes("api.moonshot.cn/anthropic")
+    (hostname === "api.kimi.com" && route === "coding") ||
+    ((hostname === "api.moonshot.ai" || hostname === "api.moonshot.cn") && route === "anthropic")
   )
     return false
-  if (provider.includes("xiaomi") || model.includes("mimo") || baseURL.includes("xiaomimimo.com")) return false
+  if (provider.includes("xiaomi") || model.includes("mimo") || inDomain(hostname, "xiaomimimo.com")) return false
   if (model.startsWith("qwen") || model.startsWith("minimax-")) return false
   return true
 }

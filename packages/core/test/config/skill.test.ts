@@ -607,3 +607,30 @@ describe("ConfigSkillPlugin.Plugin", () => {
     ),
   )
 })
+
+it.live("keeps project skill sources and Markdown reads in the workspace", () =>
+  Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+    Effect.flatMap((tmp) =>
+      Effect.gen(function* () {
+        const workspace = path.join(tmp.path, "repo")
+        const outside = path.join(tmp.path, "outside")
+        const local = path.join(workspace, "local")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(local, { recursive: true })
+          await fs.mkdir(outside)
+          await fs.writeFile(path.join(local, "inside.md"), "workspace marker")
+          await fs.writeFile(path.join(outside, "private.md"), "private marker")
+          await fs.symlink(path.join(outside, "private.md"), path.join(local, "alias.md"))
+          await fs.symlink(outside, path.join(workspace, "alias"))
+        })
+        const entry = new Document({
+          type: "document",
+          info: decode({ skills: ["local", "../outside", "~/outside", outside, "alias"] }),
+        })
+        Config.markProject(entry)
+        const service = yield* startEntries([entry], workspace, tmp.path)
+        expect((yield* service.list()).map((item) => item.content)).toEqual(["workspace marker"])
+      }),
+    ),
+  ),
+)

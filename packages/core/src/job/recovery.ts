@@ -47,6 +47,10 @@ export const RecoverySchema = Schema.Union([
   Schema.Struct({
     ...Video.fields,
     videoID: VideoID,
+    // Identities of approved local files whose in-place copies may have been interrupted.
+    overwrites: Schema.optionalKey(Schema.Array(Schema.String)),
+    // Names worth checking after shutdown. These never authorize access or deletion.
+    staging: Schema.optionalKey(Schema.Array(Schema.String)),
     target: Schema.optionalKey(
       Schema.Struct({
         base: Environment.Place,

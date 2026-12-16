@@ -90,7 +90,15 @@ function authorizedSessionCookie(request: HttpServerRequest.HttpServerRequest, c
   if (!token) return false
   // Same-site pages on other ports still send this cookie, so only same-origin requests may use it.
   const origin = request.headers.origin
-  if (origin !== undefined && URL.parse(origin)?.host !== request.headers.host) return false
+  if (origin === undefined) {
+    if (request.method !== "GET" && request.method !== "HEAD") return false
+  } else {
+    const parsed = URL.parse(origin)
+    if (!parsed || parsed.origin !== origin || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return false
+    if (request.source instanceof Request) {
+      if (origin !== new URL(request.source.url).origin) return false
+    } else if (parsed.host !== request.headers.host) return false
+  }
   return ServerAuth.verifySession(token, config) || (!pairedOnly && desktopSession(request, config, token))
 }
 

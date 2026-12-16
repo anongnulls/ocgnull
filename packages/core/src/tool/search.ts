@@ -2,6 +2,9 @@ export * as ToolSearch from "./search.js"
 
 import { ToolFailure } from "@opencode/ai/effect"
 import { Effect } from "effect"
+import path from "node:path"
+import { FileAccess } from "../file-access.js"
+import { Permission } from "../permission.js"
 import { Environment } from "../environment/index.js"
 import { FileSystem } from "../filesystem.js"
 
@@ -17,6 +20,38 @@ export const pathType = (files: Environment.Files, absolute: string, display: st
       Effect.fail(new ToolFailure({ message: `Search path does not exist: ${display}` })),
     ),
   )
+
+// Use the approved roots, including both names of a symlink, rather than resolving
+// the same user-supplied path again after the search started. Skip unapproved files
+// without asking for permission hundreds of times during a recursive search.
+export function scope(
+  target: FileAccess.Target,
+  context: FileAccess.Invocation,
+  permission: Permission.Interface,
+  file = false,
+) {
+  if (!target.environment.local && context.agent !== "explore") return {}
+  const roots = FileAccess.resources(target)
+  let previous: { relative: string; allowed: boolean } | undefined
+  const readable = (relative: string) => {
+    if (previous?.relative === relative) return Effect.succeed(previous.allowed)
+    return permission
+      .allows({
+        action: "read",
+        resources: roots.map((root) => path.posix.join(root, relative)),
+        ...Permission.invocation(context),
+      })
+      .pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.tap((allowed) =>
+          Effect.sync(() => {
+            previous = { relative, allowed }
+          }),
+        ),
+      )
+  }
+  return { restricted: target, readable: file ? undefined : readable }
+}
 
 // Fetches one result past the limit so truncation can be reported without a second search.
 export const bounded = <A, E, R>(limit: number, search: (limit: number) => Effect.Effect<readonly A[], E, R>) =>

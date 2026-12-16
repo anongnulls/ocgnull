@@ -51,7 +51,7 @@ const ATTRIBUTEVALUESPEC = "(?:\\s*=\\s*" + ATTRIBUTEVALUE + ")"
 const ATTRIBUTE = "(?:\\s+" + ATTRIBUTENAME + ATTRIBUTEVALUESPEC + "?)"
 export const OPENTAG = "<" + TAGNAME + ATTRIBUTE + "*\\s*/?>"
 export const CLOSETAG = "</" + TAGNAME + "\\s*[>]"
-const HTMLCOMMENT = "<!-->|<!--->|<!--[\\s\\S]*?-->"
+const HTMLCOMMENT = "<!-->|<!--->|<!--[\\s\\S]*?--!?>"
 const PROCESSINGINSTRUCTION = "[<][?][\\s\\S]*?[?][>]"
 const DECLARATION = "<![A-Za-z]+[^>]*>"
 const CDATA = "<!\\[CDATA\\[[\\s\\S]*?\\]\\]>"
@@ -71,7 +71,6 @@ const reLinkTitle = new RegExp(
     "|\\\\[^\\\\]|[^\\\\()\\x00])*\\))",
   "y",
 )
-const reLinkDestinationBraces = /(?:<(?:[^<>\n\\\x00]|\\.)*>)/y
 const reEscapable = new RegExp("^" + ESCAPABLE)
 const reEntityHere = new RegExp(ENTITY_PATTERN, "iy")
 const reTicks = /`+/g
@@ -82,9 +81,7 @@ const reAutolink = /<[A-Za-z][A-Za-z0-9.+-]{1,31}:[^<>\x00-\x20]*>/iy
 const reSpnl = / *(?:\n *)?/y
 const reWhitespaceChar = /^[ \t\n\x0b\x0c\x0d]/
 const reUnicodeWhitespaceChar = /^\s/
-const reFinalSpace = / *$/
 const reInitialSpace = / */y
-const reSpaceAtEndOfLine = / *(?:\n|$)/y
 const reLinkLabel = /\[(?:[^\\[\]]|\\.){0,1000}\]/sy
 const reMainCore = /[^\n`[\]\\!<&*_'"]+/y
 const reMainGfm = /[^\n`[\]\\!<&*_'"~]+/y
@@ -94,7 +91,6 @@ const reMainGfmMath = /[^\n`[\]\\!<&*_'"~$]+/y
 // OpenCode's marked math extension (packages/ui/src/context/marked-parser.tsx), verbatim
 const reInlineDollarMath =
   /\$\$(?!\$)((?:\\.|[^\\\n])*?(?:\\.|[^\\\n$]))\$\$|\$(?=[^\s$])((?:\\.|[^\\\n$])*?(?:\\\S|[^\s\\$]))\$(?!\w)/y
-const reInlineParenMath = /\\\(((?:\\.|[^\\\n])*?)\\\)/y
 
 type NodeType =
   | "text"
@@ -238,6 +234,7 @@ class InlineParser {
   gfm = false
   math = false
   reMain = reMainCore
+  unmatchedMathUntil = 0
   tickRuns: Map<number, number[]> | null = null
   unresolvedRefs?: Set<string>
   usedRefs?: Set<string>
@@ -318,17 +315,23 @@ class InlineParser {
 
   parseBackslash(block: INode): boolean {
     const subj = this.subject
-    if (this.math) {
-      reInlineParenMath.lastIndex = this.pos
-      const m = reInlineParenMath.exec(subj)
-      if (m) {
-        const node = new INode("math", m[1]!.trim())
-        node.delimiter = "paren"
-        node.display = false
-        block.appendChild(node)
-        this.pos += m[0].length
-        return true
+    if (this.math && this.pos >= this.unmatchedMathUntil && subj[this.pos + 1] === "(") {
+      let i = this.pos + 2
+      for (; i < subj.length && subj[i] !== "\n"; i++) {
+        if (subj[i] !== "\\") continue
+        if (subj[i + 1] === ")") {
+          const node = new INode("math", subj.slice(this.pos + 2, i).trim())
+          node.delimiter = "paren"
+          node.display = false
+          block.appendChild(node)
+          this.pos = i + 2
+          return true
+        }
+        if (/[\r\n\u2028\u2029]/.test(subj.charAt(i + 1))) break
+        i++
       }
+      // A later opener on the same line cannot find a closer in the scanned span.
+      this.unmatchedMathUntil = i
     }
     this.pos += 1
     if (this.peek() === C_NEWLINE) {
@@ -555,9 +558,22 @@ class InlineParser {
   }
 
   parseLinkDestination(): string | null {
-    let res = this.match(reLinkDestinationBraces)
-    if (res !== null) return normalizeURI(unescapeString(res.slice(1, -1)))
-    if (this.peek() === C_LESSTHAN) return null
+    if (this.peek() === C_LESSTHAN) {
+      const start = this.pos + 1
+      for (let i = start; i < this.subject.length; i++) {
+        const c = this.subject[i]
+        if (c === ">") {
+          this.pos = i + 1
+          return normalizeURI(unescapeString(this.subject.slice(start, i)))
+        }
+        if (c === "<" || c === "\n" || c === "\0") return null
+        if (c === "\\") {
+          i++
+          if (/[\r\n\u2028\u2029]/.test(this.subject.charAt(i))) return null
+        }
+      }
+      return null
+    }
     const savepos = this.pos
     let openparens = 0
     let c: number
@@ -582,7 +598,7 @@ class InlineParser {
     }
     if (this.pos === savepos && c !== C_CLOSE_PAREN) return null
     if (openparens !== 0) return null
-    res = this.subject.slice(savepos, this.pos)
+    const res = this.subject.slice(savepos, this.pos)
     return normalizeURI(unescapeString(res))
   }
 
@@ -752,12 +768,25 @@ class InlineParser {
     const lastc = block.last
     if (lastc && lastc.type === "text" && lastc.literal[lastc.literal.length - 1] === " ") {
       const hardbreak = lastc.literal[lastc.literal.length - 2] === " "
-      lastc.literal = lastc.literal.replace(reFinalSpace, "")
+      let end = lastc.literal.length
+      while (end && lastc.literal[end - 1] === " ") end--
+      lastc.literal = lastc.literal.slice(0, end)
       block.appendChild(new INode(hardbreak ? "linebreak" : "softbreak"))
     } else {
       block.appendChild(new INode("softbreak"))
     }
     this.match(reInitialSpace)
+    return true
+  }
+
+  private consumeLineEnd(): boolean {
+    let end = this.pos
+    while (this.subject[end] === " ") end++
+    if (end < this.subject.length) {
+      if (this.subject[end] !== "\n") return false
+      end++
+    }
+    this.pos = end
     return true
   }
 
@@ -792,13 +821,13 @@ class InlineParser {
     if (title === null) this.pos = beforetitle
 
     let atLineEnd = true
-    if (this.match(reSpaceAtEndOfLine) === null) {
+    if (!this.consumeLineEnd()) {
       if (title === null) {
         atLineEnd = false
       } else {
         title = null
         this.pos = beforetitle
-        atLineEnd = this.match(reSpaceAtEndOfLine) !== null
+        atLineEnd = this.consumeLineEnd()
       }
     }
     if (!atLineEnd) {
@@ -878,6 +907,7 @@ class InlineParser {
     this.delimiters = null
     this.brackets = null
     this.tickRuns = null
+    this.unmatchedMathUntil = 0
     while (this.parseInline(root)) {}
     this.processEmphasis(null)
     return root

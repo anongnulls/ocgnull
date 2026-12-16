@@ -2,6 +2,24 @@ import { expect, test } from "bun:test"
 import { ServerAuth } from "@opencode/server/auth"
 import { Option, Redacted } from "effect"
 
+test("secret comparison preserves lengths and exact code units", () => {
+  expect(ServerAuth.equalSecret("key", "key")).toBe(true)
+  expect(ServerAuth.equalSecret("key", "key\0")).toBe(false)
+  expect(ServerAuth.equalSecret("key", "kez")).toBe(false)
+  expect(ServerAuth.equalSecret("\ud800", "\ufffd")).toBe(false)
+})
+
+test("secret comparison checks every block and distinguishes padding from trailing zeros", () => {
+  for (const size of [0, 1, 255, 256, 257, 512, 2049]) {
+    const input = "x".repeat(size)
+    expect(ServerAuth.equalSecret(input, input)).toBe(true)
+    expect(ServerAuth.equalSecret(input, input + "\0")).toBe(false)
+    expect(ServerAuth.equalSecret(input + "\0", input)).toBe(false)
+    expect(ServerAuth.equalSecret(input + "\ud800", input + "\ud801")).toBe(false)
+    expect(ServerAuth.equalSecret("a" + input, "b" + input)).toBe(false)
+  }
+})
+
 test("accepts only the fixed ocgnull username", () => {
   const config = { password: Option.some("secret"), username: "ocgnull" }
   expect(ServerAuth.authorized({ username: "ocgnull", password: Redacted.make("secret") }, config)).toBe(true)

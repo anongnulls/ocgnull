@@ -5,7 +5,9 @@ export function linkSegments(text: string) {
 
   for (const match of text.matchAll(/https?:\/\/[^\s<>"'`]+/g)) {
     // Sentence punctuation and closing brackets after a URL are almost never part of it.
-    const href = match[0].replace(/[),.;:!?\]]+$/, "")
+    let end = match[0].length
+    while (end && "),.;:!?]".includes(match[0].charAt(end - 1))) end--
+    const href = match[0].slice(0, end)
 
     if (!URL.canParse(href)) continue
 

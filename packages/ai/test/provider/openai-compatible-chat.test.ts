@@ -231,6 +231,45 @@ describe("OpenAI-compatible Chat route", () => {
     }),
   )
 
+  it.effect("infers compatible request fields from the endpoint host alone", () =>
+    Effect.gen(function* () {
+      const prepare = (baseURL: string) =>
+        compileRequest(
+          ai.request({
+            model: LanguageModel.make({
+              id: "ordinary",
+              provider: "custom",
+              api: OpenAICompatibleChat.api.with({ baseURL }),
+            }),
+            prompt: "Use a tool.",
+            maxTokens: 20,
+            tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: {} })],
+          }),
+        )
+
+      for (const url of ["https://API.OpenAI.com/v1", "https://team.openai.azure.com/v1"]) {
+        expect((yield* prepare(url)).body).toMatchObject({ store: false, max_completion_tokens: 20 })
+      }
+      const nvidia = yield* prepare("https://integrate.api.nvidia.com/v1")
+      expect(nvidia.body).toMatchObject({ max_tokens: 20 })
+      expect(nvidia.body.tools?.[0]).not.toHaveProperty("function.strict")
+
+      for (const url of [
+        "https://api.openai.com.example.test/v1",
+        "https://example.test/team.openai.azure.com/",
+        "https://example.test/v1?provider=api.z.ai",
+        "https://example.test/integrate.api.nvidia.com/",
+        "https://notgateway.ai.cloudflare.com/v1",
+        "https://api.together.example.test/v1",
+      ]) {
+        const { body } = yield* prepare(url)
+        expect(body).toMatchObject({ max_completion_tokens: 20, tools: [{ function: { strict: false } }] })
+        expect(body).not.toHaveProperty("store")
+        expect(body).not.toHaveProperty("tool_stream")
+      }
+    }),
+  )
+
   it.effect("enables ZAI tool streaming except for GLM 4.5 models", () =>
     Effect.gen(function* () {
       const prepare = (provider: string, baseURL: string, id: string) =>
@@ -398,6 +437,8 @@ describe("OpenAI-compatible Chat route", () => {
         { id: "custom-model", provider: "deepseek", baseURL: "https://api.custom.test/v1", required: true },
         { id: "custom-model", provider: "custom", baseURL: "https://API.DeepSeek.COM/v1", required: true },
         { id: "ordinary-model", provider: "custom", baseURL: "https://api.custom.test/v1", required: false },
+        { id: "ordinary-model", provider: "custom", baseURL: "https://api.deepseek.com.test/v1", required: false },
+        { id: "ordinary-model", provider: "custom", baseURL: "https://custom.test/deepseek.com", required: false },
         {
           id: "ordinary-model",
           provider: "custom",

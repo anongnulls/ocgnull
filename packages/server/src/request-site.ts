@@ -19,12 +19,13 @@ export function rejected(request: HttpServerRequest.HttpServerRequest, options?:
   const host = request.headers.host
   const site = request.headers["sec-fetch-site"]
   const origin = request.headers.origin
+  const read = request.method === "GET" || request.method === "HEAD"
+  if (!read && request.headers.cookie && origin === undefined) return true
+  const cross = site === "cross-site" || site === "same-site"
+  if (site !== undefined && !cross && site !== "same-origin" && site !== "none") return true
   if (options?.loopbackHostOnly) {
     if (!isAllowedHostHeader(host, options)) return true
-    const cross = site === "cross-site" || site === "same-site"
-    if (site !== undefined && !cross && site !== "same-origin" && site !== "none") return true
     if (!cross && origin === undefined) return false
-    const read = request.method === "GET" || request.method === "HEAD"
     if (read && !request.headers.cookie && (origin === undefined || origin === "null")) {
       // Sandboxed previews have opaque origins. Limit cross-site reads to the
       // preview route and media with an explicit, path-bound file ticket.
@@ -36,21 +37,25 @@ export function rejected(request: HttpServerRequest.HttpServerRequest, options?:
     if (cross && (origin === undefined || request.headers["sec-fetch-mode"] === "navigate")) return true
     return !isAllowedRequestOrigin(origin, host, options)
   }
-  if (site !== "cross-site" && site !== "same-site") return false
+  // A supplied Origin must pass independently of optional Fetch Metadata.
   const pathname = requestPathname(request.url).toLowerCase()
-  if (pathname !== "/api" && !pathname.startsWith("/api/")) return false
-  if (ARTIFACT_VIEW.test(pathname)) return false
-  if (request.headers["sec-fetch-mode"] === "navigate") return true
-
-  if (origin === undefined) {
-    // Reject cross-site/same-site requests missing Origin on cookie-authenticated or non-media API calls.
-    if (request.headers.cookie) return true
-    const mode = request.headers["sec-fetch-mode"]
-    const dest = request.headers["sec-fetch-dest"]
-    if (mode === "no-cors" && dest !== undefined && SAFE_MEDIA_DEST.has(dest)) return false
-    return true
+  if (read && !request.headers.cookie && (origin === undefined || origin === "null") && ARTIFACT_VIEW.test(pathname))
+    return false
+  if (origin !== undefined) {
+    // Web Request adapters have the full destination, even when Host is absent.
+    const target = request.source instanceof Request ? new URL(request.source.url) : undefined
+    const sameHost = target ? (origin === target.origin ? target.host : undefined) : host
+    if (!isAllowedRequestOrigin(origin, sameHost, options)) return true
   }
-  return !isAllowedRequestOrigin(origin, host, options)
+  if (!cross || (pathname !== "/api" && !pathname.startsWith("/api/"))) return false
+  if (request.headers["sec-fetch-mode"] === "navigate") return true
+  if (origin !== undefined) return false
+  return (
+    !read ||
+    !!request.headers.cookie ||
+    request.headers["sec-fetch-mode"] !== "no-cors" ||
+    !SAFE_MEDIA_DEST.has(request.headers["sec-fetch-dest"])
+  )
 }
 
 function requestPathname(url: string) {

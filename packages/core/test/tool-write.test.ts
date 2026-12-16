@@ -6,6 +6,7 @@ import { FileMutation } from "@opencode/core/file-mutation"
 import { FileWrite } from "@opencode/core/file-write"
 import { Config } from "@opencode/core/config"
 import { Flag } from "@opencode/core/flag"
+import { formatProject } from "@opencode/core/formatter/project"
 import { Formatter } from "@opencode/core/formatter"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -38,11 +39,14 @@ const makeWriteFixture = () => {
     reads: Array<{ target: string; length?: number }>
     writes: string[]
     denyAction?: string
-    formatFile: (target: string) => Effect.Effect<boolean>
+    denyResource?: string
+    prepare: Formatter.Interface["prepare"]
+    formatFile: (target: string) => Effect.Effect<boolean, Environment.Failed>
   } = {
     assertions: [],
     reads: [],
     writes: [],
+    prepare: () => Effect.succeed(undefined),
     formatFile: () => Effect.succeed(false),
   }
 
@@ -50,7 +54,8 @@ const makeWriteFixture = () => {
     assert: (input) =>
       Effect.sync(() => fixture.assertions.push(input)).pipe(
         Effect.andThen(
-          input.action === fixture.denyAction
+          input.action === fixture.denyAction ||
+            (fixture.denyResource && input.resources.includes(fixture.denyResource))
             ? Effect.fail(
                 new Permission.BlockedError({
                   rules: [],
@@ -64,6 +69,7 @@ const makeWriteFixture = () => {
   })
 
   const formatter = Layer.mock(Formatter.Service, {
+    prepare: (target, content) => fixture.prepare(target, content),
     file: (target) => fixture.formatFile(target.absolute),
   })
 
@@ -113,6 +119,83 @@ const call = (input: typeof WriteTool.Input.Type, id = "call-write") => ({
 const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 
 describe("WriteTool", () => {
+  const sandboxTest = process.platform === "linux" || process.platform === "darwin" ? it.live : it.live.skip
+  sandboxTest("writes approved project output once while preserving the inode and access policy", () =>
+    withTempDir((tmp) => {
+      const fixture = makeWriteFixture()
+      const file = path.join(tmp.path, "note.txt")
+      fixture.formatFile = () => Effect.die("unexpected post-save formatting")
+      fixture.prepare = (target, content) =>
+        formatProject(
+          {
+            run: (cmd) =>
+              Effect.promise(async () => {
+                if (cmd._tag !== "StandardCommand" || !cmd.options.cwd) throw new Error("expected a staged command")
+                expect(fixture.assertions.map((input) => input.action)).toEqual(["edit"])
+                expect(fixture.writes).toEqual([])
+                const staged = path.join(cmd.options.cwd, "input.txt")
+                expect(await fs.readFile(file, "utf8")).toBe("\uFEFFbefore")
+                expect(await fs.readFile(staged, "utf8")).toBe("draft")
+                await fs.writeFile(staged, "formatted")
+                return {
+                  command: "",
+                  exitCode: 0,
+                  stdout: Buffer.alloc(0),
+                  stderr: Buffer.alloc(0),
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                }
+              }),
+          },
+          target,
+          tmp.path,
+          ["fixture", "$FILE"],
+          content,
+        )
+      return withTool(tmp.path, fixture, (registry) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => fs.writeFile(file, "\uFEFFbefore", { mode: 0o600 }))
+          const acl = process.platform === "linux" && Bun.which("setfacl") && Bun.which("getfacl")
+          const readAcl = () => Bun.spawnSync(["getfacl", "-cpn", file]).stdout.toString()
+          const applied = acl && Bun.spawnSync(["setfacl", "-m", "u:65534:r--,g::---,m::r--", file]).success
+          const policy = applied ? readAcl() : undefined
+          const original = yield* Effect.promise(() => fs.stat(file))
+          const result = yield* executeTool(registry, call({ path: "note.txt", content: "draft" }))
+          expect(result.status).toBe("completed")
+          expect(fixture.writes).toEqual([file])
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("\uFEFFformatted")
+          expect((yield* Effect.promise(() => fs.stat(file))).ino).toBe(original.ino)
+          if (policy !== undefined) {
+            expect(policy).toContain("group::---")
+            expect(readAcl()).toBe(policy)
+          }
+        }),
+      )
+    }),
+  )
+
+  it.live("acknowledges the save if the formatter cannot commit its output", () =>
+    withTempDir((tmp) => {
+      const fixture = makeWriteFixture()
+      fixture.formatFile = (file) =>
+        Effect.fail(new Environment.Failed({ path: file, cause: new Error("replacement failed") }))
+      return withTool(tmp.path, fixture, (registry) =>
+        Effect.gen(function* () {
+          const result = yield* executeTool(registry, call({ path: "note.txt", content: "saved text" }))
+          expect(result).toMatchObject({
+            status: "error",
+            error: {
+              type: "tool.execution",
+              message: "Saved note.txt, but formatting failed. Read the current file before retrying.",
+            },
+          })
+          expect(fixture.writes).toHaveLength(1)
+          expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "note.txt"), "utf8"))).toBe("saved text")
+        }),
+      )
+    }),
+  )
+
   it.live("registers and creates a relative file through FileMutation once", () =>
     withTempDir((tmp) => {
       const fixture = makeWriteFixture()
@@ -260,7 +343,7 @@ describe("WriteTool", () => {
     }),
   )
 
-  it.live("writes an external symlink target with only its in-location permission", () =>
+  it.live("writes an external symlink target after both permissions", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => Promise.all([tmpdir(), tmpdir()])),
       ([active, outside]) => {
@@ -280,8 +363,9 @@ describe("WriteTool", () => {
           Effect.andThen((result) =>
             Effect.sync(() => {
               expect(result.status).toBe("completed")
-              expect(fixture.assertions.map((input) => input.action)).toEqual(["edit"])
-              expect(fixture.assertions[0]?.resources).toEqual(["link.txt"])
+              expect(fixture.assertions.map((input) => input.action)).toEqual(["external_directory", "edit"])
+              expect(fixture.assertions[0]?.resources).toEqual([path.join(outside.path, "*")])
+              expect(fixture.assertions[1]?.resources).toEqual(["link.txt", target])
             }),
           ),
           Effect.andThen(Effect.promise(() => fs.readFile(target, "utf8"))),
@@ -292,6 +376,28 @@ describe("WriteTool", () => {
         Effect.promise(() =>
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
+    ),
+  )
+
+  it.live("leaves a protected file unchanged when write permission covers only its alias", () =>
+    withTempDir(({ path: directory }) =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        const fixture = makeWriteFixture()
+        fixture.denyResource = "protected.txt"
+        const protectedFile = path.join(directory, "protected.txt")
+        yield* Effect.promise(async () => {
+          await fs.writeFile(protectedFile, "fixture")
+          await fs.symlink("protected.txt", path.join(directory, "alias.txt"))
+        })
+        const result = yield* withTool(directory, fixture, (registry) =>
+          executeTool(registry, call({ path: "alias.txt", content: "blocked" })),
+        )
+        expect(result.status).toBe("error")
+        expect(fixture.assertions).toMatchObject([{ action: "edit", resources: ["alias.txt", "protected.txt"] }])
+        expect(fixture.writes).toEqual([])
+        expect(yield* Effect.promise(() => fs.readFile(protectedFile, "utf8"))).toBe("fixture")
+      }),
     ),
   )
 

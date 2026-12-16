@@ -9,6 +9,15 @@ import { queued } from "./lib/queued-image.js"
 const layer = (handler: Parameters<typeof dynamicResponse>[0]) =>
   AI.layer.pipe(Layer.provideMerge(dynamicResponse(handler)))
 
+const completedJob = (calls: Array<Call>) =>
+  layer((input) =>
+    observe(calls, input).pipe(
+      Effect.map(({ call }) =>
+        json(input, call.method === "POST" ? { id: "job" } : { status: "done", url: "https://queued.test/out.png" }),
+      ),
+    ),
+  )
+
 const model = queued()
 
 describe("ai.image.start / status / result / cancel", () => {
@@ -50,6 +59,69 @@ describe("ai.image.start / status / result / cancel", () => {
       ])
       // A call's own key wins over the provider's credential.
       expect(calls.map((call) => call.headers.get("authorization"))).toEqual(["Bearer test", "Bearer call-key"])
+    }),
+  )
+
+  it.effect("authenticates absolute job URLs only on the provider origin", () =>
+    Effect.gen(function* () {
+      const calls: Array<Call> = []
+      const client = layer((input) => observe(calls, input).pipe(Effect.map(() => json(input, { status: "pending" }))))
+      const status = (url: string) =>
+        ai.image
+          .status(
+            queued(true, () => url),
+            "job",
+          )
+          .pipe(Effect.provide(client))
+      yield* status("https://queued.test:443/jobs/job")
+      const failure = yield* Effect.flip(status("https://different.test/jobs/job"))
+      expect(failure.reason._tag).toBe("InvalidRequest")
+      expect(calls.map((call) => call.url)).toEqual(["https://queued.test/jobs/job"])
+      expect(calls[0].headers.get("authorization")).toBe("Bearer test")
+    }),
+  )
+
+  it.effect("anchors absolute job calls to the submit endpoint when no base URL is set", () =>
+    Effect.gen(function* () {
+      const calls: Array<Call> = []
+      const client = completedJob(calls)
+      const submit = { path: "https://queued.test/v1/submit" }
+      const absolute = queued(true, (id) => `https://queued.test:443/jobs/${id}`, submit)
+      const { id } = yield* ai.image.start({ model: absolute, prompt: "A lighthouse" }).pipe(Effect.provide(client))
+      yield* ai.image.status(absolute, id).pipe(Effect.provide(client))
+      yield* ai.image.result(absolute, id).pipe(Effect.provide(client))
+      yield* ai.image.cancel(absolute, id).pipe(Effect.provide(client))
+      const other = queued(true, () => "https://different.test/jobs/job", submit)
+      for (const call of [ai.image.status(other, id), ai.image.result(other, id), ai.image.cancel(other, id)]) {
+        const failure = yield* Effect.flip(call).pipe(Effect.provide(client))
+        expect(failure.reason._tag).toBe("InvalidRequest")
+      }
+      expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+        "POST https://queued.test/v1/submit",
+        "GET https://queued.test/jobs/job",
+        "GET https://queued.test/jobs/job",
+        "DELETE https://queued.test/jobs/job",
+      ])
+      expect(calls.every((call) => call.headers.get("authorization") === "Bearer test")).toBe(true)
+    }),
+  )
+
+  it.effect("retains a dynamic submit origin for polling without trusting a detached job URL", () =>
+    Effect.gen(function* () {
+      const calls: Array<Call> = []
+      const client = completedJob(calls)
+      const dynamic = queued(true, () => "https://queued.test/jobs/job", { path: () => "https://queued.test/submit" })
+      const response = yield* settle(ai.image.generate({ model: dynamic, prompt: "A lighthouse" }), 5).pipe(
+        Effect.provide(client),
+      )
+      expect(response.images).toHaveLength(1)
+      const detached = yield* ai.image.status(dynamic, "job").pipe(Effect.flip, Effect.provide(client))
+      expect(detached.reason._tag).toBe("InvalidRequest")
+      expect(calls.map((call) => call.url)).toEqual([
+        "https://queued.test/submit",
+        "https://queued.test/jobs/job",
+        "https://queued.test/jobs/job",
+      ])
     }),
   )
 

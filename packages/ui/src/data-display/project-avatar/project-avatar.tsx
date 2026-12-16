@@ -134,10 +134,12 @@ export function getProjectAvatarGenerated(project?: {
 }
 
 export const displayName = (project: { name?: string; worktree: string }) => {
-  const trimmed = project.worktree.replace(/[/\\]+$/, "")
-  const filename = trimmed.slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1)
-
-  return project.name || filename || project.worktree
+  if (project.name) return project.name
+  const path = project.worktree
+  let end = path.length
+  while (end && (path[end - 1] === "/" || path[end - 1] === "\\")) end--
+  const start = Math.max(path.lastIndexOf("/", end - 1), path.lastIndexOf("\\", end - 1)) + 1
+  return path.slice(start, end) || path
 }
 
 export interface ProjectAvatarProps extends ComponentProps<"div"> {

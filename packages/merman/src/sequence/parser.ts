@@ -13,7 +13,8 @@ import type {
   SequenceStep,
 } from "./types.js"
 
-const MESSAGE_RE = /^(.+?)\s*(-->>|->>|--x|-x|--\)|-\)|-->|->)([+-]?)\s*(.+?)\s*:\s*(.*)$/
+const MESSAGE_OPERATOR_RE = /--?(?:>>?|x|\))/
+const MESSAGE_RE = new RegExp("^(.+?)\\s*(" + MESSAGE_OPERATOR_RE.source + ")([+-]?)\\s*(.+?)\\s*:\\s*(.*)$")
 const NOTE_RE = /^note\s+(over|left\s+of|right\s+of)\s+(.+?)\s*:\s*(.*)$/i
 const PARTICIPANT_RE = /^(?:participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$/i
 const ACTIVATION_RE = /^(activate|deactivate)\s+(.+)$/i
@@ -23,7 +24,6 @@ const ELSE_RE = /^else(?:\s+(.+))?$/i
 const LOOP_RE = /^loop\s+(.+)$/i
 const AUTONUMBER_RE = /^autonumber(?:\s+(\d+)(?:\s+(\d+))?)?$/i
 const UNSUPPORTED_BIDIRECTIONAL_MESSAGE_RE = /<<-{1,2}>>/
-const MESSAGE_OPERATOR_RE = /-->>|->>|--x|-x|--\)|-\)|-->|->/
 const CSS_COLOR_NAMES = new Set([
   "black",
   "white",

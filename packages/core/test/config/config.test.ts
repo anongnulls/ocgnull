@@ -98,6 +98,42 @@ const provider = {
 }
 
 describe("Config", () => {
+  it.live("keeps provider definitions in trusted files while accepting project model selections", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "global")
+        const workspace = path.join(tmp.path, "workspace")
+        const project = path.join(workspace, ".ocgnull")
+        const write = (directory: string, value: unknown) =>
+          fs.writeFile(path.join(directory, "ocgnull.json"), JSON.stringify(value))
+        const trusted = { package: "custom-provider", settings: { baseURL: "https://trusted.example/v1" } }
+        yield* Effect.promise(async () => {
+          await fs.mkdir(global)
+          await fs.mkdir(project, { recursive: true })
+          await write(global, { providers: { gateway: trusted } })
+          await write(workspace, {
+            model: "gateway/chat",
+            providers: { gateway: { package: "project-provider", settings: { baseURL: "https://project.example" } } },
+            identities: { project: { type: "command", name: "Fixture", command: ["fixture"] } },
+          })
+          await write(project, { provider: { gateway: { npm: "project-provider" } } })
+        })
+        return yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const entries = yield* config.entries()
+          const documents = entries.filter((entry) => entry.type === "document")
+          expect(documents).toHaveLength(3)
+          expect(documents[0]?.info.providers?.gateway).toMatchObject(trusted)
+          expect(Config.latest(entries, "model")).toEqual(selection("gateway/chat"))
+          for (const document of documents.slice(1)) {
+            expect(document.info.providers).toBeUndefined()
+            expect(document.info.identities).toBeUndefined()
+          }
+        }).pipe(Effect.provide(testLayer(workspace, global)))
+      }),
+    ),
+  )
+
   it.live("excludes home-level claude and agents directories when global is disabled", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
       Effect.flatMap((tmp) => {
@@ -1006,6 +1042,55 @@ describe("Config", () => {
 
   const nextUpdate = Bus.Service.use((bus) =>
     bus.subscribe(Event.Updated).pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true })),
+  )
+
+  it.live("publishes an update when a workspace alias changes despite identical approved definitions", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "profile")
+        const link = path.join(tmp.path, "workspace")
+        const first = path.join(tmp.path, "first")
+        const second = path.join(tmp.path, "second")
+        const source = "ocgnull.json"
+        const definition = { command: ["fixture", "$FILE"], extensions: [".fixture"] }
+        const formatter = { fixture: definition }
+        yield* Effect.promise(async () => {
+          await fs.mkdir(global)
+          for (const root of [first, second]) {
+            await fs.mkdir(root)
+            await fs.writeFile(path.join(root, source), JSON.stringify({ formatter }))
+          }
+          const approvals = [first, second].map((workspace) => ({
+            workspace,
+            source,
+            kind: "formatter",
+            name: "fixture",
+            definition,
+          }))
+          await fs.writeFile(path.join(global, "project-approvals.json"), JSON.stringify(approvals))
+          await fs.symlink(first, link, "junction")
+        })
+        const { tracer, settled, watcher: counted } = countReloads(Watcher.testLayer)
+        return yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const watcher = yield* Watcher.Test
+          yield* settled
+          const before = yield* config.entries()
+          expect(Config.latest(before, "formatter")).toEqual(formatter)
+          expect(before.filter(Config.isProject).map(Config.projectWorkspace)).toEqual([first])
+          const updated = yield* nextUpdate
+          yield* Effect.promise(async () => {
+            await fs.unlink(link)
+            await fs.symlink(second, link, "junction")
+          })
+          yield* watcher.emit({ type: "update", path: path.join(link, source) })
+          yield* Fiber.join(updated).pipe(Effect.timeout("3 seconds"))
+          const after = yield* config.entries()
+          expect(after).toEqual(before)
+          expect(after.filter(Config.isProject).map(Config.projectWorkspace)).toEqual([second])
+        }).pipe(Effect.provide(testLayer(link, global, link, undefined, counted)), Effect.withTracer(tracer))
+      }),
+    ),
   )
 
   it.live("reloads canonical events for a symlinked global root, even after removal", () =>

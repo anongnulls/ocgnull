@@ -116,7 +116,12 @@ describe("file tools", () => {
         Effect.provide(
           AppNodeBuilder.build(LayerNode.group([Tool.node, fileToolsNode]), [
             ...other.replacements,
-            Formatter.node.replace(Layer.mock(Formatter.Service, { file: () => Effect.succeed(false) })),
+            Formatter.node.replace(
+              Layer.mock(Formatter.Service, {
+                prepare: () => Effect.succeed(undefined),
+                file: () => Effect.succeed(false),
+              }),
+            ),
             Config.node.replace(Config.testLayer()),
             Global.node.replace(Global.layerWith({ data: Global.Path.data })),
           ]),
@@ -151,7 +156,13 @@ describe("Code Mode Bun", () => {
               await notes.delete()
               return [...first, second, await notes.exists(), new Bun.Glob("notes.txt").scanSync()]`,
           },
-          { sessionID, ...toolIdentity, id: Tool.CallID.make("call_bun"), progress: () => Effect.void, tool: noToolCalls },
+          {
+            sessionID,
+            ...toolIdentity,
+            id: Tool.CallID.make("call_bun"),
+            progress: () => Effect.void,
+            tool: noToolCalls,
+          },
         )
 
         expect(JSON.parse(result.output.output)).toEqual([4, 4, "one\n", true, 4, true, "two\n", false, []])
@@ -174,7 +185,12 @@ describe("Code Mode Bun", () => {
             LayerNode.group([FileAccess.node, FileMutation.node, FileWrite.node, Location.node, Permission.node]),
             [
               ...other.replacements,
-              Formatter.node.replace(Layer.mock(Formatter.Service, { file: () => Effect.succeed(false) })),
+              Formatter.node.replace(
+                Layer.mock(Formatter.Service, {
+                  prepare: () => Effect.succeed(undefined),
+                  file: () => Effect.succeed(false),
+                }),
+              ),
             ],
           ),
         ),

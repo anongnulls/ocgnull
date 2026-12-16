@@ -20,7 +20,20 @@ const cmd = (...args: string[]) => ChildProcess.make(NODE, args)
 // The child registers its SIGTERM handler before it announces readiness, and publishes the pid with a rename, so a
 // test that signals it right after reading "ready" never races the handler or reads a partly written file.
 const settleOnSigterm = (ready: string, settled: string) =>
-  `const fs=require('fs');process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(settled)},'settled');process.exit(0)});fs.writeFileSync(${JSON.stringify(ready + ".tmp")},String(process.pid));fs.renameSync(${JSON.stringify(ready + ".tmp")},${JSON.stringify(ready)});setInterval(()=>{},60000)`
+  cmd(
+    "-e",
+    `const fs = require("fs")
+    const [ready, settled] = process.argv.slice(1)
+    process.on("SIGTERM", () => {
+      fs.writeFileSync(settled, "settled")
+      process.exit(0)
+    })
+    fs.writeFileSync(ready + ".tmp", String(process.pid))
+    fs.renameSync(ready + ".tmp", ready)
+    setInterval(() => {}, 60000)`,
+    ready,
+    settled,
+  )
 
 const waitForFile = (file: string) =>
   Effect.promise(async () => {
@@ -148,10 +161,10 @@ describe("AppProcess", () => {
           (directory) => {
             const ready = path.join(directory, "ready")
             const settled = path.join(directory, "settled")
-            const script = settleOnSigterm(ready, settled)
+            const child = settleOnSigterm(ready, settled)
             return Effect.gen(function* () {
               const svc = yield* AppProcess.Service
-              const exit = yield* Effect.exit(svc.run(cmd("-e", script), { timeout: "250 millis" }))
+              const exit = yield* Effect.exit(svc.run(child, { timeout: "250 millis" }))
               expect(Exit.isFailure(exit)).toBe(true)
               expect(yield* waitForFile(ready)).toMatch(/^\d+$/)
               expect(yield* waitForFile(settled)).toBe("settled")
@@ -169,10 +182,10 @@ describe("AppProcess", () => {
           (directory) => {
             const ready = path.join(directory, "ready")
             const settled = path.join(directory, "settled")
-            const script = settleOnSigterm(ready, settled)
+            const child = settleOnSigterm(ready, settled)
             return Effect.gen(function* () {
               const svc = yield* AppProcess.Service
-              const fiber = yield* svc.run(cmd("-e", script)).pipe(Effect.forkChild)
+              const fiber = yield* svc.run(child).pipe(Effect.forkChild)
               expect(yield* waitForFile(ready)).toMatch(/^\d+$/)
               yield* Fiber.interrupt(fiber)
               expect(yield* waitForFile(settled)).toBe("settled")

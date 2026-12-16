@@ -85,6 +85,7 @@ export const Plugin = {
               const root = target.absolute
               const result = yield* ToolSearch.bounded(input.limit ?? FileSystem.DEFAULT_SEARCH_LIMIT, (limit) =>
                 ripgrep.glob({
+                  ...ToolSearch.scope(target, context, permission),
                   environment: target.environment,
                   cwd: root,
                   pattern: input.pattern,

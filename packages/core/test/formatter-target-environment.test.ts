@@ -48,31 +48,52 @@ const fileToolsNode = makeLocationNode({
 const sessionID = Session.ID.make("ses_formatter_target_environment_test")
 const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 
+const execute = (registry: Tool.Interface, name: string, input: unknown) =>
+  executeTool(registry, {
+    sessionID,
+    ...toolIdentity,
+    call: { type: "tool-call", id: `call-${name}`, name, input },
+  })
+
 // Writes notes.md and then patches it, with a formatter configured that appends to the file it is given, and
 // reports every process the server started. The formatter's process still really runs, so a formatted file shows it.
-const run = (other: ReturnType<typeof elsewhere>) => {
+const run = (other: ReturnType<typeof elsewhere>, mode: "append" | "replace" | "fallback" = "append") => {
   const started: ChildProcess.Command[] = []
-  const execute = (registry: Tool.Interface, name: string, input: unknown) =>
-    executeTool(registry, {
-      sessionID,
-      ...toolIdentity,
-      call: { type: "tool-call", id: `call-${name}`, name, input },
-    })
-
   return Effect.gen(function* () {
     const formatter = yield* Formatter.Service
-    yield* formatter.transform((editor) =>
+    const location = yield* Location.Service
+    yield* formatter.transform((editor) => {
+      if (mode === "fallback") {
+        editor.set({
+          name: "failed-save",
+          extensions: [".md"],
+          enabled: Effect.succeed([
+            process.execPath,
+            "-e",
+            "const fs = require('fs'), file = process.argv.at(-1), tmp = file + '.tmp'; fs.writeFileSync(tmp, fs.readFileSync(file, 'utf8') + 'first\\n'); fs.renameSync(tmp, file); process.exit(1)",
+            "$FILE",
+          ]),
+        })
+        editor.set({
+          name: "project",
+          extensions: [".md"],
+          project: { tmp: location.directory, workspace: location.directory },
+          enabled: Effect.die("unexpected post-save project fallback"),
+        })
+      }
       editor.set({
         name: "append",
         extensions: [".md"],
         enabled: Effect.succeed([
           process.execPath,
           "-e",
-          "require('fs').appendFileSync(process.argv.at(-1), 'formatted\\n')",
+          mode === "replace"
+            ? "const fs = require('fs'), file = process.argv.at(-1), tmp = file + '.tmp'; fs.writeFileSync(tmp, fs.readFileSync(file, 'utf8') + 'formatted\\n'); fs.renameSync(tmp, file)"
+            : "require('fs').appendFileSync(process.argv.at(-1), 'formatted\\n')",
           "$FILE",
         ]),
-      }),
-    )
+      })
+    })
     const registry = yield* Tool.Service
     expect(yield* execute(registry, "write", { path: "notes.md", content: "one\n" })).toMatchObject({
       status: "completed",
@@ -85,7 +106,7 @@ const run = (other: ReturnType<typeof elsewhere>) => {
     return started
   }).pipe(
     Effect.provide(
-      AppNodeBuilder.build(LayerNode.group([Tool.node, Formatter.node, fileToolsNode]), [
+      AppNodeBuilder.build(LayerNode.group([Tool.node, Formatter.node, Location.node, fileToolsNode]), [
         ...other.replacements,
         AppProcess.node.replace(
           Layer.effect(
@@ -107,6 +128,70 @@ const run = (other: ReturnType<typeof elsewhere>) => {
 }
 
 describe("formatter", () => {
+  it.live("uses the surviving patch name for a trusted formatter and reports rejected replacements", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const host = Context.get(yield* Layer.build(hostEnvironmentLayer), Environment.Service)
+        const other = elsewhere(tmp.path, host)
+        yield* Effect.gen(function* () {
+          const registry = yield* Tool.Service
+          const formatter = yield* Formatter.Service
+          yield* formatter.transform((editor) => {
+            editor.set({
+              name: "source",
+              project: { tmp: tmp.path, workspace: tmp.path },
+              extensions: [".case"],
+              enabled: Effect.succeed(["/bin/sh", "-c", 'printf unexpected > "$1"', "test", "$FILE"]),
+            })
+            editor.set({
+              name: "destination",
+              extensions: [".CASE"],
+              enabled: Effect.succeed([
+                process.execPath,
+                "-e",
+                "require('fs').appendFileSync(process.argv.at(-1), 'trusted')",
+                "$FILE",
+              ]),
+            })
+            editor.set({
+              name: "remove",
+              extensions: [".remove"],
+              enabled: Effect.succeed([
+                process.execPath,
+                "-e",
+                "require('fs').unlinkSync(process.argv.at(-1))",
+                "$FILE",
+              ]),
+            })
+          })
+          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "doc.case"), "one\n"))
+          expect(
+            yield* execute(registry, "patch", {
+              patchText:
+                "*** Begin Patch\n*** Update File: doc.case\n*** Move to: doc.CASE\n@@\n-one\n+two\n*** End Patch",
+            }),
+          ).toMatchObject({ status: "completed" })
+          expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "doc.CASE"), "utf8"))).toBe("two\ntrusted")
+          expect(
+            yield* execute(registry, "patch", {
+              patchText: "*** Begin Patch\n*** Add File: bad.remove\n+one\n*** End Patch",
+            }),
+          ).toMatchObject({
+            status: "error",
+            error: { message: expect.stringContaining("Failed to format bad.remove") },
+          })
+        }).pipe(
+          Effect.provide(
+            AppNodeBuilder.build(LayerNode.group([Tool.node, Formatter.node, fileToolsNode]), [
+              ...other.replacements,
+              Config.node.replace(Config.testLayer()),
+            ]),
+          ),
+        )
+      }),
+    ),
+  )
+
   it.live("does not run for a file in another environment, nor on this machine's file at the same path", () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {
@@ -117,6 +202,57 @@ describe("formatter", () => {
         expect(yield* run(other)).toEqual([])
         expect(new TextDecoder().decode((yield* other.environment.files.read(file)).bytes)).toBe("two\n")
         expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("session\n")
+      }),
+    ),
+  )
+
+  const symlinkTest = process.platform === "win32" ? it.live.skip : it.live
+  symlinkTest(
+    "matches the requested extension but passes the literal approved target to trusted Write and Patch formatters",
+    () =>
+      withTempDir((tmp) =>
+        Effect.gen(function* () {
+          const file = path.join(tmp.path, "body$&.txt")
+          const alias = path.join(tmp.path, "notes.md")
+          yield* Effect.promise(async () => {
+            await fs.writeFile(file, "before")
+            await fs.symlink(file, alias)
+          })
+          const host = Context.get(yield* Layer.build(hostEnvironmentLayer), Environment.Service)
+          expect(yield* run(elsewhere(tmp.path, host), "replace")).toMatchObject([
+            { args: expect.arrayContaining([file]) },
+            { args: expect.arrayContaining([file]) },
+          ])
+          expect(yield* Effect.promise(() => fs.readlink(alias))).toBe(file)
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("two\nformatted\nformatted\n")
+        }),
+      ),
+  )
+
+  symlinkTest("Write and Patch continue with the next trusted formatter after an unsuccessful atomic save", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const file = path.join(tmp.path, "body.data")
+        const alias = path.join(tmp.path, "notes.md")
+        yield* Effect.promise(async () => {
+          await fs.writeFile(file, "before")
+          await fs.symlink(file, alias)
+        })
+        const host = Context.get(yield* Layer.build(hostEnvironmentLayer), Environment.Service)
+        expect(yield* run(elsewhere(tmp.path, host), "fallback")).toHaveLength(4)
+        expect(yield* Effect.promise(() => fs.readlink(alias))).toBe(file)
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("two\nfirst\nformatted\nfirst\nformatted\n")
+      }),
+    ),
+  )
+
+  it.live("reads back the replacement from a trusted formatter that saves atomically", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const file = path.join(tmp.path, "notes.md")
+        const host = Context.get(yield* Layer.build(hostEnvironmentLayer), Environment.Service)
+        expect(yield* run(elsewhere(tmp.path, host), "replace")).toHaveLength(2)
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("two\nformatted\nformatted\n")
       }),
     ),
   )

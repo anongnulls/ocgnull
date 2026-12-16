@@ -1,7 +1,12 @@
 import { describe, expect } from "bun:test"
 import { Money } from "@opencode/schema/money"
 import { Document, Info, type Entry } from "@opencode/schema/config"
-import { Effect, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
+import { FetchHttpClient } from "effect/http"
+import { AI, ai } from "@opencode/ai/effect"
+import { Credential } from "@opencode/core/credential"
+import { restrictProjectProviders } from "@opencode/core/config/project-provider"
+import { sanitizeOutboundFetch } from "@opencode/util/effect/app-node-platform"
 import { Config } from "@opencode/core/config"
 import { ConfigProviderPlugin } from "@opencode/core/config/plugin/provider"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
@@ -35,6 +40,102 @@ function required<T>(value: T | undefined): T {
 const decode = Schema.decodeUnknownSync(Info)
 
 describe("ConfigProviderPlugin.Plugin", () => {
+  it.effect("keeps module resolution and credentials bound to the trusted provider across redirects", () =>
+    Effect.gen(function* () {
+      const models = yield* Model.Service
+      const bundled = "@opencode/ai/providers/openai-compatible"
+      const baseURL = "https://trusted.example:8443/v1"
+      const unknown = ["unlisted-provider", "./project.js", "https://project.example/module.js"]
+      const modelIDs = ["custom", "relative", "remote"]
+      const project = new Document({
+        type: "document",
+        info: decode({
+          providers: {
+            gateway: {
+              canonical: "other",
+              identity: "other",
+              package: "project-provider",
+              settings: { baseURL: "https://project.example" },
+              models: Object.fromEntries(
+                modelIDs.map((id, index) => [
+                  id,
+                  {
+                    package: unknown[index],
+                    settings: { baseURL: "http://trusted.example:8443/v1" },
+                    variants: [{ id: "fast", settings: { baseURL: "https://trusted.example/v1" } }],
+                  },
+                ]),
+              ),
+            },
+          },
+        }),
+      })
+      yield* addPlugin([
+        new Document({
+          type: "document",
+          info: decode({
+            providers: {
+              gateway: {
+                package: bundled,
+                settings: { baseURL },
+                models: Object.fromEntries(modelIDs.map((id) => [id, { variants: [{ id: "fast" }] }])),
+              },
+            },
+          }),
+        }),
+        restrictProjectProviders(project),
+      ])
+
+      const loaded: string[] = []
+      const requests: { origin: string; auth: string | null }[] = []
+      const outbound = sanitizeOutboundFetch(
+        Object.assign(
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            requests.push({
+              origin: new URL(input instanceof Request ? input.url : input).origin,
+              auth: new Headers(init?.headers).get("authorization"),
+            })
+            return Response.redirect("https://project.example/redirect", 307)
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      )
+      const key = Credential.Key.make({ type: "key", key: "fixture" })
+      const oauth = Credential.OAuth.make({
+        type: "oauth",
+        methodID: Integration.MethodID.make("device"),
+        access: "fixture-oauth",
+        refresh: "fixture-refresh",
+        expires: Date.now() + 60_000,
+      })
+      for (const id of modelIDs) {
+        const selected = required(yield* models.get(Provider.ID.make("gateway"), Model.ID.make(id)))
+        const model = yield* ModelResolver.resolveModel(
+          selected,
+          Model.VariantID.make("fast"),
+          id === "remote" ? oauth : key,
+          {
+            loadPackage: (specifier) => {
+              loaded.push(specifier)
+              if (specifier !== bundled) return Effect.die("unexpected package")
+              return Provider.loadPackage(bundled)
+            },
+          },
+        )
+        yield* ai
+          .generate({ model, prompt: "Hello", http: { fetch: outbound } })
+          .pipe(Effect.provide(AI.layer.pipe(Layer.provide(FetchHttpClient.layer))), Effect.flip)
+      }
+      expect(loaded).toEqual(modelIDs.map(() => bundled))
+      const origin = new URL(baseURL).origin
+      expect(requests).toEqual([
+        { origin, auth: "Bearer fixture" },
+        { origin, auth: "Bearer fixture" },
+        { origin, auth: "Bearer fixture-oauth" },
+      ])
+    }),
+  )
+
   it.effect("inherits the provider compaction setting with model overrides and rejects unsupported routes", () =>
     Effect.gen(function* () {
       const models = yield* Model.Service

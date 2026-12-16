@@ -38,7 +38,7 @@ const sent = Effect.fnUntraced(function* (model: LanguageModel) {
 
 // The api-version an Azure model sends.
 const azureQuery = (model: LanguageModel) =>
-  withConfigEnv({ AZURE_OPENAI_API_KEY: "fixture" }, () => sent(model)).pipe(
+  withConfigEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", AZURE_OPENAI_API_KEY: "fixture" }, () => sent(model)).pipe(
     Effect.map((request) => new URL(request.url).searchParams.get("api-version")),
   )
 
@@ -231,7 +231,7 @@ describe("ModelResolver", () => {
   )
 
   it.effect("resolves environment templates before native providers inspect endpoints", () =>
-    withEnv({ AZURE_HOST: "resource.openai.azure.com" }, () =>
+    withEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", AZURE_HOST: "resource.openai.azure.com" }, () =>
       Effect.gen(function* () {
         const resolved = yield* ModelResolver.fromCatalogModel(
           model(Provider.aisdk("@ai-sdk/azure"), {
@@ -335,7 +335,7 @@ describe("ModelResolver", () => {
 
   it.effect("signs AI SDK Bedrock credentials that name no region in the environment's region", () =>
     // The URL reads the region when the model is made, and signing reads it when the request is sent.
-    withEnv({ AWS_REGION: "eu-west-1" }, () =>
+    withEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", AWS_REGION: "eu-west-1" }, () =>
       withConfigEnv({ AWS_REGION: "eu-west-1" }, () =>
         Effect.gen(function* () {
           const signed = Effect.fnUntraced(function* (packageName: string, modelID: string) {
@@ -405,7 +405,7 @@ describe("ModelResolver", () => {
   )
 
   it.effect("treats an empty configured API key as omitted", () =>
-    withConfigEnv({ OPENAI_API_KEY: "environment-key" }, () =>
+    withConfigEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", OPENAI_API_KEY: "environment-key" }, () =>
       Effect.gen(function* () {
         const resolved = yield* ModelResolver.fromCatalogModel(
           model(Provider.aisdk("@ai-sdk/openai"), {
@@ -585,6 +585,25 @@ describe("ModelResolver", () => {
         settings: { apiKey: "configured-key", baseURL: `https://gateway.example.com/${name.split("/").at(-1)}` },
         headers: { authorization: "Bearer stale", "x-gateway-key": "header" },
       }),
+    )
+
+    it.effect("blocks custom SDK modules from falling back to ambient credentials by default", () =>
+      withEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: undefined }, () =>
+        Effect.gen(function* () {
+          const resolver = yield* ModelResolver.Service
+          const selected = model(Provider.aisdk("custom-sdk"), { providerID: Provider.ID.make("acme-ai") })
+          const refused = yield* Effect.flip(resolver.resolveModel(selected))
+          expect(refused).toBeInstanceOf(Integration.AuthorizationError)
+        }).pipe(
+          Effect.provide(
+            resolverLayer({
+              provider: acmeProvider({ experimental: undefined }),
+              identities: identities(unused),
+              integrations: integrations(() => Effect.undefined),
+            }),
+          ),
+        ),
+      ),
     )
 
     it.effect("sends a provider's identity token as its bearer token, in place of any configured key", () => {
@@ -828,7 +847,7 @@ describe("ModelResolver", () => {
   )
 
   it.effect("resolves provider URLs from environment without mutating the catalog model", () =>
-    withEnv({ ACME_HOST: "api.acme.test" }, () =>
+    withEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", ACME_HOST: "api.acme.test" }, () =>
       Effect.gen(function* () {
         const catalog = model(Provider.aisdk("@ai-sdk/openai-compatible"), {
           settings: { baseURL: "https://${ACME_HOST}/v1" },
@@ -1756,7 +1775,7 @@ describe("ModelResolver", () => {
   )
 
   it.effect("rejects placeholders introduced by environment expansion before loading providers", () =>
-    withEnv({ PROVIDER_HOST: "${MISSING_HOST}", MISSING_HOST: undefined }, () =>
+    withEnv({ OCGNULL_ALLOW_AMBIENT_AUTH: "1", PROVIDER_HOST: "${MISSING_HOST}", MISSING_HOST: undefined }, () =>
       Effect.gen(function* () {
         const failure = yield* ModelResolver.fromCatalogModel(
           model(Provider.aisdk("@ai-sdk/perplexity"), {

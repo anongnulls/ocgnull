@@ -1,16 +1,24 @@
 export * as VideoGenerateTool from "./video-generate.js"
 
+import { createHash, randomUUID } from "node:crypto"
 import path from "path"
 import { Media, ToolFailure, VideoAspectRatio } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { Document, Entry } from "@opencode/schema/config"
 import type { VideoID } from "@opencode/schema/generate"
 import { Global } from "@opencode/util/global"
-import { Effect, Schema, Scope, Stream } from "effect"
+import { Cause, Effect, Result, Schema, Scope, Stream } from "effect"
 import { toolFailure } from "../runtime.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { Environment } from "../../environment/index.js"
+import {
+  bindLocalPath,
+  localBinding,
+  localStagingPath,
+  verifyLocalVersion,
+  writeNewLocalStream,
+} from "../../environment/local.js"
 import { FileAccess } from "../../file-access.js"
 import { BlobStore } from "../../blob-store.js"
 import { Job } from "../../job.js"
@@ -85,18 +93,87 @@ export const Input = Schema.Struct({
 
 export const Output = Schema.String
 
+// A crash can leave an unpublished file or a second link to a completed copy.
+// The name alone never proves ownership, so report it without touching it.
+function stagingAdvice(body: string, paths: Iterable<string> = []) {
+  const lines = [body]
+  for (const path of paths) {
+    if (!body.includes(path))
+      lines.push(`Check for a leftover staging file at ${path}. Verify ownership before removing it.`)
+  }
+  return lines.join("\n")
+}
+
 /** The completion notice for a background video job, tagged with its job ID like `<background-result kind="image" id=…>` notices. */
-export function notice(input: { id: string; state: string; body: string }) {
-  return BackgroundResult.render(`kind="video" id="${input.id}" state="${input.state}"`, input.body)
+export function notice(input: { id: string; state: string; body: string; staging?: readonly string[] }) {
+  return BackgroundResult.render(
+    `kind="video" id="${input.id}" state="${input.state}"`,
+    stagingAdvice(input.body, input.staging),
+  )
 }
 
 export interface TrackAuthorization {
+  readonly target?: FileAccess.Target
   readonly access: FileAccess.Interface
   readonly permission: Permission.Interface
   readonly context: FileAccess.Invocation
   readonly base: Environment.Place
   readonly authorizedExternal: ReadonlySet<string>
 }
+
+// A content match alone permits skipping a copy, never editing an existing file.
+// Include the resolved path, parent, link and file identities in an overwrite checkpoint.
+function overwriteIdentity(files: Environment.Files, blob: BlobStore.ID, index: number) {
+  const local = localBinding(files)
+  if (!local?.file?.isFile() || local.file.birthtimeNs <= 0n) return
+  const hash = createHash("sha256").update(JSON.stringify([blob, index, local.requested, local.canonical]))
+  for (const info of [local.directory ?? local.parent, local.link?.file, local.file]) {
+    if (info) hash.update(`:${info.dev}:${info.ino}:${info.birthtimeNs}`)
+  }
+  return hash.update(`:${local.file.nlink}`).digest("hex")
+}
+
+const digest = <E>(stream: Stream.Stream<Uint8Array, E>) =>
+  Effect.gen(function* () {
+    const hash = createHash("sha256")
+    let size = 0
+    yield* Stream.runForEach(stream, (chunk) =>
+      Effect.sync(() => {
+        size += chunk.length
+        hash.update(chunk)
+      }),
+    )
+    return { size, hash: hash.digest("hex") }
+  })
+
+const verifyCopy = Effect.fnUntraced(function* (
+  files: Environment.Files,
+  path: string,
+  blobs: BlobStore.Interface,
+  blob: BlobStore.Info,
+  checkpointed: boolean,
+) {
+  const before = localBinding(files)?.file
+  const stat = yield* files.stat(path)
+  if (stat.type !== "file" && !(checkpointed && stat.type === "symlink")) return "unknown"
+  const size = stat.type === "file" ? stat.size : (yield* files.read(path, { offset: 0, length: 0 })).info.size
+  if (size > blob.bytes || (size < blob.bytes && !checkpointed)) return "unknown"
+  if (size > 0) {
+    const expected = yield* digest(yield* blobs.content(blob.id, { offset: 0, length: size }))
+    const actual = yield* digest(Environment.stream(files, path, { bytesToRead: size + 1 }))
+    if (expected.size !== size || actual.size !== size || actual.hash !== expected.hash) return "unknown"
+  }
+  // A descriptor can keep reading the old file after its directory entry moves.
+  const after = yield* files.stat(path)
+  if (after.type !== stat.type || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return "unknown"
+  // stat checks the link itself. Also recheck the file the stream actually read.
+  yield* verifyLocalVersion(files, before).pipe(
+    Effect.mapError(
+      () => new Error("Could not verify the video file after reading it. Inspect the destination before retrying."),
+    ),
+  )
+  return size === blob.bytes ? "complete" : "partial"
+})
 
 /**
  * Wait for a video the server is generating, then copy each of its videos from the blob store into the workspace, as a
@@ -107,7 +184,7 @@ export const track = Effect.fnUntraced(function* (input: {
   readonly sessions: Pick<Session.Interface, "synthetic">
   readonly videos: VideoGeneration.Interface
   readonly blobs: BlobStore.Interface
-  readonly files: Environment.Files
+  readonly environment: Environment.Interface
   readonly scope: Scope.Scope
   readonly notificationID: SessionMessage.ID
   readonly sessionID: SessionSchema.ID
@@ -115,61 +192,140 @@ export const track = Effect.fnUntraced(function* (input: {
   readonly path: string
   readonly title?: string
   readonly authorization?: TrackAuthorization
+  readonly overwrites?: readonly string[]
+  readonly staging?: readonly string[]
 }) {
+  const staging = new Set(input.staging)
+  const warnings: string[] = []
+  const report = (text: string) => stagingAdvice([text, ...warnings].join("\n"), staging)
   const auth = input.authorization
   const cwd = auth ? yield* Environment.CurrentWorkingDirectory : undefined
   const run = Effect.gen(function* () {
     const job = yield* input.videos.wait(input.videoID)
     if (job.status === "error") return yield* Effect.fail(new Error(job.error))
     // The copy is a workspace write, streamed so a video is never held in memory.
-    const files = yield* Effect.forEach(job.blobs, (blob, index) =>
+    const files: string[] = []
+    const errors: string[] = []
+    yield* Effect.forEach(job.blobs, (blob, index) =>
       Effect.gen(function* () {
         const file = VideoGeneration.videoPath(input.path, index)
+        const approved = index === 0 ? auth?.target : undefined
         const saved = auth
-          ? yield* Effect.gen(function* () {
-              const actual = yield* auth.access.resolve({
-                path: file,
-                base: auth.base,
-                kind: "file",
-              })
-              if (actual.externalDirectory) {
-                yield* auth.authorizedExternal.has(actual.externalDirectory.resource)
-                  ? auth.permission.assertNotDenied({
-                      action: "external_directory",
-                      resources: [actual.externalDirectory.resource],
-                      ...Permission.invocation(auth.context),
-                    })
-                  : auth.access.authorizeExternal([actual], auth.context)
-              }
-              const replaces =
-                index > 0 &&
-                (yield* input.files.stat(actual.absolute).pipe(
-                  Effect.as(true),
-                  Effect.catchTag("Environment.NotFound", () => Effect.succeed(false)),
-                ))
-              const request = {
-                action: "edit",
-                resources: [actual.resource],
-                ...Permission.invocation(auth.context),
-              }
-              yield* replaces
-                ? auth.permission.assert({ ...request, save: [FileAccess.always(actual)] })
-                : auth.permission.assertNotDenied(request)
-              return actual.absolute
+          ? (approved ?? (yield* auth.access.resolve({ path: file, base: auth.base, kind: "file" })))
+          : undefined
+        if (auth && saved) {
+          const external = FileAccess.externalDirectoryRequest([saved])
+          if (external) {
+            yield* external.resources.every((resource) => auth.authorizedExternal.has(resource))
+              ? auth.permission.assertNotDenied({
+                  action: "external_directory",
+                  resources: external.resources,
+                  ...Permission.invocation(auth.context),
+                })
+              : auth.access.authorizeExternal([saved], auth.context)
+          }
+        }
+        const path = saved?.absolute ?? file
+        const temporary =
+          !saved && input.environment.local ? yield* bindLocalPath(input.environment.files, path) : undefined
+        const destination = saved?.environment.files ?? temporary?.files ?? input.environment.files
+        const replaces = !approved && (yield* FileAccess.wouldReplace(destination, path))
+        const local = localBinding(destination)
+        const identity = overwriteIdentity(destination, blob.id, index)
+        if (temporary && temporary.canonical !== path) {
+          return yield* Effect.fail(new Error(`Refusing to redirect temporary video output ${path}.`))
+        }
+        // On restart, skip only byte-for-byte completed copies. To retry a partial
+        // in-place overwrite, also require the original identity and fresh approval.
+        if (replaces && !auth?.target) {
+          if (auth && saved) {
+            yield* auth.permission.assert({
+              action: "read",
+              resources: FileAccess.resources(saved),
+              save: [FileAccess.always(saved)],
+              ...Permission.invocation(auth.context),
             })
-          : file
+          }
+          const checkpointed = !!(auth && identity && input.overwrites?.includes(identity))
+          const state = yield* verifyCopy(destination, path, input.blobs, blob, checkpointed)
+          if (state === "complete") return path
+          if (state !== "partial" || !local?.file) {
+            return yield* Effect.fail(new Error(`Refusing to overwrite ${path}.`))
+          }
+          local.expectedWrite = local.file
+        }
+        if (auth && saved) {
+          const request = {
+            action: "edit",
+            resources: FileAccess.resources(saved),
+            ...Permission.invocation(auth.context),
+          }
+          yield* replaces || (!approved && FileAccess.canonical(saved) !== path)
+            ? auth.permission.assert({ ...request, save: [FileAccess.always(saved)] })
+            : auth.permission.assertNotDenied(request)
+        }
         const content = yield* input.blobs.content(blob.id)
-        yield* input.files.write(saved, new Uint8Array())
-        yield* content.pipe(Stream.runForEach((chunk) => input.files.append(saved, chunk)))
-        return saved
-      }),
+        if (local && !local.file) {
+          const id = randomUUID()
+          const stage = localStagingPath(local.canonical, id)
+          const checkpoint = () =>
+            input.jobs.checkpointVideoCopy(input.videoID, input.notificationID, { staging: [...staging] })
+          staging.add(stage)
+          yield* checkpoint()
+          let cleanupFailed = false
+          yield* writeNewLocalStream(path, content, local, {
+            id,
+            onWarning: (message) => {
+              cleanupFailed = true
+              warnings.push(message)
+            },
+            onUnverified: (message) => warnings.push(message),
+          })
+          if (!cleanupFailed) {
+            staging.delete(stage)
+            // Publication succeeded even if the registry is already settling.
+            yield* checkpoint().pipe(Effect.ignore)
+          }
+        } else {
+          if (identity)
+            yield* input.jobs.checkpointVideoCopy(input.videoID, input.notificationID, { overwrite: identity })
+          yield* destination.write(path, new Uint8Array())
+          yield* content.pipe(Stream.runForEach((chunk) => destination.append(path, chunk)))
+        }
+        return path
+      }).pipe(
+        // Permission.assert tunnels a no-feedback decline as a defect for foreground
+        // tools. This background job can finish its other copies independently.
+        Effect.catchCauseFilter(
+          (cause) => {
+            const [reason] = cause.reasons
+            return cause.reasons.length === 1 &&
+              Cause.isDieReason(reason) &&
+              reason.defect instanceof Permission.DeclinedError
+              ? Result.succeed(reason.defect)
+              : Result.fail(cause)
+          },
+          () => Effect.fail(new Error("Permission declined")),
+        ),
+        Effect.match({
+          onSuccess: (path) => files.push(path),
+          onFailure: (error) => errors.push(`${VideoGeneration.videoPath(input.path, index)}: ${error.message}`),
+        }),
+      ),
     )
-    return files.length === 1
-      ? `Video request finished. Saved video: ${files[0]}.`
-      : `Video request finished. Saved ${files.length} videos: ${files.join(", ")}.`
+    const saved =
+      files.length === 1 ? `Saved video: ${files[0]}.` : `Saved ${files.length} videos: ${files.join(", ")}.`
+    if (errors.length) {
+      const progress = files.length ? ` ${saved}` : ""
+      return yield* Effect.fail(
+        new Error(`${errors.join("\n")}${progress} The generated videos remain in the blob store.`),
+      )
+    }
+    return `Video request finished. ${saved}`
   }).pipe(
     // The job keeps this text, so a restart can still deliver the outcome.
-    Effect.mapError((error) => new Error(`Video request failed for ${input.path}: ${error.message}`)),
+    Effect.map(report),
+    Effect.mapError((error) => new Error(report(`Video request failed for ${input.path}: ${error.message}`))),
   )
   yield* input.jobs.start({
     id: input.videoID,
@@ -182,6 +338,8 @@ export const track = Effect.fnUntraced(function* (input: {
       sessionID: input.sessionID,
       path: input.path,
       videoID: input.videoID,
+      ...(input.overwrites ? { overwrites: input.overwrites } : {}),
+      ...(input.staging ? { staging: input.staging } : {}),
       ...(auth
         ? {
             target: {
@@ -209,6 +367,7 @@ export const track = Effect.fnUntraced(function* (input: {
       text: notice({
         id: input.videoID,
         state: info.status,
+        staging: [...staging],
         body:
           info.status === "completed"
             ? (info.output ?? "")
@@ -369,9 +528,27 @@ export const Plugin = {
               })
               if (target && sibling) {
                 yield* access.authorizeExternal([target, sibling], context)
+                // Only the primary output is guaranteed. Check its binding before
+                // submitting the paid request, leaving optional outputs to the worker.
+                const local = localBinding(target.environment.files)
+                if (local?.hasFileAncestor) {
+                  return yield* new ToolFailure({
+                    message: `A file blocks the output directory for ${target.absolute}. Choose another directory.`,
+                  })
+                }
+                if (local?.link && !local.file) {
+                  return yield* new ToolFailure({
+                    message: `The video output ${target.absolute} is a dangling symlink. Use a direct file path to create a new video.`,
+                  })
+                }
+                if (local?.file && !local.file.isFile()) {
+                  return yield* new ToolFailure({
+                    message: `The video output ${target.absolute} must be a regular file or a new file path.`,
+                  })
+                }
                 yield* permission.assert({
                   action: "edit",
-                  resources: [target.resource],
+                  resources: FileAccess.resources(target),
                   save: [FileAccess.always(target)],
                   ...Permission.invocation(context),
                 })
@@ -410,7 +587,7 @@ export const Plugin = {
                 sessions,
                 videos,
                 blobs,
-                files: target?.environment.files ?? environment.files,
+                environment: target?.environment ?? environment,
                 scope,
                 notificationID: SessionMessage.ID.create(),
                 sessionID: context.sessionID,
@@ -420,6 +597,7 @@ export const Plugin = {
                 ...(target && sibling && base
                   ? {
                       authorization: {
+                        target,
                         access,
                         permission,
                         context,

@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto"
 import { Plugin } from "@opencode/plugin/tui"
 import { useTerminalDimensions } from "../../../util/terminal-dimensions"
 import { batch, createSignal, For, Show } from "solid-js"
@@ -99,7 +100,7 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
   const [outcomes, setOutcomes] = createSignal<Record<string, "completed" | "failed">>(FIXTURE_OUTCOMES)
   const number = (sessionID: string) => tabs().findIndex((tab) => tab.sessionID === sessionID) + 1
 
-  function finishRun(sessionID: string, failed = Math.random() >= 0.75) {
+  function finishRun(sessionID: string, failed = randomInt(4) === 3) {
     if (!tabs().some((item) => item.sessionID === sessionID)) return
     const unread = active() === sessionID ? undefined : failed ? ("error" as const) : ("activity" as const)
     batch(() => {
@@ -245,14 +246,14 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
     // Untitled sessions run first so their title arrival is easy to trigger.
     const untitled = candidates.filter((tab) => tab.title === undefined)
     const pool = untitled.length > 0 ? untitled : candidates
-    return pool[Math.floor(Math.random() * pool.length)]
+    return pool.length ? pool[randomInt(pool.length)] : undefined
   }
   const randomRunningTab = () => {
     const candidates = tabs().filter((tab) => {
       const status = controller.status(tab.sessionID)
       return status.busy && !status.attention
     })
-    return candidates[Math.floor(Math.random() * candidates.length)]
+    return candidates.length ? candidates[randomInt(candidates.length)] : undefined
   }
   // A fake transcript for the selected session so tab switches feel like moving between real
   // sessions; the tail line tracks the live status of the current run.

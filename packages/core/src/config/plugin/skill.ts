@@ -13,10 +13,12 @@ import { Location } from "../../location.js"
 import { AbsolutePath } from "../../schema.js"
 import { Skill } from "../../skill.js"
 import { SkillDiscovery } from "../../skill/discovery.js"
+import { ConfigMarkdown } from "../markdown.js"
 import { SkillFile } from "./skill-file.js"
 import { SkillScan } from "./skill-scan.js"
 
 type Source = Skill.DirectorySource | Skill.UrlSource
+type ConfiguredSource = { source: Source; workspace?: string }
 
 /**
  * Watches skill sources and coalesces bursts of file events into one serialized rescan.
@@ -76,7 +78,7 @@ export const Plugin = define({
     const fs = yield* FSUtil.Service
     const global = yield* Global.Service
     const location = yield* Location.Service
-    const loaded: { sources: Source[]; skills: Skill.Info[]; complete: boolean } = {
+    const loaded: { sources: ConfiguredSource[]; skills: Skill.Info[]; complete: boolean } = {
       sources: [],
       skills: [],
       complete: false,
@@ -114,37 +116,42 @@ export const Plugin = define({
     })
 
     function resolve(entries: Entry[]) {
-      const result: Source[] = []
-      const add = (source: Source) => {
-        if (result.some((item) => Skill.Source.equals(item, source))) return
-        result.push(source)
+      const result: ConfiguredSource[] = []
+      const add = (source: Source, workspace?: string) => {
+        if (result.some((item) => Skill.Source.equals(item.source, source))) return
+        result.push({ source, workspace })
       }
-      const directories = entries.flatMap((entry) => (entry.type === "directory" ? [entry.path] : []))
-      const items = entries.flatMap((entry) => (entry.type === "document" ? (entry.info.skills ?? []) : []))
-      for (const directory of directories) {
-        add(Skill.DirectorySource.make({ type: "directory", path: AbsolutePath.make(path.join(directory, "skill")) }))
-        add(Skill.DirectorySource.make({ type: "directory", path: AbsolutePath.make(path.join(directory, "skills")) }))
+      const directory = (entry: Entry, value: string) => {
+        const target = AbsolutePath.make(path.resolve(location.directory, value))
+        const workspace = Config.isProject(entry) ? location.directory : undefined
+        if (workspace && !FSUtil.contains(workspace, target)) return
+        add(Skill.DirectorySource.make({ type: "directory", path: target }), workspace)
+      }
+      for (const entry of entries) {
+        if (entry.type !== "directory") continue
+        directory(entry, path.join(entry.path, "skill"))
+        directory(entry, path.join(entry.path, "skills"))
       }
       const allowRemoteUrls = process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1"
-      for (const item of items) {
-        if (URL.canParse(item) && /^(https?:)$/.test(new URL(item).protocol)) {
-          if (allowRemoteUrls) {
-            add(Skill.UrlSource.make({ type: "url", url: item }))
+      for (const entry of entries) {
+        if (entry.type !== "document") continue
+        for (const item of entry.info.skills ?? []) {
+          if (URL.canParse(item) && /^(https?:)$/.test(new URL(item).protocol)) {
+            if (allowRemoteUrls && !Config.isProject(entry)) add(Skill.UrlSource.make({ type: "url", url: item }))
+            continue
           }
-          continue
+          if (Config.isProject(entry) && item.startsWith("~/")) continue
+          directory(entry, item.startsWith("~/") ? path.join(global.home, item.slice(2)) : item)
         }
-        const expanded = item.startsWith("~/") ? path.join(global.home, item.slice(2)) : item
-        add(
-          Skill.DirectorySource.make({
-            type: "directory",
-            path: AbsolutePath.make(path.isAbsolute(expanded) ? expanded : path.join(location.directory, expanded)),
-          }),
-        )
       }
       return result
     }
 
-    const load = Effect.fn("ConfigSkillPlugin.load")(function* (source: Source) {
+    const load = Effect.fn("ConfigSkillPlugin.load")(function* ({ source, workspace }: ConfiguredSource) {
+      if (workspace && source.type === "directory") {
+        const root = yield* fs.resolve(workspace)
+        if (!FSUtil.contains(root, yield* fs.resolve(source.path))) return []
+      }
       const allowRemoteUrls = process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1"
       if (source.type === "url" && !allowRemoteUrls) {
         yield* Effect.logWarning(
@@ -169,10 +176,13 @@ export const Plugin = define({
       const roots = (yield* Effect.forEach(directories, watchDirectory)).flat()
       const skills: Skill.Info[] = []
       for (const directory of directories) {
-        for (const filepath of yield* SkillScan.scan(directory)) {
+        for (const filepath of yield* SkillScan.scan(directory, !workspace)) {
           const resolved = yield* fs.realPath(filepath).pipe(Effect.orElseSucceed(() => filepath))
-          if (!roots.some((root) => FSUtil.contains(root, resolved))) yield* sources.watch(resolved, "file")
-          const content = yield* fs.readFileStringSafe(filepath).pipe(Effect.orElseSucceed(() => undefined))
+          if (!workspace && !roots.some((root) => FSUtil.contains(root, resolved)))
+            yield* sources.watch(resolved, "file")
+          const content = yield* ConfigMarkdown.read(fs, filepath, workspace).pipe(
+            Effect.orElseSucceed(() => undefined),
+          )
           if (!content) continue
           const parsed = SkillFile.parse(directory, filepath, content)
           if (parsed._tag === "Skipped") {
@@ -215,7 +225,7 @@ export const Plugin = define({
         if (file) {
           yield* Effect.logInfo("skills rescanned", {
             file,
-            sources: current.map(Skill.Source.key),
+            sources: current.map(({ source }) => Skill.Source.key(source)),
             skills: loaded.skills.map((skill) => skill.id),
           })
         }
@@ -260,9 +270,14 @@ export const CompatibilityPlugin = define({
         for (const directory of directories) {
           const resolved = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => undefined))
           if (!resolved) continue
+          const project = FSUtil.contains(ctx.location.directory, directory)
+          const workspace = project ? yield* fs.resolve(ctx.location.directory) : undefined
+          if (workspace && !FSUtil.contains(workspace, resolved)) continue
           yield* sources.watch(resolved, "directory")
-          for (const filepath of yield* SkillScan.scan(resolved)) {
-            const content = yield* fs.readFileStringSafe(filepath).pipe(Effect.orElseSucceed(() => undefined))
+          for (const filepath of yield* SkillScan.scan(resolved, !workspace)) {
+            const content = yield* ConfigMarkdown.read(fs, filepath, workspace).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
             if (!content) continue
             const parsed = SkillFile.parse(resolved, filepath, content)
             if (parsed._tag === "Parsed") loaded.set(parsed.skill.id, parsed.skill)

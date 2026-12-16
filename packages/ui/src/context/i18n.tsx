@@ -77,12 +77,24 @@ export function localizedListSeparator(locale: string, index: number, count: num
 export function resolveTemplate(text: string, params?: UiI18nParams) {
   if (!params) return text
 
-  return text.replace(/{{\s*([^}]+?)\s*}}/g, (_, rawKey) => {
-    const key = String(rawKey)
-    const value = params[key]
+  let result = ""
+  let copied = 0
+  let cursor = 0
+  while (cursor < text.length) {
+    const start = text.indexOf("{{", cursor)
+    if (start === -1) break
+    const end = text.indexOf("}", start + 2)
+    if (end === -1) break
+    cursor = end + 1
+    if (end === start + 2 || text[cursor] !== "}") continue
 
-    return value === undefined ? "" : String(value)
-  })
+    const key = text.slice(start + 2, end).trim()
+    const value = params[key]
+    result += text.slice(copied, start) + (value === undefined ? "" : String(value))
+    cursor++
+    copied = cursor
+  }
+  return result + text.slice(copied)
 }
 
 export function createUiI18n(source: UiI18nSource): UiI18n {

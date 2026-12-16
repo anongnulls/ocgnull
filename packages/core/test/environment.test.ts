@@ -431,6 +431,9 @@ describe("localFiles", () => {
       const target = path.join(tmp.path, "script.sh")
       yield* Effect.promise(async () => {
         await fs.writeFile(target, "old")
+        // On macOS a temp file can inherit a group outside the current user's
+        // memberships, in which case chmod silently clears setgid.
+        if (process.platform === "darwin" && process.getgid) await fs.chown(target, -1, process.getgid())
         await fs.chmod(target, 0o7755)
       })
       expect((yield* Effect.promise(() => fs.stat(target))).mode & 0o7000).toBe(0o7000)

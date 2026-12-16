@@ -4,27 +4,39 @@ import { build, createServer } from "vite"
 import { icons } from "./vite.icons"
 import manifest from "./manifest.json" with { type: "json" }
 
+const iconsOnly = {
+  name: "icons-only-fixture",
+  transformIndexHtml: {
+    order: "pre" as const,
+    handler: (html: string) =>
+      new HTMLRewriter()
+        .on("script", {
+          element: (tag) => {
+            tag.remove()
+          },
+        })
+        .transform(html),
+  },
+}
+
+test("the icon fixture removes script elements without discarding adjacent asset links", () => {
+  const links = '<link rel="icon" href="/icon.ico">'
+  const html = `<SCRIPT data-label="a > b">first()</SCRIPT >${links}<script type="module">second()</script>`
+  expect(iconsOnly.transformIndexHtml.handler(html)).toBe(links)
+})
+
 test.each(["dev", "beta", "prod", "local"])("bundles %s app icons", async (channel) => {
   const result = await build({
     root: import.meta.dirname,
     configFile: false,
     logLevel: "silent",
-    plugins: [
-      icons(channel),
-      {
-        name: "icons-only-fixture",
-        transformIndexHtml: {
-          order: "pre",
-          handler: (html) => html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ""),
-        },
-      },
-    ],
+    plugins: [icons(channel), iconsOnly],
     build: { write: false, copyPublicDir: false },
   })
 
   if (!("output" in result)) throw new Error("Expected a single build output")
 
-  await check(channel === "local" ? "dev" : channel, async (path) => {
+  await check(async (path) => {
     const file = result.output.find((file) => `/${file.fileName}` === path)
 
     if (file?.type !== "asset") throw new Error(`Missing asset: ${path}`)
@@ -39,32 +51,19 @@ test("bundles app icons under a base path", async () => {
     configFile: false,
     logLevel: "silent",
     base: "/opencode/",
-    plugins: [
-      icons("prod"),
-      {
-        name: "icons-only-fixture",
-        transformIndexHtml: {
-          order: "pre",
-          handler: (html) => html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, ""),
-        },
-      },
-    ],
+    plugins: [icons("prod"), iconsOnly],
     build: { write: false, copyPublicDir: false },
   })
 
   if (!("output" in result)) throw new Error("Expected a single build output")
 
-  await check(
-    "prod",
-    async (path) => {
-      const file = result.output.find((file) => `/${file.fileName}` === path)
+  await check(async (path) => {
+    const file = result.output.find((file) => `/${file.fileName}` === path)
 
-      if (file?.type !== "asset") throw new Error(`Missing asset: ${path}`)
+    if (file?.type !== "asset") throw new Error(`Missing asset: ${path}`)
 
-      return new Uint8Array(Buffer.from(file.source))
-    },
-    "/opencode/",
-  )
+    return new Uint8Array(Buffer.from(file.source))
+  }, "/opencode/")
 })
 
 test.each(["dev", "beta", "prod"])("serves %s app icons", async (channel) => {
@@ -83,7 +82,7 @@ test.each(["dev", "beta", "prod"])("serves %s app icons", async (channel) => {
 
     if (!url) throw new Error("Expected a local URL")
 
-    await check(channel, async (path) => {
+    await check(async (path) => {
       const response = await fetch(new URL(path, url))
       expect(response.status).toBe(200)
 
@@ -98,7 +97,7 @@ test.each(["dev", "beta", "prod"])("serves %s app icons", async (channel) => {
   }
 })
 
-async function check(channel: string, read: (path: string) => Promise<Uint8Array>, base = "/") {
+async function check(read: (path: string) => Promise<Uint8Array>, base = "/") {
   const html = new TextDecoder().decode(await read("/index.html"))
   const actual: typeof manifest = JSON.parse(new TextDecoder().decode(await read("/site.webmanifest")))
   expect(actual.icons.some((icon) => icon.purpose === "maskable")).toBe(true)
@@ -107,22 +106,26 @@ async function check(channel: string, read: (path: string) => Promise<Uint8Array
     id: base,
     start_url: base,
     scope: base,
-    icons: manifest.icons.map((icon) => ({ ...icon, src: `${base}icons/${channel}${icon.src}` })),
+    icons: [
+      { src: `${base}icons/ocgnull/favicon.svg`, sizes: "any", type: "image/svg+xml" },
+      ...manifest.icons.map((icon) => ({ ...icon, src: `${base}icons/ocgnull${icon.src}` })),
+    ],
   })
-  expect(html).toContain(`href="${base}icons/${channel}/favicon.ico"`)
-  expect(html).toContain(`href="${base}icons/${channel}/apple-touch-icon.png"`)
+  expect(html).toContain(`href="${base}icons/ocgnull/favicon.ico"`)
+  expect(html).toContain(`href="${base}icons/ocgnull/apple-touch-icon.png"`)
   expect(html).toContain(`href="${base}site.webmanifest"`)
   expect(html).not.toContain("%OPENCODE_")
 
   await Promise.all(
-    Object.entries({
-      "favicon.ico": "icon.ico",
-      "apple-touch-icon.png": "ios/AppIcon-60x60@3x.png",
-      "web-app-manifest-192x192.png": "android/mipmap-xxxhdpi/ic_launcher.png",
-      "web-app-manifest-512x512.png": "icon.png",
-    }).map(async ([name, source]) => {
-      const bytes = await read(`/icons/${channel}/${name}`)
-      expect(bytes).toEqual(await Bun.file(new URL(`../desktop/icons/${channel}/${source}`, import.meta.url)).bytes())
+    [
+      "favicon.ico",
+      "favicon.svg",
+      "apple-touch-icon.png",
+      "web-app-manifest-192x192.png",
+      "web-app-manifest-512x512.png",
+    ].map(async (name) => {
+      const bytes = await read(`/icons/ocgnull/${name}`)
+      expect(bytes).toEqual(await Bun.file(new URL(`../ui/src/assets/favicon/${name}`, import.meta.url)).bytes())
 
       if (!name.endsWith(".png")) return
       const size = name === "apple-touch-icon.png" ? 180 : Number(name.match(/(192|512)/)?.[0])

@@ -1109,6 +1109,28 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
+  it.effect("infers unsigned thinking compatibility only for matching hosts and routes", () =>
+    Effect.gen(function* () {
+      for (const [baseURL, allowed] of [
+        ["https://api.xiaomimimo.com/v1", true],
+        ["https://api.kimi.com/coding/v1", true],
+        ["https://api.moonshot.cn/anthropic", true],
+        ["https://api.xiaomimimo.com.example.test/v1", false],
+        ["https://custom.test/api.kimi.com/coding/v1", false],
+        ["https://api.moonshot.cn/anthropic-other", false],
+      ] as const) {
+        const prepared = yield* compileUnsignedReasoning(
+          LanguageModel.make({
+            id: "ordinary",
+            provider: "custom",
+            api: AnthropicMessages.api.with({ baseURL, auth: Auth.header("x-api-key", "test") }),
+          }),
+        )
+        expect(prepared.body.messages).toHaveLength(allowed ? 1 : 0)
+      }
+    }),
+  )
+
   it.effect("lets an explicit signature requirement override inference", () =>
     Effect.gen(function* () {
       const compatible = LanguageModel.make({

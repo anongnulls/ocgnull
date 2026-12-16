@@ -741,7 +741,8 @@ const NON_API_KEY_NATIVE_PROVIDERS: ReadonlySet<string> = new Set([
 function usesAPIKeyAuth(packageName: string | undefined) {
   const name = Provider.packageName(packageName)
   if (name === undefined) return false
-  if (API_KEY_AUTH_PACKAGES.has(name) || Provider.isAISDK(name)) return true
+  // packageName() strips the SDK marker, including from packages outside the catalog.
+  if (API_KEY_AUTH_PACKAGES.has(name) || Provider.isAISDK(packageName)) return true
   if (name.startsWith("@opencode/ai/providers/")) {
     const providerSegment = name.slice("@opencode/ai/providers/".length).split("/")[0]
     return providerSegment !== "" && !NON_API_KEY_NATIVE_PROVIDERS.has(providerSegment)

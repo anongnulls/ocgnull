@@ -44,7 +44,7 @@ const decodeResult = Effect.fn("QueuedImage.decodeResult")(function* (
 
 const jobPath = (id: string) => `/jobs/${encodeURIComponent(id)}`
 
-const protocol = (cancel: boolean) =>
+const protocol = (cancel: boolean, path: typeof jobPath) =>
   MediaProtocol.queued<ImageRequest, ImageResponse, string>(route, {
     token: Schema.String,
     start: {
@@ -54,17 +54,26 @@ const protocol = (cancel: boolean) =>
         status: { status: "running" },
       })),
     },
-    status: { path: jobPath, decode: decodeStatus },
-    result: { path: jobPath, decode: decodeResult },
-    cancel: cancel ? { method: "DELETE", path: jobPath } : undefined,
+    status: { path, decode: decodeStatus },
+    result: { path, decode: decodeResult },
+    cancel: cancel ? { method: "DELETE", path } : undefined,
   })
 
-export const queued = (cancel = true): ImageModel => ({
+export const queued = (
+  cancel = true,
+  path = jobPath,
+  submit: { path: string | (() => string); baseURL?: string } = { path: "/jobs", baseURL: "https://queued.test" },
+): ImageModel => ({
   kind: "image",
   id: ModelID.make("queued-image"),
   provider: ProviderID.make("test"),
   auth: custom(Auth.bearer("test")),
-  api: Api.http({ name: "test-queued-image", kind: "image", protocol: protocol(cancel), path: "/jobs" }).with({
-    baseURL: "https://queued.test",
+  api: Api.http({
+    name: "test-queued-image",
+    kind: "image",
+    protocol: protocol(cancel, path),
+    path: submit.path,
+  }).with({
+    baseURL: submit.baseURL,
   }),
 })
