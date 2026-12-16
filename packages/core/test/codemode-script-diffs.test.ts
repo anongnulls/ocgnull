@@ -95,7 +95,12 @@ const run = (directory: string, code: string) =>
           Location.node.replace(
             Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(directory) }))),
           ),
-          Formatter.node.replace(Layer.mock(Formatter.Service, { file: () => Effect.succeed(false) })),
+          Formatter.node.replace(
+            Layer.mock(Formatter.Service, {
+              prepare: () => Effect.succeed(undefined),
+              file: () => Effect.succeed(false),
+            }),
+          ),
           Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
           Config.node.replace(Config.testLayer()),
         ],

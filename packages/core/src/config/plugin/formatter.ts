@@ -42,19 +42,25 @@ export const Plugin = define({
         : []
       builtIns.forEach(editor.set)
       const reserved = new Set(Object.keys(configured || {}))
+      // Approved definitions are complete units. Resolve precedence before
+      // applying disabled so a later opt-out cannot revive an earlier command.
+      const projects = new Map<string, { item: ConfigFormatter.Entry; workspace: string }>()
       for (const entry of loaded.entries) {
         const workspace = Config.projectWorkspace(entry)
         if (!workspace || entry.type !== "document" || typeof entry.info.formatter !== "object") continue
         for (const [name, item] of Object.entries(entry.info.formatter)) {
-          if (reserved.has(name) || item.disabled || !item.command?.length || !item.extensions) continue
-          editor.set({
-            name,
-            extensions: item.extensions,
-            environment: item.environment,
-            enabled: Effect.succeed([...item.command]),
-            project: { tmp: global.tmp, workspace },
-          })
+          projects.set(name, { item, workspace })
         }
+      }
+      for (const [name, { item, workspace }] of projects) {
+        if (reserved.has(name) || item.disabled || !item.command?.[0] || !item.extensions?.length) continue
+        editor.set({
+          name,
+          extensions: item.extensions,
+          environment: item.environment,
+          enabled: Effect.succeed([...item.command]),
+          project: { tmp: global.tmp, workspace },
+        })
       }
       if (!configured || configured === true) return
 

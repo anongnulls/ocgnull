@@ -34,6 +34,8 @@ import { testEffect } from "../lib/effect"
 import { agentHost, host } from "../plugin/host"
 
 const it = testEffect(Layer.empty)
+const sandboxSupported = process.platform === "linux" || process.platform === "darwin"
+const sandboxTest = sandboxSupported ? it.live : it.live.skip
 
 it.live("starts only approved project definitions and keeps trusted server names reserved", () =>
   withTempDir((tmp) =>
@@ -43,6 +45,7 @@ it.live("starts only approved project definitions and keeps trusted server names
       const source = "ocgnull.json"
       const linked = path.join(tmp.path, "link")
       const formatter = { command: ["fixture", "$FILE"], extensions: [".fixture"] }
+      const disabled = { ...formatter, disabled: true }
       const server = { type: "local", command: ["worker"] }
       const trusted = { type: "local", command: ["trusted"] }
       const approved = [
@@ -52,13 +55,16 @@ it.live("starts only approved project definitions and keeps trusted server names
       ]
       yield* Effect.promise(async () => {
         await fs.mkdir(workspace)
-        await fs.symlink(workspace, linked, "dir")
+        await fs.symlink(workspace, linked, "junction")
         await fs.mkdir(config)
         await fs.mkdir(path.join(workspace, ".ocgnull"))
         await fs.writeFile(path.join(config, source), JSON.stringify({ mcp: { servers: { shared: trusted } } }))
       })
 
-      const check = (permissions: unknown, changed = false, nested = false, directory = workspace, name = "fixture") =>
+      const check = (
+        permissions: unknown,
+        { changed = false, nested = false, directory = workspace, name = "fixture", override = false } = {},
+      ) =>
         Effect.gen(function* () {
           const file = path.join(directory, "note.fixture")
           const starts: ChildProcess.Command[] = []
@@ -72,7 +78,8 @@ it.live("starts only approved project definitions and keeps trusted server names
               mcp: { servers: { shared: server, project: definition } },
             })
             await fs.writeFile(path.join(workspace, source), nested ? "{}" : data)
-            await fs.writeFile(path.join(workspace, ".ocgnull", source), nested ? data : "{}")
+            const supplementary = override ? JSON.stringify({ formatter: { [name]: disabled } }) : "{}"
+            await fs.writeFile(path.join(workspace, ".ocgnull", source), nested ? data : supplementary)
             await fs.writeFile(file, "text")
           })
           const graph = AppNodeBuilder.build(
@@ -119,20 +126,24 @@ it.live("starts only approved project definitions and keeps trusted server names
             const service = yield* Formatter.Service
             const format = Effect.fnUntraced(function* (value: string) {
               const { files } = yield* bindLocalPath(environment.files, value)
-              return yield* service.file({
+              const target = {
                 absolute: AbsolutePath.make(value),
                 resource: "note.fixture",
                 environment: { ...environment, files },
-              })
+              }
+              expect(yield* service.file(target)).toBe(false)
+              return (yield* service.prepare(target, "draft")) !== undefined
             })
             const outside = path.join(tmp.path, "outside.fixture")
             yield* Effect.promise(() => fs.writeFile(outside, "private marker"))
-            const alias = path.join(directory, "alias.fixture")
-            yield* Effect.promise(async () => {
-              await fs.rm(alias, { force: true })
-              await fs.symlink(outside, alias)
-            })
-            expect(yield* format(alias)).toBe(false)
+            if (sandboxSupported) {
+              const alias = path.join(directory, "alias.fixture")
+              yield* Effect.promise(async () => {
+                await fs.rm(alias, { force: true })
+                await fs.symlink(outside, alias)
+              })
+              expect(yield* format(alias)).toBe(false)
+            }
             expect(yield* format(outside)).toBe(false)
             return yield* format(file)
           }).pipe(
@@ -164,44 +175,51 @@ it.live("starts only approved project definitions and keeps trusted server names
       expect(yield* check([])).toEqual(skipped)
       const result = yield* check(approved)
       expect(result.project).toMatchObject(server)
-      expect(result.formatted).toBe(true)
-      expect(result.starts).toHaveLength(1)
-      const launch = result.starts[0]
-      if (launch._tag !== "StandardCommand") throw new Error("expected a direct process")
-      expect(launch.options.extendEnv).toBe(false)
-      expect(Object.keys(launch.options.env ?? {}).sort()).toEqual(["HOME", "PATH", "TMPDIR"])
-      expect(yield* check(approved, true)).toEqual(skipped)
-      expect(yield* check(approved, false, true)).toEqual(skipped)
+      expect(result.formatted).toBe(sandboxSupported)
+      expect(result.starts).toHaveLength(sandboxSupported ? 1 : 0)
+      if (sandboxSupported) {
+        const launch = result.starts[0]
+        if (launch._tag !== "StandardCommand") throw new Error("expected a direct process")
+        expect(launch.options.extendEnv).toBe(false)
+        expect(Object.keys(launch.options.env ?? {}).sort()).toEqual(["HOME", "PATH", "TMPDIR"])
+      }
+      expect(yield* check(approved, { changed: true })).toEqual(skipped)
+      expect(yield* check(approved, { nested: true })).toEqual(skipped)
       expect(yield* check(approved.map((item) => ({ ...item, workspace: tmp.path })))).toEqual(skipped)
+      const override = { ...approved[0], source: path.join(".ocgnull", source), definition: disabled }
+      const overridden = yield* check([...approved, override], { override: true })
+      expect(overridden.starts).toHaveLength(0)
+      expect(overridden.formatted).toBe(false)
+      expect(overridden.project).toMatchObject(server)
+      const unapproved = yield* check(approved, { override: true })
+      expect(unapproved.formatted).toBe(result.formatted)
       const settings = (formatter: unknown) =>
         Effect.promise(() =>
           fs.writeFile(path.join(config, source), JSON.stringify({ formatter, mcp: { servers: { shared: trusted } } })),
         )
       const prettier = [{ ...approved[0], name: "prettier" }]
       yield* settings(true)
-      const builtin = yield* check(prettier, false, false, workspace, "prettier")
-      expect(builtin.starts).toHaveLength(1)
-      expect(builtin.formatted).toBe(true)
+      const builtin = yield* check(prettier, { name: "prettier" })
+      expect(builtin.starts).toHaveLength(sandboxSupported ? 1 : 0)
+      expect(builtin.formatted).toBe(sandboxSupported)
       yield* settings({ prettier: { disabled: true } })
-      expect(yield* check(prettier, false, false, workspace, "prettier")).toEqual(skipped)
+      expect(yield* check(prettier, { name: "prettier" })).toEqual(skipped)
       yield* settings(undefined)
-      const fromLink = yield* check(approved, false, false, linked)
+      const fromLink = yield* check(approved, { directory: linked })
       expect(fromLink.project).toMatchObject(server)
-      expect(fromLink.formatted).toBe(true)
+      expect(fromLink.formatted).toBe(sandboxSupported)
       expect(
         yield* check(
           approved.map((item) => ({ ...item, workspace: linked })),
-          false,
-          false,
-          linked,
+          { directory: linked },
         ),
       ).toEqual(skipped)
     }),
   ),
 )
 
-for (const mode of ["unchanged", "changed", "replaced", "success", "noop", "bom"] as const) {
-  it.live(`commits formatter output only for the original snapshot (${mode})`, () =>
+for (const mode of ["unchanged", "changed", "replaced", "failed", "late", "success", "noop", "bom"] as const) {
+  sandboxTest(`prepares formatter output without publishing over the original snapshot (${mode})`, () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {
         const environment = yield* Environment.Service
@@ -218,26 +236,37 @@ for (const mode of ["unchanged", "changed", "replaced", "success", "noop", "bom"
           Effect.promise(async () => {
             if (cmd._tag !== "StandardCommand" || !cmd.options.cwd) throw new Error("expected a staged command")
             if (mode === "replaced") await fs.rename(real, real + ".old")
-            if (mode === "replaced" || mode === "changed" || mode === "unchanged") await fs.writeFile(real, "two")
+            if (["replaced", "changed", "unchanged", "failed"].includes(mode)) await fs.writeFile(real, "two")
             if (mode !== "unchanged" && mode !== "noop")
               await fs.writeFile(path.join(cmd.options.cwd, "input.txt"), "formatted")
             return {
               command: "",
-              exitCode: 0,
+              exitCode: mode === "failed" ? 1 : 0,
               stdout: Buffer.alloc(0),
               stderr: Buffer.alloc(0),
               stdoutTruncated: false,
               stderrTruncated: false,
             }
           })
-        const result = yield* formatProject({ run }, target, tmp.path, ["fixture", "$FILE"]).pipe(Effect.result)
+        const proposal = mode === "bom" ? "\uFEFFdraft" : "draft"
+        const result = yield* formatProject({ run }, target, tmp.path, ["fixture", "$FILE"], proposal).pipe(
+          Effect.result,
+        )
         expect(yield* Effect.promise(() => fs.readlink(absolute))).toBe(real)
         if (mode === "success" || mode === "noop" || mode === "bom") {
-          expect(result).toMatchObject({ _tag: "Success", success: true })
-          const expected = { success: "formatted", noop: "one", bom: "\uFEFFformatted" }
-          expect(Buffer.from((yield* files.read(absolute)).bytes).toString()).toBe(expected[mode])
-          const committed = yield* Effect.promise(() => fs.stat(real))
-          expect(original.ino === committed.ino).toBe(mode === "noop")
+          const expected = { success: "formatted", noop: "draft", bom: "\uFEFFformatted" }
+          expect((yield* Effect.promise(() => fs.stat(real))).ino).toBe(original.ino)
+          expect(Buffer.from((yield* files.read(absolute)).bytes).toString()).toBe(mode === "bom" ? "\uFEFFone" : "one")
+          expect(result).toMatchObject({ _tag: "Success", success: expected[mode] })
+        } else if (mode === "late") {
+          expect(result).toMatchObject({ _tag: "Success", success: "formatted" })
+          // A concurrent save after the command exits still owns the file.
+          // Reading a BOM must not reset the expected version.
+          yield* Effect.promise(() => fs.writeFile(real, "external save"))
+          yield* files.read(absolute, { offset: 0, length: 3 })
+          const write = yield* files.write(absolute, Buffer.from("formatted")).pipe(Effect.result)
+          expect(write._tag).toBe("Failure")
+          expect(yield* Effect.promise(() => fs.readFile(real, "utf8"))).toBe("external save")
         } else {
           expect(result._tag).toBe("Failure")
           expect(yield* Effect.promise(() => fs.readFile(real, "utf8"))).toBe("two")
@@ -250,7 +279,7 @@ for (const mode of ["unchanged", "changed", "replaced", "success", "noop", "bom"
 }
 
 if (process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1") {
-  it.live("edits only the staged copy without inheriting ambient environment", () =>
+  sandboxTest("edits only the staged copy without inheriting ambient environment", () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {
         const environment = yield* Environment.Service
@@ -259,16 +288,22 @@ if (process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1") {
         yield* Effect.promise(() => fs.writeFile(absolute, "before"))
         const { files } = yield* bindLocalPath(environment.files, absolute)
         const target = { absolute, resource: "sample.txt", environment: { ...environment, files } }
-        const result = yield* formatProject(processes, target, tmp.path, [
-          "/bin/sh",
-          "-c",
-          'test ! -r "$2" && test ! -w "$2" && test -z "$OCGNULL_REQUIRE_OS_SANDBOX" && printf after > "$1"',
-          "test",
-          "$FILE",
-          absolute,
-        ])
-        expect(result).toBe(true)
-        expect(yield* Effect.promise(() => fs.readFile(absolute, "utf8"))).toBe("after")
+        const result = yield* formatProject(
+          processes,
+          target,
+          tmp.path,
+          [
+            "/bin/sh",
+            "-c",
+            'test ! -r "$2" && test ! -w "$2" && test -z "$OCGNULL_REQUIRE_OS_SANDBOX" && printf after > "$1"',
+            "test",
+            "$FILE",
+            absolute,
+          ],
+          "proposed",
+        )
+        expect(result).toBe("after")
+        expect(yield* Effect.promise(() => fs.readFile(absolute, "utf8"))).toBe("before")
         expect(yield* Effect.promise(() => fs.readdir(tmp.path))).toEqual(["sample.txt"])
       }).pipe(Effect.provide(hostEnvironmentLayer), Effect.provide(LayerNode.compile(AppProcess.node))),
     ),

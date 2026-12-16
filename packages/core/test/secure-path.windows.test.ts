@@ -4,7 +4,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { bindLocalPath, localFiles } from "@opencode/core/environment/local"
 import { openFile, openTargetDirectory, resolveLocalPath } from "@opencode/core/environment/secure-path"
-import { openWindowsDirectory, windowsChild } from "@opencode/core/environment/secure-path.windows"
+import { openWindowsDirectory, windowsChild, windowsFileAccess } from "@opencode/core/environment/secure-path.windows"
 import { tmpdir } from "./fixture/tmpdir"
 
 test("Windows children exclude path aliases, devices and named streams", () => {
@@ -13,6 +13,14 @@ test("Windows children exclude path aliases, devices and named streams", () => {
     expect(() => windowsChild(parent, name)).toThrow()
   }
   expect(windowsChild(parent, "hello 世界.txt")).toBe("D:\\workspace\\hello 世界.txt")
+})
+
+test("Windows append pins request append access without overwrite rights", () => {
+  const writeData = 0x02
+  const appendData = 0x04
+  expect(windowsFileAccess("append") & (writeData | appendData)).toBe(appendData)
+  expect(windowsFileAccess("write") & (writeData | appendData)).toBe(writeData)
+  expect(windowsFileAccess("read") & (writeData | appendData)).toBe(0)
 })
 
 const windowsTest = test.skipIf(process.platform !== "win32")
@@ -29,6 +37,19 @@ windowsTest("bound local operations can create descendants, append, list, read a
   expect(Buffer.from((await Effect.runPromise(files.read(file))).bytes).toString()).toBe("hello!")
   await Effect.runPromise(files.remove(file))
   expect(await fs.readdir(directory)).toEqual([])
+})
+
+windowsTest("bound reads coexist with an open writer that shares read access", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "shared")
+  await fs.writeFile(file, "initial")
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  const writer = await fs.open(file, "r+")
+  try {
+    expect(Buffer.from((await Effect.runPromise(files.read(file))).bytes).toString()).toBe("initial")
+  } finally {
+    await writer.close()
+  }
 })
 
 windowsTest("directory pins prevent replacement until close and reject junctions", async () => {
@@ -48,13 +69,15 @@ windowsTest("directory pins prevent replacement until close and reject junctions
   await expect(openWindowsDirectory(inner)).rejects.toThrow()
 })
 
-windowsTest("a replaced file cannot receive a previously approved write", async () => {
+windowsTest("a replaced file cannot receive a previously approved read, write or append", async () => {
   await using workspace = await tmpdir()
   const file = path.join(workspace.path, "file")
   await fs.writeFile(file, "first")
   const target = await resolveLocalPath(file)
   await fs.rename(file, file + "-old")
   await fs.writeFile(file, "replacement")
-  await expect(openFile(target, "write")).rejects.toThrow("changed")
+  for (const mode of ["read", "write", "append"] as const) {
+    await expect(openFile(target, mode)).rejects.toThrow("changed")
+  }
   expect(await fs.readFile(file, "utf8")).toBe("replacement")
 })

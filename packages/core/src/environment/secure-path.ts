@@ -44,6 +44,7 @@ async function mkdir(dir: DirectoryHandle, parent: string, name: string) {
 }
 
 export async function renameEntry(dir: DirectoryHandle, from: string, to: string) {
+  if (path.dirname(from) !== path.dirname(to)) throw changed()
   if (!darwin) return fs.rename(relativePath(dir, from), relativePath(dir, to))
   const libc = await darwinAt()
   try {
@@ -71,6 +72,7 @@ export interface LocalPath {
   readonly link?: LocalPath
   directory?: BigIntStats
   file?: BigIntStats
+  expectedWrite?: BigIntStats
 }
 
 /** Capture the actual target before asking for permission. Missing components
@@ -146,6 +148,30 @@ export function recordEntry(target: LocalPath, entry: LocalPath, file?: BigIntSt
     Object.assign(target, entry, { link: undefined, directory: entry.directory })
   }
   target.file = file
+  target.expectedWrite = undefined
+}
+
+/** Case-insensitive aliases of one name may be renamed in place. Two
+ * differently cased directory entries can instead be distinct hard links. */
+export async function sameLocalEntry(from: LocalPath, to: LocalPath) {
+  if (
+    from.link ||
+    to.link ||
+    !from.file?.isFile() ||
+    !to.file?.isFile() ||
+    !same(from.file, to.file) ||
+    !same(from.directory ?? from.parent, to.directory ?? to.parent)
+  )
+    return false
+  if (from.file.nlink === 1n || path.basename(from.canonical) === path.basename(to.canonical)) return true
+  const dir = await openParent(from, false)
+  try {
+    const parent = process.platform === "linux" ? `/proc/self/fd/${dir.fd}` : path.dirname(from.canonical)
+    const names = await fs.readdir(parent)
+    return !(names.includes(path.basename(from.requested)) && names.includes(path.basename(to.requested)))
+  } finally {
+    await dir.close()
+  }
 }
 
 export async function changeEntry(target: LocalPath, to?: string) {
@@ -156,7 +182,10 @@ export async function changeEntry(target: LocalPath, to?: string) {
     if (to !== undefined) {
       // The patch tool uses move only to change the case of one name.
       if (target.requested.toLowerCase() !== to.toLowerCase()) throw changed()
-      await renameEntry(dir, entry.canonical, to)
+      const destination = await resolveLocalPath(to)
+      if (!(await sameLocalEntry(target, destination))) throw changed()
+      await verifyEntry(dir, destination)
+      await renameEntry(dir, entry.canonical, path.join(path.dirname(entry.canonical), path.basename(to)))
     } else {
       await unlinkEntry(dir, entry.canonical)
       recordEntry(target, entry)
@@ -253,15 +282,28 @@ export async function openFile(target: LocalPath, mode: "read" | "write" | "appe
       (writing && !target.file ? C.O_CREAT | C.O_EXCL : 0)
     // Create missing files exclusively. For an existing Windows file, also
     // hold the leaf without following a reparse point until fstat succeeds.
-    if (target.file && "pinFile" in dir) dir.pinFile(path.basename(target.canonical), writing)
+    const verify = target.file && "pinFile" in dir ? dir.pinFile(path.basename(target.canonical), mode) : undefined
     const handle = await fs.open(relativePath(dir, target.canonical), flags)
     try {
       const info = await handle.stat({ bigint: true })
+      verify?.()
       if (!info.isFile() || (target.file ? !same(info, target.file) : !writing)) throw changed()
       // Do not truncate before checking the descriptor. Remember our own
       // creation for follow-up operations such as streaming appends.
+      if (mode === "write") {
+        const expected = target.expectedWrite
+        if (
+          expected &&
+          (!same(info, expected) ||
+            info.ctimeNs !== expected.ctimeNs ||
+            info.mtimeNs !== expected.mtimeNs ||
+            info.size !== expected.size)
+        )
+          throw changed()
+        await handle.truncate(0)
+        target.expectedWrite = undefined
+      }
       target.file = info
-      if (mode === "write") await handle.truncate(0)
       return handle
     } catch (error) {
       await handle.close()

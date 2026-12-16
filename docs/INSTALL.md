@@ -204,7 +204,10 @@ revoke approval and restart to apply changes immediately. Trusted MCP names
 take precedence. Approve only trusted executables and arguments, since
 approval checks the definition and does not pin executable contents.
 
-Project formatters edit a disposable copy of a text file up to 8 MiB.
+Project formatters edit a disposable copy of the proposed text up to 8 MiB.
+The approved save writes the result once, preserving the existing file's inode
+and access rules. If the file changes during formatting, review the current
+contents before retrying the edit.
 Use a system command with `$FILE` and explicit extensions. Linux requires
 Bubblewrap at `/usr/bin/bwrap` with user namespaces enabled. macOS uses
 `sandbox-exec`. Only `LANG`, `LC_ALL`, `NO_COLOR` and `FORCE_COLOR` may be

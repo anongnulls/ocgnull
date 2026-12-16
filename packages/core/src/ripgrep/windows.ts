@@ -226,6 +226,29 @@ const query = (worker: Worker, input: object) =>
       }),
   )
 
+// Like rg, report offsets in the transcoded UTF-8 stream. Keep unmarked
+// bytes untouched, including malformed UTF-8. Buffer only a split BOM and
+// let TextDecoder carry incomplete UTF-16 code units across chunks.
+function transcodeBOM() {
+  let prefix: Uint8Array | undefined = new Uint8Array(0)
+  let decoder: TextDecoder | undefined
+  return (chunk: Uint8Array) => {
+    const stream = chunk.length !== 0
+    if (prefix) {
+      if (prefix.length) chunk = Buffer.concat([prefix, chunk])
+      if (stream && chunk.length < 3) {
+        prefix = chunk
+        return new Uint8Array(0)
+      }
+      prefix = undefined
+      if (chunk[0] === 0xff && chunk[1] === 0xfe) decoder = new TextDecoder("utf-16le")
+      else if (chunk[0] === 0xfe && chunk[1] === 0xff) decoder = new TextDecoder("utf-16be")
+      else if (chunk[0] === 0xef && chunk[1] === 0xbb && chunk[2] === 0xbf) return chunk.subarray(3)
+    }
+    return decoder ? Buffer.from(decoder.decode(chunk, { stream })) : chunk
+  }
+}
+
 export const windowsGrep = (
   input: GrepInput,
   target: FileAccess.Target,
@@ -256,6 +279,7 @@ export const windowsGrep = (
             if (!bound.files.stream) return yield* changed()
             // Stream over one approved handle. Batch complete lines, keeping a
             // split UTF-8 character or partial line for the next chunk.
+            const transcode = transcodeBOM()
             let pending = Buffer.alloc(0)
             let offset = 0
             let line = 1
@@ -263,8 +287,9 @@ export const windowsGrep = (
               Stream.concat(Stream.make(new Uint8Array(0))),
               Stream.runForEachWhile(
                 Effect.fnUntraced(function* (chunk) {
-                  if (chunk.includes(0)) return false
-                  const bytes = Buffer.concat([pending, chunk])
+                  const utf8 = transcode(chunk)
+                  if (utf8.includes(0)) return false
+                  const bytes = Buffer.concat([pending, utf8])
                   const end = chunk.length ? bytes.lastIndexOf(10) + 1 : bytes.length
                   pending = bytes.subarray(end)
                   if (pending.length > 8 * 1024 * 1024) return yield* Effect.fail(new Error("Search line too long"))

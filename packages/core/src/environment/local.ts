@@ -191,16 +191,10 @@ export const localFiles: Files = {
   writeStream: (value, chunks) => Effect.flatMap(binding(value), (target) => writeTargetStream(value, chunks, target)),
 }
 
-export const writeTargetStream = <E>(
-  value: string,
-  chunks: Stream.Stream<Uint8Array, E>,
-  target?: LocalPath,
-  follow = false,
-) =>
+const writeTargetStream = <E>(value: string, chunks: Stream.Stream<Uint8Array, E>, target?: LocalPath) =>
   Effect.gen(function* () {
-    if (target?.link && !target.file)
-      return yield* new Failed({ path: value, cause: new Error("Missing symlink referent") })
-    const entry = follow ? target : (target?.link ?? target)
+    // A copy replaces the directory entry, even when a final link is dangling.
+    const entry = target?.link ?? target
     let moved = false
     yield* Effect.scoped(
       Effect.gen(function* () {

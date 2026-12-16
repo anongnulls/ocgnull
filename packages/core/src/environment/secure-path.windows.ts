@@ -5,6 +5,7 @@ const readAttributes = 0x80
 const traverse = 0x20
 const readData = 1
 const writeData = 2
+const appendData = 4
 const shareRead = 1
 const shareWrite = 2
 const openExisting = 3
@@ -12,6 +13,10 @@ const backupSemantics = 0x02000000
 const openReparsePoint = 0x00200000
 const directory = 0x10
 const reparsePoint = 0x400
+
+export function windowsFileAccess(mode: "read" | "write" | "append") {
+  return readAttributes | (mode === "read" ? readData : mode === "append" ? appendData : writeData)
+}
 
 async function kernel32() {
   const { dlopen } = await import("#file-ffi")
@@ -34,9 +39,9 @@ export function windowsChild(parent: string, name: string) {
   return path.join(parent, name)
 }
 
-// Pin every component from the local drive root. Denying share-delete prevents
-// rename and removal, while denying share-write blocks adding reparse points.
-// Hold all handles until the caller has finished using the checked path.
+// Deny delete sharing on all components and write sharing on directories.
+// A regular file can have a concurrent writer. Recheck its no-follow handle
+// after opening the data descriptor, before any read, write or truncation.
 export async function openWindowsDirectory(value: string) {
   if (!/^[a-z]:\\/i.test(value)) throw new Error("Expected a local drive path")
   const api = await kernel32()
@@ -48,12 +53,13 @@ export async function openWindowsDirectory(value: string) {
     for (const handle of handles.reverse()) api.symbols.CloseHandle(handle)
     api.close()
   }
-  function pin(file: string, access: number) {
+  function pin(file: string, mode: "directory" | "read" | "write" | "append") {
+    const isDirectory = mode === "directory"
     const filename = Buffer.from(path.toNamespacedPath(file) + "\0", "utf16le")
     const handle = api.symbols.CreateFileW(
       filename,
-      readAttributes | access,
-      access === writeData ? shareRead | shareWrite : shareRead,
+      isDirectory ? readAttributes | traverse : windowsFileAccess(mode),
+      isDirectory ? shareRead : shareRead | shareWrite,
       null,
       openExisting,
       backupSemantics | openReparsePoint,
@@ -62,26 +68,31 @@ export async function openWindowsDirectory(value: string) {
     if (handle === -1n) throw new Error("Cannot pin Windows path")
     handles.push(handle)
     const info = Buffer.alloc(52) // BY_HANDLE_FILE_INFORMATION starts with dwFileAttributes.
-    if (
-      !api.symbols.GetFileInformationByHandle(handle, info) ||
-      (info.readUInt32LE() & (directory | reparsePoint)) !== (access === traverse ? directory : 0)
-    )
-      throw new Error("Unexpected Windows file type or reparse point")
+    function verify() {
+      if (
+        closed ||
+        !api.symbols.GetFileInformationByHandle(handle, info) ||
+        (info.readUInt32LE() & (directory | reparsePoint)) !== (isDirectory ? directory : 0)
+      )
+        throw new Error("Unexpected Windows file type or reparse point")
+    }
+    verify()
+    return verify
   }
   let current = value.slice(0, 3)
   try {
-    pin(current, traverse)
+    pin(current, "directory")
     for (const name of value.slice(3).split("\\").filter(Boolean)) {
       current = windowsChild(current, name)
       // Preserve ENOENT for creation of missing descendants under a pinned parent.
       await fs.lstat(current)
-      pin(current, traverse)
+      pin(current, "directory")
     }
     return {
       get fd(): number {
         throw new Error("A Windows directory has no POSIX descriptor")
       },
-      pinFile: (name: string, writing: boolean) => pin(windowsChild(current, name), writing ? writeData : readData),
+      pinFile: (name: string, mode: "read" | "write" | "append") => pin(windowsChild(current, name), mode),
       child: (name: string) => windowsChild(current, name),
       stat: (options: { bigint: true }) => fs.lstat(current, options),
       close,

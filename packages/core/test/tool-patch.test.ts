@@ -49,6 +49,7 @@ let failWriteTarget: string | undefined
 let readsBeforeEditApproval = 0
 let editApproved = false
 let afterEditApproval = (): Effect.Effect<void> => Effect.void
+let prepare: Formatter.Interface["prepare"] = () => Effect.succeed(undefined)
 let formatFile = (_target: string): Effect.Effect<boolean> => Effect.succeed(false)
 
 const permission = permissionLayer({
@@ -73,6 +74,7 @@ const permission = permissionLayer({
 })
 
 const formatter = Layer.mock(Formatter.Service, {
+  prepare: (target, content) => prepare(target, content),
   file: (target) => formatFile(target.absolute),
 })
 
@@ -85,6 +87,7 @@ const reset = () => {
   readsBeforeEditApproval = 0
   editApproved = false
   afterEditApproval = () => Effect.void
+  prepare = () => Effect.succeed(undefined)
   formatFile = () => Effect.succeed(false)
 }
 
@@ -154,6 +157,33 @@ const withTempTool = <A, E, R>(body: (directory: string, registry: Tool.Interfac
   })
 
 describe("PatchTool", () => {
+  it.live("formats only the last proposed hunk after approval and before writing it", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const file = path.join(directory, "update.txt")
+        yield* Effect.promise(() => fs.writeFile(file, "before\n"))
+        const inputs: string[] = []
+        prepare = (target, content) =>
+          Effect.promise(async () => {
+            expect(editApproved).toBe(true)
+            expect(await fs.readFile(target.absolute, "utf8")).toBe("middle\n")
+            inputs.push(content)
+            return "formatted\n"
+          })
+        formatFile = () => Effect.die("unexpected post-save formatting")
+        const settled = yield* executeTool(
+          registry,
+          call(
+            "*** Begin Patch\n*** Update File: update.txt\n@@\n-before\n+middle\n*** Update File: update.txt\n@@\n-middle\n+after\n*** End Patch",
+          ),
+        )
+        expect(settled.status).toBe("completed")
+        expect(inputs).toEqual(["after\n"])
+        expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("formatted\n")
+      }),
+    ),
+  )
+
   it.live("registers and sequentially applies add, update, and delete hunks", () =>
     withTempDir((tmp) => {
       reset()
@@ -487,7 +517,10 @@ describe("PatchTool", () => {
         expect(yield* Effect.promise(() => fs.readFile(latin1))).toEqual(bytes)
         // Deleting does not rewrite the bytes, so it stays allowed.
         expect(
-          yield* executeTool(registry, call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch", "call-delete")),
+          yield* executeTool(
+            registry,
+            call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch", "call-delete"),
+          ),
         ).toMatchObject({ status: "completed" })
         expect(yield* exists(doomed)).toBe(false)
       }),
@@ -501,7 +534,9 @@ describe("PatchTool", () => {
         expect(
           yield* executeTool(
             registry,
-            call("*** Begin Patch\n*** Update File: same.txt\n*** Move to: Same.txt\n@@\n-before\n+after\n*** End Patch"),
+            call(
+              "*** Begin Patch\n*** Update File: same.txt\n*** Move to: Same.txt\n@@\n-before\n+after\n*** End Patch",
+            ),
           ),
         ).toMatchObject({ status: "completed" })
         expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual(["Same.txt"])
@@ -509,6 +544,35 @@ describe("PatchTool", () => {
       }),
     ),
   )
+
+  for (const destination of ["Src/X.txt", "src/X.txt"]) {
+    it.live(`moves to the existing distinct case-sensitive entry at ${destination}`, () =>
+      withTempTool((directory, registry) =>
+        Effect.gen(function* () {
+          if (process.platform !== "linux") return
+          const source = path.join(directory, "src", "x.txt")
+          const target = path.join(directory, destination)
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.dirname(source))
+            await fs.mkdir(path.dirname(target), { recursive: true })
+            await fs.writeFile(source, "before\n")
+            await fs.writeFile(target, "other\n")
+          })
+          expect(
+            yield* executeTool(
+              registry,
+              call(
+                `*** Begin Patch\n*** Update File: src/x.txt\n*** Move to: ${destination}\n@@\n-before\n+after\n*** End Patch`,
+              ),
+            ),
+          ).toMatchObject({ status: "completed" })
+          expect(yield* exists(source)).toBe(false)
+          expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after\n")
+          if (destination.startsWith("Src/")) expect(yield* exists(path.join(directory, "src", "X.txt"))).toBe(false)
+        }),
+      ),
+    )
+  }
 
   it.live("moves into a directory whose name differs only in case", () =>
     withTempTool((directory, registry) =>
@@ -520,7 +584,9 @@ describe("PatchTool", () => {
         expect(
           yield* executeTool(
             registry,
-            call("*** Begin Patch\n*** Update File: Foo/a.txt\n*** Move to: foo/a.txt\n@@\n-before\n+after\n*** End Patch"),
+            call(
+              "*** Begin Patch\n*** Update File: Foo/a.txt\n*** Move to: foo/a.txt\n@@\n-before\n+after\n*** End Patch",
+            ),
           ),
         ).toMatchObject({ status: "completed" })
         expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "foo", "a.txt"), "utf8"))).toBe("after\n")

@@ -8,6 +8,8 @@ import { Bom } from "@opencode/util/bom"
 import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
+import { localBinding } from "../../environment/local.js"
+import { sameLocalEntry } from "../../environment/secure-path.js"
 import { Formatter } from "../../formatter.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileAccess } from "../../file-access.js"
@@ -99,7 +101,10 @@ export const Plugin = {
                 return yield* new ToolFailure({ message: "patch rejected: empty patch" })
               }
               const prepared: Prepared[] = []
-              const updates = new Map<string, { target: FileAccess.Target; content: string | null }>()
+              const updates = new Map<
+                string,
+                { target: FileAccess.Target; content: string | null; final?: Prepared; staged?: boolean }
+              >()
               const resolveTarget = Effect.fnUntraced(function* (value: string) {
                 const target = yield* access.resolve({ path: value, kind: "file" })
                 // Repeated hunks must share the same approved file identity, including a file
@@ -126,7 +131,7 @@ export const Plugin = {
                       before: "",
                       after: Bom.split(hunk.contents).text,
                     })
-                    updates.set(file, { target, content: hunk.contents })
+                    updates.set(file, { target, content: hunk.contents, final: prepared.at(-1) })
                     return
                   }
                   if (hunk.type === "delete") {
@@ -191,9 +196,13 @@ export const Plugin = {
                   })
                   if (moveTarget) {
                     updates.set(file, { target, content: null })
-                    updates.set(FileAccess.key(moveTarget), { target: moveTarget, content: next })
+                    updates.set(FileAccess.key(moveTarget), {
+                      target: moveTarget,
+                      content: next,
+                      final: prepared.at(-1),
+                    })
                   } else {
-                    updates.set(file, { target, content: next })
+                    updates.set(file, { target, content: next, final: prepared.at(-1) })
                   }
                 }).pipe(Effect.mapError(toolFailure(`Unable to prepare patch at ${hunk.path}`)))
               }
@@ -221,14 +230,19 @@ export const Plugin = {
                   Effect.gen(function* () {
                     const moveTarget = change.type === "update" ? change.moveTarget : undefined
                     const target = moveTarget ?? change.target
-                    // On macOS and Windows a move that only changes case targets the same file, so the new name already
-                    // exists, and writing it then removing the old one would delete the file. Such a move writes in
-                    // place and renames. Symlinks keep the write-and-remove path, which leaves their target alone.
-                    // The same path in another environment is another file, so a move there is never a rename.
+                    // Only aliases of one existing entry may be written and renamed in place.
+                    // Distinct entries can have case-equivalent names on a case-sensitive filesystem.
+                    const source = localBinding(change.target.environment.files)
+                    const destination = localBinding(target.environment.files)
                     const recased =
                       moveTarget !== undefined &&
                       moveTarget.environment.id === change.target.environment.id &&
                       moveTarget.absolute.toLowerCase() === change.target.absolute.toLowerCase() &&
+                      (!source ||
+                        (destination &&
+                          (yield* Effect.tryPromise(() => sameLocalEntry(source, destination)).pipe(
+                            Effect.mapError((error) => fail(`Failed to compare ${target.resource}`, error)),
+                          )))) &&
                       (yield* change.target.environment.files.stat(change.target.absolute).pipe(
                         Effect.map((info) => info.type === "file"),
                         Effect.orElseSucceed(() => false),
@@ -243,8 +257,20 @@ export const Plugin = {
                         .pipe(Effect.mapError((error) => fail(`Failed to delete ${change.target.resource}`, error)))
                     if (change.type !== "delete") {
                       const written = recased ? change.target : target
+                      // Only the final hunk for a surviving file is formatted.
+                      const update = updates.get(FileAccess.key(target))
+                      let content = change.content
+                      if (update?.final === change) {
+                        const output = yield* formatter
+                          .prepare(written, content)
+                          .pipe(Effect.mapError((error) => fail(`Failed to format ${target.resource}`, error)))
+                        if (output !== undefined) {
+                          content = output
+                          update.staged = true
+                        }
+                      }
                       yield* written.environment.files
-                        .write(written.absolute, new TextEncoder().encode(change.content))
+                        .write(written.absolute, new TextEncoder().encode(content))
                         .pipe(Effect.mapError((error) => fail(`Failed to write ${target.resource}`, error)))
                     }
                     if (moveTarget && recased)
@@ -273,9 +299,10 @@ export const Plugin = {
                     )
                     formatted.set(
                       FileAccess.key(target),
-                      (yield* formatter
-                        .file(target)
-                        .pipe(Effect.mapError((error) => fail(`Failed to format ${target.resource}`, error))))
+                      !updates.get(FileAccess.key(target))?.staged &&
+                        (yield* formatter
+                          .file(target)
+                          .pipe(Effect.mapError((error) => fail(`Failed to format ${target.resource}`, error))))
                         ? yield* FileMutation.syncTextBom(target.environment.files, target.absolute, current.bom).pipe(
                             Effect.mapError((error) => fail(`Failed to sync ${target.absolute}`, error)),
                           )

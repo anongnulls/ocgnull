@@ -82,6 +82,7 @@ const makeEditFixture = () => {
   })
 
   const formatter = Layer.mock(Formatter.Service, {
+    prepare: () => Effect.succeed(undefined),
     file: (target) => fixture.formatFile(target.absolute),
   })
 

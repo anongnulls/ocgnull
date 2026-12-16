@@ -68,7 +68,12 @@ const twoEnvironments = (directory: string) => {
       AppNodeBuilder.build(LayerNode.group([Tool.node, FileAccess.node, FileMutation.node, patchToolNode]), [
         ...other.replacements,
         FileAccess.node.replace(access),
-        Formatter.node.replace(Layer.mock(Formatter.Service, { file: () => Effect.succeed(false) })),
+        Formatter.node.replace(
+          Layer.mock(Formatter.Service, {
+            prepare: () => Effect.succeed(undefined),
+            file: () => Effect.succeed(false),
+          }),
+        ),
         Config.node.replace(Config.testLayer()),
       ]),
     ),

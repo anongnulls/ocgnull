@@ -53,7 +53,9 @@ export const codeModeServices = (
                 Location.Service.of(location({ directory: AbsolutePath.make(directory) })),
               ),
             ),
-            Formatter.node.replace(Layer.mock(Formatter.Service, { file: formatter })),
+            Formatter.node.replace(
+              Layer.mock(Formatter.Service, { prepare: () => Effect.succeed(undefined), file: formatter }),
+            ),
             Flag.node.replace(
               Layer.mock(Flag.Service, {
                 enabled: () => Effect.succeed(enabled),

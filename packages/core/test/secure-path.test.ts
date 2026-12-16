@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
-import { bindLocalPath, localFiles, writeTargetStream } from "@opencode/core/environment/local"
+import { bindLocalPath, localFiles } from "@opencode/core/environment/local"
 import fs from "node:fs/promises"
 import path from "node:path"
 import {
@@ -128,22 +128,32 @@ test("binding a child of an already bound directory retains the child identity",
   expect(await Effect.runPromise(Effect.isFailure(child.files.read(file)))).toBe(true)
 })
 
-test("a streamed formatter replacement preserves the symlink and refreshes the referent", async () => {
+test("a stream replacement rejects a changed dangling link", async () => {
   if (process.platform === "win32") return
   await using workspace = await tmpdir()
   const file = path.join(workspace.path, "alias")
-  const original = path.join(workspace.path, "original")
-  await fs.writeFile(original, "old")
-  await fs.symlink(original, file)
-  const target = await resolveLocalPath(file)
-  await Effect.runPromise(writeTargetStream(file, Stream.make(Buffer.from("new")), target, true))
-  const reader = await openFile(target, "read")
-  try {
-    expect(await reader.readFile("utf8")).toBe("new")
-    expect(await fs.readlink(file)).toBe(original)
-  } finally {
-    await reader.close()
-  }
+  await fs.symlink("missing", file)
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  await fs.rename(file, file + "-old")
+  await fs.symlink("other", file)
+  expect(await Effect.runPromise(Effect.isFailure(files.writeStream!(file, Stream.make(Buffer.from("new")))))).toBe(
+    true,
+  )
+  expect(await fs.readlink(file)).toBe("other")
+})
+
+test("a case-only rename cannot change the approved parent", async () => {
+  if (process.platform !== "linux") return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "src", "x")
+  const other = path.join(workspace.path, "Src", "X")
+  await fs.mkdir(path.dirname(file))
+  await fs.mkdir(path.dirname(other))
+  await fs.writeFile(file, "first")
+  await fs.writeFile(other, "second")
+  await expect(changeEntry(await resolveLocalPath(file), other)).rejects.toThrow("changed")
+  expect(await fs.readFile(file, "utf8")).toBe("first")
+  expect(await fs.readFile(other, "utf8")).toBe("second")
 })
 
 test("failed staging leaves the original binding and file intact", async () => {
@@ -171,4 +181,15 @@ test("removing a symlink allows a new entry at the link and leaves its referent 
   expect((await fs.lstat(file)).isFile()).toBe(true)
   expect(await fs.readFile(file, "utf8")).toBe("new")
   expect(await fs.readFile(original, "utf8")).toBe("untouched")
+})
+
+test("case-sensitive hard links do not count as one directory entry", async () => {
+  if (process.platform !== "linux") return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "notes")
+  const other = path.join(workspace.path, "Notes")
+  await fs.writeFile(file, "old")
+  await fs.link(file, other)
+  await expect(changeEntry(await resolveLocalPath(file), other)).rejects.toThrow("changed")
+  expect((await fs.readdir(workspace.path)).sort()).toEqual(["Notes", "notes"])
 })

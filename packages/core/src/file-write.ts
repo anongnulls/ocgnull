@@ -96,7 +96,9 @@ const layer = Layer.effect(
     })
 
     const commit = Effect.fn("FileWrite.commit")(function* (target: FileAccess.Target, content: string) {
-      const written = yield* fileMutation.writeTextPreservingBom({ target, content })
+      const prepared = yield* formatter.prepare(target, content)
+      const written = yield* fileMutation.writeTextPreservingBom({ target, content: prepared ?? content })
+      if (prepared !== undefined) return { ...written, formatted: Bom.split(prepared).text }
       return yield* Effect.gen(function* () {
         if (!(yield* formatter.file(target))) return written
         return {

@@ -146,3 +146,33 @@ for (const [pattern, expected] of [
     ),
   )
 }
+
+for (const encoding of ["utf16le", "utf16be", "utf8"] as const) {
+  test("Windows grep decodes a " + encoding + " BOM before binary filtering", () =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path: directory } = yield* tmpdirScoped()
+          const file = "encoded.txt"
+          // The first UTF-16 chunk ends between the two surrogate code units.
+          const text = "\ufeffneedle\n" + "a".repeat(32759) + "🦀\n猫🦀needle"
+          const data = Buffer.from(text, encoding === "utf8" ? "utf8" : "utf16le")
+          if (encoding === "utf16be") data.swap16()
+          yield* Effect.promise(() => fs.writeFile(path.join(directory, file), data))
+          const root = yield* bind(directory, file)
+          const input = { environment: root.environment, cwd: directory, limit: 10, file, pattern: "needle" }
+          const matches = yield* windowsGrep(input, root, (value) => value.text, 100)
+          expect(matches).toMatchObject([
+            { line: 1, offset: 0, text: "needle\n", submatches: [{ start: 0, end: 6 }] },
+            { line: 3, offset: 32771, text: "猫🦀needle", submatches: [{ start: 7, end: 13 }] },
+          ])
+
+          const binary = Buffer.from("\ufeffneedle\0tail", encoding === "utf8" ? "utf8" : "utf16le")
+          if (encoding === "utf16be") binary.swap16()
+          yield* Effect.promise(() => fs.writeFile(root.absolute, binary))
+          expect(yield* windowsGrep(input, root, (value) => value.text, 100)).toHaveLength(0)
+        }),
+      ),
+    ),
+  )
+}

@@ -25,6 +25,9 @@ export type Editor = {
 }
 
 export interface Interface extends State.Transformable<Editor> {
+  /** Prepare approved project output for the original save, including an empty result. */
+  readonly prepare: (target: FileAccess.Target, content: string) => Effect.Effect<string | undefined, Failed>
+  /** Run trusted in-place commands only when no project output was prepared. */
   readonly file: (target: FileAccess.Target) => Effect.Effect<boolean, Failed>
 }
 
@@ -59,29 +62,46 @@ const layer = Layer.effect(
       return result
     })
 
+    const prepare = Effect.fn("Formatter.prepare")(function* (target: FileAccess.Target, content: string) {
+      if (!target.environment.local) return undefined
+      const local = localBinding(target.environment.files)
+      if (!local || local.requested !== target.absolute || !FSUtil.contains(location.directory, target.absolute))
+        return undefined
+      const extension = path.extname(local.canonical)
+      const matching = state.get().formatters.filter((formatter) => formatter.extensions.includes(extension))
+      if (!matching.some((formatter) => formatter.project)) return undefined
+      for (const formatter of matching) {
+        const enabled = yield* command(formatter)
+        if (enabled === false) continue
+        // Honor an earlier enabled in-place formatter's precedence.
+        if (!formatter.project) return undefined
+        if (!FSUtil.contains(formatter.project.workspace, local.canonical)) continue
+        const prepared = yield* formatProject(
+          processes,
+          target,
+          formatter.project.tmp,
+          enabled,
+          content,
+          formatter.environment,
+        )
+        if (prepared !== undefined) return prepared
+      }
+      return undefined
+    })
+
     const file = Effect.fn("Formatter.file")(function* (target: FileAccess.Target) {
       // A formatter is the server's own child, acting on the server's own disk.
       if (!target.environment.local) return false
       const local = localBinding(target.environment.files)
       const filepath = local?.canonical ?? target.absolute
       const extension = path.extname(filepath)
-      const matching = state.get().formatters.filter((formatter) => formatter.extensions.includes(extension))
+      const matching = state
+        .get()
+        .formatters.filter((formatter) => !formatter.project && formatter.extensions.includes(extension))
 
       for (const formatter of matching) {
         const enabled = yield* command(formatter)
         if (enabled === false) continue
-        if (formatter.project) {
-          if (
-            !local ||
-            local.requested !== target.absolute ||
-            !FSUtil.contains(location.directory, target.absolute) ||
-            !FSUtil.contains(formatter.project.workspace, filepath)
-          )
-            continue
-          if (yield* formatProject(processes, target, formatter.project.tmp, enabled, formatter.environment))
-            return true
-          continue
-        }
         const cmd = enabled.map((argument) => argument.replace("$FILE", filepath))
         yield* Effect.logInfo("formatting file", { file: filepath, command: cmd })
         const result = yield* processes
@@ -118,7 +138,7 @@ const layer = Layer.effect(
       return false
     })
 
-    return Service.of({ transform: state.transform, reload: state.reload, file })
+    return Service.of({ transform: state.transform, reload: state.reload, prepare, file })
   }),
 )
 
