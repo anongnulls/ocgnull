@@ -38,6 +38,7 @@ import type {
 } from "./types"
 import { resolveMiniSettings } from "./runtime.boot"
 import { formatModelLabel } from "./variant.shared"
+import { createProgramStatusController, type PendingSession } from "../context/program-status"
 
 const FOOTER_HEIGHT = 4
 
@@ -87,6 +88,8 @@ export type Lifecycle = {
   onResize(fn: () => void): () => void
   refreshTheme(): void
   setTitle(title?: string): void
+  setProgramStatus?(sessions: PendingSession[]): void
+  clearProgramStatus?(): void
   resetForReplay(): Promise<void>
   close(input: { showExit: boolean; sessionTitle?: string; sessionID?: string; history?: RunPrompt[] }): Promise<void>
 }
@@ -181,6 +184,11 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
   const currentMode = () => appearance.current() ?? renderer.themeMode ?? "dark"
   startup.follow(currentMode)
   await renderer.waitForThemeMode(300)
+  const programStatus = createProgramStatusController({
+    renderer: {
+      setProgramStatus: (status) => !renderer.isDestroyed && renderer.setProgramStatus(status),
+    },
+  })
   const setTitle = (title?: string) => {
     if (input.host.platform !== "linux") return
     if (!title || isFallbackTitle(title)) return setTerminalTitle(renderer, path.basename(input.getDirectory()) || "Session")
@@ -332,6 +340,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       footer.close()
       await footer.idle().catch(() => {})
       footer.destroy()
+      programStatus.clear()
       if (input.host.platform === "linux") setTerminalTitle(renderer, "")
       await shutdown(renderer)
       if (!wroteExit) {
@@ -340,12 +349,19 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     }
   }
 
+  programStatus.update([])
   return {
     footer,
     refreshTheme() {
       footer.refreshTheme()
     },
     setTitle,
+    setProgramStatus(sessions) {
+      programStatus.update(sessions)
+    },
+    clearProgramStatus() {
+      programStatus.clear()
+    },
     onResize(fn) {
       let width = renderer.terminalWidth
       let height = renderer.terminalHeight

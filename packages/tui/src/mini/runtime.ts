@@ -800,6 +800,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           state.sessionTitle = title
           shell.setTitle(title)
         },
+        getSessionTitle: () => state.sessionTitle,
+        onProgramStatus: (sessions) => shell.setProgramStatus?.(sessions),
         trace: log,
         onCatalogRefresh: requestCatalogRefresh,
         contextLimit: (model) =>
