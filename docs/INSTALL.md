@@ -178,7 +178,29 @@ Project formatters and MCP servers require individual approval. Review the
 entire definition before adding it to `$OCGNULL_HOME/config/project-approvals.json`
 (default `~/.ocgnull/config/project-approvals.json`). Keep this file outside
 the checkout. Use the canonical absolute workspace directory, the relative
-source file, the setting name and the complete normalized definition. For example,
+source file, the setting name and the complete normalized definition.
+
+The formatter sandbox uses `PATH=/usr/bin:/bin` on Linux and
+`PATH=/usr/bin:/bin:/opt/homebrew/bin` on macOS. It does not inherit your
+shell's search path. Use the same absolute executable path in the workspace
+definition and its approval. On Linux, check `realpath "$(command -v gofmt)"`
+and use a trusted installation under `/usr` or `/bin` that the sandbox can
+read. A symlink through `/etc/alternatives` will fail inside the sandbox.
+If the command cannot start, the save can finish without formatting.
+
+For example, if Go is installed in `/usr/local/go`, put this formatter in
+`/work/example/ocgnull.json`.
+
+```json
+{
+  "formatter": {
+    "format-go": { "command": ["/usr/local/go/bin/gofmt", "-w", "$FILE"], "extensions": [".go"] }
+  }
+}
+```
+
+The following approval file includes the matching formatter and a separate
+MCP example. Include only the entries you have reviewed.
 
 ```json
 [
@@ -187,7 +209,7 @@ source file, the setting name and the complete normalized definition. For exampl
     "source": "ocgnull.json",
     "kind": "formatter",
     "name": "format-go",
-    "definition": { "command": ["gofmt", "-w", "$FILE"], "extensions": [".go"] }
+    "definition": { "command": ["/usr/local/go/bin/gofmt", "-w", "$FILE"], "extensions": [".go"] }
   },
   {
     "workspace": "/work/example",
@@ -216,10 +238,10 @@ the save can finish without formatting. A command that exits successfully
 but removes the file causes an error. Check the current file before retrying.
 
 To select an approved project formatter, give it a distinct name and
-disable earlier competing formatters in trusted configuration. For the
-`format-go` example above, merge `"gofmt": { "disabled": true }` into
-the `formatter` object in `$OCGNULL_HOME/config/ocgnull.json` if the
-built-in `gofmt` takes precedence. Keep the approved `format-go` command
+check its executable path before disabling earlier competing formatters in
+trusted configuration. If the built-in `gofmt` takes precedence, merge
+`"gofmt": { "disabled": true }` into the `formatter` object in
+`$OCGNULL_HOME/config/ocgnull.json`. Keep the approved `format-go` command
 in the workspace. A trusted entry under that same name reserves it, even
 when disabled.
 

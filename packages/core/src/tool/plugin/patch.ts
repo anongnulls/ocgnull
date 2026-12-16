@@ -88,9 +88,11 @@ export const Plugin = {
                 ])
               : []
             const fail = (operation: string, error: unknown) => {
-              return new ToolFailure({
-                message: `${operation}: ${errorMessage(error)}${completed.length ? `. Completed before failure: ${completed.join(", ")}` : ""}`,
-              })
+              const reason = `${operation}: ${errorMessage(error)}`
+              const progress = completed.length
+                ? `${reason.endsWith(".") ? "" : "."} Completed before failure: ${completed.join(", ")}`
+                : ""
+              return new ToolFailure({ message: reason + progress })
             }
             return Effect.gen(function* () {
               if (!input.patchText) return yield* new ToolFailure({ message: "patchText is required" })
@@ -271,12 +273,19 @@ export const Plugin = {
                       }
                       yield* written.environment.files
                         .write(written.absolute, new TextEncoder().encode(content))
-                        .pipe(Effect.mapError((error) => fail(`Failed to write ${target.resource}`, error)))
+                        .pipe(Effect.mapError((error) => fail(`Failed to write ${written.resource}`, error)))
                     }
                     if (moveTarget && recased) {
                       yield* change.target.environment.files
                         .move(change.target.absolute, moveTarget.absolute)
-                        .pipe(Effect.mapError((error) => fail(`Failed to rename ${change.target.resource}`, error)))
+                        .pipe(
+                          Effect.mapError((error) =>
+                            fail(
+                              `Wrote edits to the original file at ${change.target.resource} but could not rename it to ${moveTarget.resource}. Inspect both paths and their contents before retrying`,
+                              error,
+                            ),
+                          ),
+                        )
                     }
                     if (moveTarget && !recased)
                       yield* change.target.environment.files

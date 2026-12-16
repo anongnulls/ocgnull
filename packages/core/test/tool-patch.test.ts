@@ -48,6 +48,7 @@ let failRemoveErrorTarget: string | undefined
 let failWriteTarget: string | undefined
 let readsBeforeEditApproval = 0
 let editApproved = false
+let beforeMove = (_from: string): Effect.Effect<void> => Effect.void
 let afterMove = (_to: string): Effect.Effect<void> => Effect.void
 let afterEditApproval = (): Effect.Effect<void> => Effect.void
 let prepare: Formatter.Interface["prepare"] = () => Effect.succeed(undefined)
@@ -87,6 +88,7 @@ const reset = () => {
   failWriteTarget = undefined
   readsBeforeEditApproval = 0
   editApproved = false
+  beforeMove = () => Effect.void
   afterMove = () => Effect.void
   afterEditApproval = () => Effect.void
   prepare = () => Effect.succeed(undefined)
@@ -115,7 +117,11 @@ const withTool = <A, E, R>(
               Effect.sync(() => {
                 if (!editApproved) readsBeforeEditApproval++
               }).pipe(Effect.andThen(files.read(target, range))),
-            move: (from, to) => files.move(from, to).pipe(Effect.tap(() => afterMove(to))),
+            move: (from, to) =>
+              beforeMove(from).pipe(
+                Effect.andThen(files.move(from, to)),
+                Effect.tap(() => afterMove(to)),
+              ),
             remove: (target) => {
               if (failRemoveTarget && path.basename(target) === failRemoveTarget)
                 return Effect.die("forced remove failure")
@@ -590,6 +596,51 @@ describe("PatchTool", () => {
           "*** Begin Patch\n*** Add File: notes.txt\n+old\n*** Update File: notes.txt\n*** Move to: Notes.txt\n@@\n-old\n+new\n*** End Patch"
         expect(yield* executeTool(registry, call(patch))).toMatchObject({ status: "error" })
         expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("other\n")
+      }),
+    ),
+  )
+
+  it.live("reports a written source when a case rename is refused after a replacement", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const original = path.join(directory, "notes.txt")
+        const destination = path.join(directory, "Notes.txt")
+        const saved = path.join(directory, "saved")
+        yield* Effect.promise(() => fs.writeFile(original, "old\n"))
+        if (!(yield* exists(destination))) return
+        beforeMove = (from) =>
+          Effect.promise(async () => {
+            await fs.rename(from, saved)
+            await fs.writeFile(from, "intervening\n")
+          })
+        const patch =
+          "*** Begin Patch\n*** Add File: earlier.txt\n+first\n*** Update File: notes.txt\n*** Move to: Notes.txt\n@@\n-old\n+new\n*** End Patch"
+        const result = yield* executeTool(registry, call(patch))
+        expect(result.status).toBe("error")
+        expect(result.error?.message).toContain(
+          "Wrote edits to the original file at notes.txt but could not rename it to Notes.txt",
+        )
+        expect(result.error?.message).toContain("Inspect both paths and their contents before retrying")
+        expect(result.error?.message).toEndWith("Completed before failure: earlier.txt")
+        expect(yield* Effect.promise(() => fs.readFile(saved, "utf8"))).toBe("new\n")
+        expect(yield* Effect.promise(() => fs.readFile(original, "utf8"))).toBe("intervening\n")
+      }),
+    ),
+  )
+
+  it.live("reports the actual write target if the edit fails before a case move", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const original = path.join(directory, "notes.txt")
+        const destination = path.join(directory, "Notes.txt")
+        yield* Effect.promise(() => fs.writeFile(original, "old\n"))
+        failWriteTarget = (yield* exists(destination)) ? "notes.txt" : "Notes.txt"
+        const patch =
+          "*** Begin Patch\n*** Update File: notes.txt\n*** Move to: Notes.txt\n@@\n-old\n+new\n*** End Patch"
+        const result = yield* executeTool(registry, call(patch))
+        expect(result.status).toBe("error")
+        expect(result.error?.message).toBe(`Failed to write ${failWriteTarget}: forced write failure`)
+        expect(yield* Effect.promise(() => fs.readFile(original, "utf8"))).toBe("old\n")
       }),
     ),
   )
