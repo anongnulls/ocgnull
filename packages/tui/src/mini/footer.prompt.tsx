@@ -119,6 +119,8 @@ type SlashOption = RunFooterMenuItem & {
 
 type PromptOption = Auto | SlashOption
 
+const SHELL_HIDDEN_SLASH_ACTIONS = new Set<string>(["model", "agent", "variant"])
+
 type MenuMode = false | "mention" | "slash"
 
 type PromptInput = {
@@ -572,7 +574,7 @@ export function createPromptState(input: PromptInput): PromptState {
     const hidden = new Set(
       builtins.flatMap((item) => [item.name, ...(item.aliases ?? [])]).map((name) => name.toLowerCase()),
     )
-    return [
+    const entries = [
       ...(input.commands() ?? [])
         .filter((item) => !hidden.has(item.name.toLowerCase()))
         .map(
@@ -586,6 +588,8 @@ export function createPromptState(input: PromptInput): PromptState {
         ),
       ...builtins,
     ].sort((a, b) => a.display.localeCompare(b.display))
+    if (!shell()) return entries
+    return entries.filter((item) => !("action" in item && item.action && SHELL_HIDDEN_SLASH_ACTIONS.has(item.action)))
   })
   const options = createMemo<PromptOption[]>(() => {
     const mixed: PromptOption[] = mode() === "slash" ? slashOptions() : mentionOptions()
@@ -1122,14 +1126,13 @@ export function createPromptState(input: PromptInput): PromptState {
       const local = !shell() && (next.name === "new" || isExitCommand(`/${next.name}`))
       const separator = !shell() && !local && head && /\s/.test(area.plainText[head.end] ?? "") ? "" : " "
       const text = `/${next.name}${separator}`
+      const trigger = at()
+      const deleteStart = shell() || !head ? trigger : 0
+      const deleteEnd = shell() || !head ? cursor : measure(local ? area.plainText : area.plainText.slice(0, head.end))
 
-      deleteCells(
-        area,
-        0,
-        shell() || !head ? cursor : measure(local ? area.plainText : area.plainText.slice(0, head.end)),
-      )
+      deleteCells(area, deleteStart, deleteEnd)
       area.insertText(text)
-      area.cursorOffset = measure(text)
+      area.cursorOffset = deleteStart + measure(text)
       hide()
       syncDraft()
       if (!shell()) {
