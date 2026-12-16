@@ -20,6 +20,7 @@ import { messagePrompt } from "./session.shared"
 import { createSubagentTracker, toolCommit, toolFinalPhase, toolNetworkCommit } from "./stream-v2.subagent"
 import { normalizeTool, toolOutputText } from "./tool"
 import { toolDisplayContent } from "../util/tool-display"
+import type { PendingSession } from "../context/program-status"
 import type {
   FooterApi,
   FooterPatch,
@@ -54,6 +55,8 @@ type StreamInput = {
   footer: FooterApi
   onCommit?: (commit: StreamCommit) => void
   onSessionTitle?: (title: string) => void
+  getSessionTitle?: () => string | undefined
+  onProgramStatus?: (sessions: PendingSession[]) => void
   trace?: Trace
   signal?: AbortSignal
   onCatalogRefresh?: (signal?: AbortSignal) => unknown | Promise<unknown>
@@ -556,6 +559,35 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   })
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
 
+  const reportProgramStatus = () => {
+    if (!input.onProgramStatus || state.closed) return
+    const descendant = subagents.snapshot()
+    const blocked = pickBlockerView({
+      permission: state.permissions[0] ?? descendant.permissions[0],
+      form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
+    })
+    const title = input.getSessionTitle?.()
+    if (blocked.type === "permission") {
+      input.onProgramStatus([
+        { id: input.sessionID, title, state: "blocked", kind: "permission", message: "Permission needs input" },
+      ])
+      return
+    }
+    if (blocked.type === "form") {
+      input.onProgramStatus([
+        { id: input.sessionID, title, state: "blocked", kind: "question", message: "Input needs response" },
+      ])
+      return
+    }
+    const busy =
+      state.rootActive ||
+      state.wait !== undefined ||
+      state.shellWait !== undefined ||
+      state.pending.size > 0 ||
+      descendant.tabs.some((tab) => tab.status === "running")
+    input.onProgramStatus(busy ? [{ id: input.sessionID, title, state: "working" }] : [])
+  }
+
   // The one "go idle" transition, shared by settlement, terminal events, and the
   // interrupt ack so the flag and the paint cannot drift apart.
   const paintIdle = (status: string) => {
@@ -581,6 +613,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       { footer: input.footer, trace: input.trace },
       { commits, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
     )
+    reportProgramStatus()
   }
 
   let syncedPending: string[] | undefined
@@ -591,6 +624,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     syncedPending = ids
     input.trace?.write("ui.patch", { pending: prompts.length })
     input.footer.event({ type: "queued.prompts", prompts })
+    reportProgramStatus()
   }
 
   const freshImages = (commits: ImageCommit[], render = true) =>
@@ -650,25 +684,29 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       permission: state.permissions[0] ?? descendant.permissions[0],
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
     })
-    if (next.type === "prompt" && state.view.type === "prompt") return
-    if (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id) return
-    state.view = next
-    writeSessionOutput(
-      { footer: input.footer, trace: input.trace },
-      {
-        commits: [],
-        updates: [
-          {
-            type: "stream.patch",
-            patch:
-              next.type === "prompt"
-                ? { phase: state.rootActive ? "running" : "idle", status: blockerStatus(next) }
-                : { status: blockerStatus(next) },
-          },
-          { type: "stream.view", view: next },
-        ],
-      },
-    )
+    const unchanged =
+      (next.type === "prompt" && state.view.type === "prompt") ||
+      (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id)
+    if (!unchanged) {
+      state.view = next
+      writeSessionOutput(
+        { footer: input.footer, trace: input.trace },
+        {
+          commits: [],
+          updates: [
+            {
+              type: "stream.patch",
+              patch:
+                next.type === "prompt"
+                  ? { phase: state.rootActive ? "running" : "idle", status: blockerStatus(next) }
+                  : { status: blockerStatus(next) },
+            },
+            { type: "stream.view", view: next },
+          ],
+        },
+      )
+    }
+    reportProgramStatus()
   }
 
   const sourcePending = (key: string) =>
@@ -1071,6 +1109,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     subagents.main(client, event, attempt.signal)
     if (event.type === "session.renamed") {
       input.onSessionTitle?.(event.data.title)
+      reportProgramStatus()
       return
     }
     if (event.type === "session.inbox.enqueued") {
@@ -1627,6 +1666,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     } finally {
       next.signal?.removeEventListener("abort", onAbort)
       if (state.shellWait === active) state.shellWait = undefined
+      reportProgramStatus()
     }
   }
 
@@ -1648,6 +1688,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       failureRendered: false,
     }
     state.wait = active
+    reportProgramStatus()
     const interrupt = () => {
       active.interrupted = true
       void sdk.session.interrupt({ sessionID: input.sessionID, resume: true }).catch(() => {})
@@ -1674,6 +1715,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     } finally {
       next.signal?.removeEventListener("abort", interrupt)
       if (state.wait === active) state.wait = undefined
+      reportProgramStatus()
     }
   }
 
@@ -1916,6 +1958,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     close() {
       if (!closing) {
         state.closed = true
+        input.onProgramStatus?.([])
         generation++
         offFooterClose()
         controller.abort()

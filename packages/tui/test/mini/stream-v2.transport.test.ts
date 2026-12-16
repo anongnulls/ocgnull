@@ -14,6 +14,7 @@ import {
   type ToolContent,
 } from "@opencode/client/promise"
 import { createSessionTransport } from "../../src/mini/stream-v2.transport"
+import type { PendingSession } from "../../src/context/program-status"
 import { runPromptQueue } from "../../src/mini/runtime.queue"
 import { entryBody } from "../../src/mini/entry.body"
 import type { StreamCommit } from "../../src/mini/types"
@@ -548,6 +549,103 @@ describe("V2 mini transport", () => {
       { text: "", phase: "final", messageID: "msg_compaction" },
     ])
     await transport.close()
+  })
+
+  test("reports working, blocked, and idle program status", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      active: () => ({ ses_1: { type: "running" } }),
+      messages: { ses_1: [] },
+    })
+    const ui = footer()
+    const updates: PendingSession[][] = []
+    let title = "Initial"
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+      getSessionTitle: () => title,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+
+    expect(updates.at(-1)).toEqual([{ id: "ses_1", title: "Initial", state: "working" }])
+
+    events.push({
+      id: "evt_permission",
+      created: 0,
+      type: "permission.asked",
+      data: { id: "per_1", sessionID: "ses_1", action: "read", resources: ["/tmp/file"] },
+    })
+    while (updates.at(-1)?.[0]?.state !== "blocked") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([
+      {
+        id: "ses_1",
+        title: "Initial",
+        state: "blocked",
+        kind: "permission",
+        message: "Permission needs input",
+      },
+    ])
+
+    events.push({
+      id: "evt_permission_replied",
+      created: 0,
+      type: "permission.replied",
+      data: { sessionID: "ses_1", requestID: "per_1", reply: "once" },
+    })
+    while (updates.at(-1)?.[0]?.state !== "working") await Bun.sleep(0)
+
+    title = "Renamed"
+    events.push({
+      id: "evt_renamed",
+      created: 1,
+      type: "session.renamed",
+      durable: durable("ses_1", 1),
+      data: { sessionID: "ses_1", title: "Renamed" },
+    })
+    while (updates.at(-1)?.[0]?.title !== "Renamed") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([{ id: "ses_1", title: "Renamed", state: "working" }])
+
+    events.push({
+      id: "evt_form_created",
+      created: 2,
+      type: "form.created",
+      data: { form: eventForm(form("frm_1", "ses_1")) },
+    })
+    while (updates.at(-1)?.[0]?.state !== "blocked") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([
+      {
+        id: "ses_1",
+        title: "Renamed",
+        state: "blocked",
+        kind: "question",
+        message: "Input needs response",
+      },
+    ])
+
+    events.push({
+      id: "evt_form_replied",
+      created: 3,
+      type: "form.replied",
+      data: { sessionID: "ses_1", id: "frm_1", answer: { value: "yes" } },
+    })
+    while (updates.at(-1)?.[0]?.state !== "working") await Bun.sleep(0)
+
+    events.push({
+      id: "evt_settled",
+      created: 4,
+      type: "session.execution.succeeded",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1" },
+    })
+    while ((updates.at(-1) ?? []).length > 0) await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([])
+
+    await transport.close()
+    expect(updates.at(-1)).toEqual([])
   })
 
   test("reports session title changes", async () => {
