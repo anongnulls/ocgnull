@@ -499,31 +499,129 @@ describe("generate_video", () => {
     }),
   )
 
-  it.effect("reports a saved video and its temporary link when cleanup fails", () =>
+  for (const failure of ["cleanup", "verification", "both"] as const) {
+    it.effect(`reports committed video bytes after a failure in ${failure}`, () =>
+      Effect.gen(function* () {
+        // The Linux driver unlinks the staged file through the pinned directory.
+        if (process.platform !== "linux") return
+        yield* videoModel("test", "director")
+        const { directory, run, notice } = yield* setup()
+        const file = path.join(directory, "published.mp4")
+        const unlink = fs.unlink
+        const stat = spyOn(fs, "stat")
+        const denied = Object.assign(new Error("Traversal denied"), { code: "EACCES" })
+        const cleanup = spyOn(fs, "unlink").mockImplementation(async (name) => {
+          if (typeof name !== "string" || !path.basename(name).startsWith(".opencode-copy-")) return unlink(name)
+          // Simulate traversal access being revoked after publication.
+          if (failure !== "cleanup") stat.mockRejectedValueOnce(denied)
+          if (failure !== "verification") throw denied
+          return unlink(name)
+        })
+        try {
+          const result = yield* notice(yield* run({ prompt: "a launch", path: "published.mp4" }))
+          expect(result).toContain('state="completed"')
+          expect(result).toContain(`Saved video: ${file}`)
+          if (failure !== "cleanup") {
+            expect(result).toContain(`Published ${file}, but could not verify it afterward.`)
+            expect(result).toContain("Inspect the destination before retrying.")
+          } else expect(result).not.toContain("could not verify")
+          const stage = (yield* Effect.promise(() => fs.readdir(directory))).find((name) =>
+            name.startsWith(".opencode-copy-"),
+          )
+          if (failure !== "verification") {
+            expect(stage).toBeDefined()
+            expect(result).toContain(`Could not safely remove the temporary file at ${path.join(directory, stage!)}`)
+          } else {
+            expect(stage).toBeUndefined()
+            expect(result).not.toContain(".opencode-copy-")
+          }
+          expect((yield* (yield* Environment.Service).files.read(file)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+        } finally {
+          cleanup.mockRestore()
+          stat.mockRestore()
+        }
+      }),
+    )
+  }
+
+  it.effect("rechecks a recovered symlink's referent after reading the approved descriptor", () =>
     Effect.gen(function* () {
-      // The Linux driver unlinks the staged file through the pinned directory.
-      if (process.platform !== "linux") return
-      yield* videoModel("test", "director")
-      const { directory, run, notice } = yield* setup()
-      const unlink = fs.unlink
-      const spy = spyOn(fs, "unlink").mockImplementation(async (file) => {
-        if (typeof file === "string" && path.basename(file).startsWith(".opencode-copy-"))
-          throw Object.assign(new Error("Permission denied"), { code: "EACCES" })
-        return unlink(file)
-      })
-      try {
-        const result = yield* notice(yield* run({ prompt: "a launch", path: "launch.mp4" }))
-        const file = path.join(directory, "launch.mp4")
-        expect(result).toContain('state="completed"')
-        expect(result).toContain(`Saved video: ${file}`)
-        const stage = (yield* Effect.promise(() => fs.readdir(directory))).find((name) =>
-          name.startsWith(".opencode-copy-"),
+      if (process.platform === "win32") return
+      const { directory, session, notice } = yield* setup()
+      const environment = yield* Environment.Service
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const blobs = yield* BlobStore.Service
+      const videos = yield* VideoGeneration.Service
+      const blob = yield* blobs.write(Stream.make(MP4))
+      const access = yield* FileAccess.Service
+      const permission = yield* Permission.Service
+      for (const change of ["none", "replace", "edit"] as const) {
+        const file = path.join(directory, change + ".mp4")
+        const body = file + ".body"
+        yield* Effect.promise(() => fs.writeFile(body, "original"))
+        yield* Effect.promise(() => fs.symlink(body, file))
+        const target = yield* access.resolve({ path: file, kind: "file" })
+        let overwrites: readonly string[] | undefined
+        const copy = Effect.fnUntraced(function* (initial: boolean) {
+          const videoID = VideoID.create()
+          yield* VideoGenerateTool.track({
+            jobs,
+            sessions: {
+              synthetic: (input) =>
+                Effect.gen(function* () {
+                  const recovery = (yield* jobs.pendingBackground).find((row) => row.id === videoID)?.recovery
+                  if (recovery?.kind === "video") overwrites = recovery.overwrites
+                  return yield* sessions.synthetic(input)
+                }),
+            },
+            videos: { ...videos, wait: (id) => Effect.succeed({ id, status: "completed", blobs: [blob] }) },
+            blobs,
+            environment,
+            scope: yield* Effect.scope,
+            notificationID: SessionMessage.ID.create(),
+            sessionID: session.id,
+            videoID,
+            path: file,
+            overwrites,
+            authorization: {
+              ...(initial ? { target } : {}),
+              access,
+              permission,
+              context: { ...toolIdentity, sessionID: session.id, id: Tool.CallID.make("call_alias") },
+              base: { absolute: directory, environment: { id: environment.id } },
+              authorizedExternal: new Set<string>(),
+            },
+          })
+          return yield* notice({ metadata: { jobID: videoID } })
+        })
+        expect(yield* copy(true)).toContain(`Saved video: ${file}`)
+        expect(overwrites).toHaveLength(1)
+        const stream = environment.files.stream!
+        const replacement = new Uint8Array(MP4.length)
+        const spy = spyOn(environment.files, "stream").mockImplementation((name, options) =>
+          stream(name, options).pipe(
+            Stream.tap(() =>
+              Effect.promise(async () => {
+                if (name !== file || change === "none") return
+                if (change === "replace") await fs.rename(body, body + ".old")
+                await fs.writeFile(body, replacement)
+              }),
+            ),
+          ),
         )
-        expect(stage).toBeDefined()
-        expect(result).toContain(`Could not safely remove the temporary file at ${path.join(directory, stage!)}`)
-        expect((yield* (yield* Environment.Service).files.read(file)).bytes).toEqual(Uint8Array.of(...MP4, 0))
-      } finally {
-        spy.mockRestore()
+        try {
+          const result = yield* copy(false)
+          if (change === "none") expect(result).toContain(`Saved video: ${file}`)
+          else {
+            expect(result).toContain('state="error"')
+            expect(result).toContain("Could not verify the video file after reading it")
+            expect(result).not.toContain(`Saved video: ${file}`)
+            expect((yield* environment.files.read(file)).bytes).toEqual(replacement)
+          }
+        } finally {
+          spy.mockRestore()
+        }
       }
     }),
   )

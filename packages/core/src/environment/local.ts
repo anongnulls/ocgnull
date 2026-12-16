@@ -20,6 +20,7 @@ import {
   resolveLocalPath,
   unlinkEntry,
   verifyEntry,
+  verifyFileVersion,
   verifyRequested,
 } from "./secure-path.js"
 import type { Driver } from "./driver.js"
@@ -44,6 +45,11 @@ const approved = Context.Reference<LocalPath | undefined>("@opencode/Environment
 
 const bindings = new WeakMap<Files, { target: LocalPath; files: Files }>()
 export const localBinding = (files: Files) => bindings.get(files)?.target
+
+export const verifyLocalVersion = (files: Files, expected: BigIntStats | undefined) => {
+  const target = localBinding(files)
+  return target ? attempt(target.requested, () => verifyFileVersion(target, expected)).pipe(Effect.asVoid) : Effect.void
+}
 
 export const bindLocalPath = (source: Files, value: string) =>
   attempt(value, async () => {
@@ -202,6 +208,7 @@ export const localFiles: Files = {
 interface NewStreamOptions {
   readonly id?: string
   readonly onWarning?: (message: string) => void
+  readonly onUnverified?: (message: string) => void
 }
 
 export function localStagingPath(value: string, id: string) {
@@ -296,7 +303,16 @@ const writeTargetStream = <E>(
             if (entry && target) {
               recordEntry(target, entry, staged)
               if (create) await cleanup().catch(() => undefined)
-              target.file = await checkedStat(target, true)
+              try {
+                target.file = await checkedStat(target, true)
+              } catch (error) {
+                // Publication committed. An inaccessible or changed name is
+                // distinct from a leftover staging link and needs inspection.
+                if (!create?.onUnverified) throw error
+                create.onUnverified(
+                  `Published ${value}, but could not verify it afterward. Inspect the destination before retrying.`,
+                )
+              }
             }
           }),
         )

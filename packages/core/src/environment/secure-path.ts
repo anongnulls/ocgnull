@@ -278,13 +278,19 @@ export async function sameLocalEntry(from: LocalPath, to: LocalPath) {
   }
 }
 
+/** Revalidate both names and the file version captured before an operation.
+ * Opening a read descriptor can refresh target.file while a stream is hashed. */
+export async function verifyFileVersion(target: LocalPath, expected: BigIntStats | undefined) {
+  if (!expected || !sameVersion(expected, await verifyFormatterTarget(target))) throw changed()
+  return expected
+}
+
 /** A move may format a different path from the one it will remove. Check
  * the source version from the read (or a previous hunk's completed write)
  * before saving. For a shared inode the save itself changes that version,
  * so guard the descriptor and use its post-write stat for removal. */
 export async function guardMoveSource(source: LocalPath, written?: LocalPath) {
-  const expected = source.file
-  if (!expected || !sameVersion(expected, await verifyFormatterTarget(source))) throw changed()
+  const expected = await verifyFileVersion(source, source.file)
   if (written?.file && same(expected, written.file)) {
     // Removing the original name would also break a destination that
     // reaches it through an alias, rather than a separate hard link.

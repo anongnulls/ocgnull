@@ -6,6 +6,7 @@ import {
   localBinding,
   localFiles,
   localStagingPath,
+  verifyLocalVersion,
   writeNewLocalStream,
 } from "@opencode/core/environment/local"
 import fs from "node:fs/promises"
@@ -143,6 +144,65 @@ test("a published stream remains saved and bound when temporary-link cleanup fai
   expect(warnings[0]).toContain(temporary)
   expect(await fs.readFile(file, "utf8")).toBe("complete")
   expect((await fs.stat(temporary, { bigint: true })).ino).toBe(recorded!)
+})
+
+for (const leftover of [false, true]) {
+  test(`publication survives a failed final stat ${leftover ? "with" : "without"} a cleanup failure`, async () => {
+    // Darwin removes the temporary link with unlinkat instead of node:fs.
+    if (process.platform === "darwin") return
+    await using workspace = await tmpdir()
+    const file = path.join(workspace.path, "out")
+    const target = await resolveLocalPath(file)
+    const id = randomUUID()
+    const stage = localStagingPath(file, id)
+    const warnings: string[] = []
+    const unverified: string[] = []
+    const denied = Object.assign(new Error("Permission denied"), { code: "EACCES" })
+    const remove = fs.unlink
+    const stat = spyOn(fs, "stat")
+    const unlink = spyOn(fs, "unlink").mockImplementation(async (name) => {
+      stat.mockRejectedValueOnce(denied)
+      if (leftover) throw denied
+      return remove(name)
+    })
+    try {
+      await Effect.runPromise(
+        writeNewLocalStream(file, Stream.make(Buffer.from("complete")), target, {
+          id,
+          onWarning: (message) => warnings.push(message),
+          onUnverified: (message) => unverified.push(message),
+        }),
+      )
+    } finally {
+      stat.mockRestore()
+      unlink.mockRestore()
+    }
+    expect(target.file?.ino).toBe((await fs.stat(file, { bigint: true })).ino)
+    expect(await fs.readFile(file, "utf8")).toBe("complete")
+    expect(unverified).toEqual([
+      `Published ${file}, but could not verify it afterward. Inspect the destination before retrying.`,
+    ])
+    if (leftover) {
+      expect(warnings[0]).toContain(stage)
+      expect(await fs.readFile(stage, "utf8")).toBe("complete")
+    } else {
+      expect(warnings).toEqual([])
+      await expect(fs.stat(stage)).rejects.toMatchObject({ code: "ENOENT" })
+    }
+  })
+}
+
+test("a read that refreshes the binding cannot invalidate an earlier version check", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "out")
+  await fs.writeFile(file, "initial")
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  const before = localBinding(files)!.file
+  await Effect.runPromise(verifyLocalVersion(files, before))
+  await fs.writeFile(file, "intervening edit")
+  await Effect.runPromise(files.read(file))
+  expect(await Effect.runPromise(Effect.isFailure(verifyLocalVersion(files, before)))).toBe(true)
+  expect(await fs.readFile(file, "utf8")).toBe("intervening edit")
 })
 
 test("a new stream stages privately and leaves a replacement at its temporary name untouched", async () => {

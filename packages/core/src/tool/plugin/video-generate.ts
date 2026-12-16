@@ -12,7 +12,13 @@ import { toolFailure } from "../runtime.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { Environment } from "../../environment/index.js"
-import { bindLocalPath, localBinding, localStagingPath, writeNewLocalStream } from "../../environment/local.js"
+import {
+  bindLocalPath,
+  localBinding,
+  localStagingPath,
+  verifyLocalVersion,
+  writeNewLocalStream,
+} from "../../environment/local.js"
 import { FileAccess } from "../../file-access.js"
 import { BlobStore } from "../../blob-store.js"
 import { Job } from "../../job.js"
@@ -147,6 +153,7 @@ const verifyCopy = Effect.fnUntraced(function* (
   blob: BlobStore.Info,
   checkpointed: boolean,
 ) {
+  const before = localBinding(files)?.file
   const stat = yield* files.stat(path)
   if (stat.type !== "file" && !(checkpointed && stat.type === "symlink")) return "unknown"
   const size = stat.type === "file" ? stat.size : (yield* files.read(path, { offset: 0, length: 0 })).info.size
@@ -159,6 +166,12 @@ const verifyCopy = Effect.fnUntraced(function* (
   // A descriptor can keep reading the old file after its directory entry moves.
   const after = yield* files.stat(path)
   if (after.type !== stat.type || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return "unknown"
+  // stat checks the link itself. Also recheck the file the stream actually read.
+  yield* verifyLocalVersion(files, before).pipe(
+    Effect.mapError(
+      () => new Error("Could not verify the video file after reading it. Inspect the destination before retrying."),
+    ),
+  )
   return size === blob.bytes ? "complete" : "partial"
 })
 
@@ -259,9 +272,16 @@ export const track = Effect.fnUntraced(function* (input: {
             input.jobs.checkpointVideoCopy(input.videoID, input.notificationID, { staging: [...staging] })
           staging.add(stage)
           yield* checkpoint()
-          const before = warnings.length
-          yield* writeNewLocalStream(path, content, local, { id, onWarning: (message) => warnings.push(message) })
-          if (warnings.length === before) {
+          let cleanupFailed = false
+          yield* writeNewLocalStream(path, content, local, {
+            id,
+            onWarning: (message) => {
+              cleanupFailed = true
+              warnings.push(message)
+            },
+            onUnverified: (message) => warnings.push(message),
+          })
+          if (!cleanupFailed) {
             staging.delete(stage)
             // Publication succeeded even if the registry is already settling.
             yield* checkpoint().pipe(Effect.ignore)

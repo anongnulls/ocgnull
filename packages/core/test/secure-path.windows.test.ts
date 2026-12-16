@@ -92,14 +92,36 @@ windowsTest("exclusive publication preserves a protected single-user ACL", async
   const { dlopen } = await import("bun:ffi")
   const api = dlopen("advapi32.dll", {
     GetFileSecurityW: { args: ["ptr", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    OpenProcessToken: { args: ["i64", "u32", "ptr"], returns: "i32" },
+    GetTokenInformation: { args: ["i64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    EqualSid: { args: ["i64", "ptr"], returns: "i32" },
   })
+  const kernel = dlopen("kernel32.dll", { CloseHandle: { args: ["i64"], returns: "i32" } })
   try {
     const name = Buffer.from(path.toNamespacedPath(file) + "\0", "utf16le")
     const info = Buffer.alloc(4096)
     expect(api.symbols.GetFileSecurityW(name, 4, info, info.length, Buffer.alloc(4))).toBeTruthy()
     expect(info.readUInt16LE(2) & 0x1004).toBe(0x1004)
-    expect(info.readUInt16LE(info.readUInt32LE(16) + 4)).toBe(1)
+    const acl = info.readUInt32LE(16)
+    expect(info.readUInt16LE(acl + 4)).toBe(1)
+    const ace = acl + 8
+    expect(info[ace]).toBe(0) // ACCESS_ALLOWED_ACE_TYPE
+
+    // Query TokenUser from a separately opened process token. A single
+    // allow entry for a group or Everyone would not be a private grant.
+    const token = Buffer.alloc(8)
+    expect(api.symbols.OpenProcessToken(-1n, 8 /* TOKEN_QUERY */, token)).toBeTruthy()
+    try {
+      const user = Buffer.alloc(256)
+      expect(
+        api.symbols.GetTokenInformation(token.readBigUInt64LE(), 1, user, user.length, Buffer.alloc(4)),
+      ).toBeTruthy()
+      expect(api.symbols.EqualSid(user.readBigUInt64LE(), info.subarray(ace + 8))).toBeTruthy()
+    } finally {
+      kernel.symbols.CloseHandle(token.readBigUInt64LE())
+    }
   } finally {
+    kernel.close()
     api.close()
   }
 })
