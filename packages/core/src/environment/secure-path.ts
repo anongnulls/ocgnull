@@ -14,9 +14,10 @@ const inspect = (name: string) => fs.lstat(name, { bigint: true })
 const darwin = process.platform === "darwin"
 const noFollow = darwin ? 0x20000000 /* O_NOFOLLOW_ANY */ : C.O_NOFOLLOW
 const directoryFlags = C.O_DIRECTORY | noFollow
-// Linux O_PATH lets us traverse a known name with search permission alone.
-// Opening the directory for enumeration still requires read permission.
-const traversalFlags = directoryFlags | (process.platform === "linux" ? 0x200000 : C.O_RDONLY)
+// Darwin O_SEARCH (O_EXEC | O_DIRECTORY) and Linux O_PATH let us traverse a
+// known name with search permission alone. Enumeration still requires read.
+const traversalFlags = directoryFlags | (darwin ? 0x40000000 : 0x200000)
+const listingFlags = directoryFlags | C.O_RDONLY
 export type DirectoryHandle = fs.FileHandle | Awaited<ReturnType<typeof openWindowsDirectory>>
 const child = (dir: DirectoryHandle, parent: string, name: string) =>
   "child" in dir ? dir.child(name) : path.join(darwin ? parent : `/proc/self/fd/${dir.fd}`, name)
@@ -26,11 +27,33 @@ const child = (dir: DirectoryHandle, parent: string, name: string) =>
 async function darwinAt() {
   const { dlopen } = await import("#file-ffi")
   return dlopen("/usr/lib/libSystem.B.dylib", {
+    realpath: { args: ["ptr", "ptr"], returns: "ptr" },
     mkdirat: { args: ["i32", "ptr", "u16"], returns: "i32" },
     unlinkat: { args: ["i32", "ptr", "i32"], returns: "i32" },
     renameat: { args: ["i32", "ptr", "i32", "ptr"], returns: "i32" },
   })
 }
+
+// Bun can require directory read access when resolving a search-only parent
+// on Darwin. The system resolver still checks traversal and resolves aliases.
+export async function realLocalPath(value: string) {
+  try {
+    return await fs.realpath(value)
+  } catch (error) {
+    if (!darwin || (error as NodeJS.ErrnoException).code !== "EACCES") throw error
+    const libc = await darwinAt()
+    try {
+      const out = Buffer.alloc(1024) // Darwin PATH_MAX, including the NUL.
+      if (!libc.symbols.realpath(Buffer.from(value + "\0"), out)) throw error
+      const length = out.indexOf(0)
+      if (length <= 0) throw error
+      return out.toString("utf8", 0, length)
+    } finally {
+      libc.close()
+    }
+  }
+}
+
 const nameOf = (value: string) => Buffer.from(path.basename(value) + "\0")
 
 async function mkdir(dir: DirectoryHandle, parent: string, name: string) {
@@ -95,14 +118,14 @@ export async function resolveLocalPath(requested: string): Promise<LocalPath> {
     suffix.unshift(path.basename(current))
     current = parent
   }
-  const real = await fs.realpath(current).catch((error) => {
+  const real = await realLocalPath(current).catch((error) => {
     if (!original?.isSymbolicLink() || !missing(error)) throw error
     // Keep an lstat-able entry for filename recovery, never a creation
     // capability for the missing referent.
     return undefined
   })
   if (!real) {
-    const anchor = await fs.realpath(path.dirname(requested))
+    const anchor = await realLocalPath(path.dirname(requested))
     const parent = await inspect(anchor)
     if (!parent.isDirectory()) throw changed()
     const canonical = path.join(anchor, path.basename(requested))
@@ -115,7 +138,7 @@ export async function resolveLocalPath(requested: string): Promise<LocalPath> {
   if (!parent.isDirectory() || file?.isSymbolicLink()) throw changed()
   if (!original?.isSymbolicLink()) return { requested, canonical, anchor, parent, file }
   // An unlink removes the directory entry, never the symlink's referent.
-  const source = await fs.realpath(path.dirname(requested))
+  const source = await realLocalPath(path.dirname(requested))
   const link = {
     requested,
     canonical: path.join(source, path.basename(requested)),
@@ -247,10 +270,10 @@ export function openTemporary(file: string, existing: boolean) {
 
 async function openDirectory(value: string, listing = false): Promise<DirectoryHandle> {
   if (process.platform === "win32") return openWindowsDirectory(value)
-  if (darwin) return fs.open(value, directoryFlags)
+  if (darwin) return fs.open(value, listing ? listingFlags : traversalFlags)
   if (process.platform !== "linux") throw new Error("Secure directory access unavailable on this platform")
   const components = value.split("/").filter(Boolean)
-  const flags = (last: boolean) => (listing && last ? directoryFlags | C.O_RDONLY : traversalFlags)
+  const flags = (last: boolean) => (listing && last ? listingFlags : traversalFlags)
   let handle = await fs.open("/", flags(components.length === 0))
   try {
     for (const [index, component] of components.entries()) {
@@ -360,7 +383,7 @@ export async function acceptFormatterReplacement(target: LocalPath) {
   try {
     const next = await inspect(relativePath(dir, target.canonical))
     if (target.file && same(target.file, next)) return
-    if (!next.isFile() || next.nlink !== 1n || (await fs.realpath(target.requested)) !== target.canonical)
+    if (!next.isFile() || next.nlink !== 1n || (await realLocalPath(target.requested)) !== target.canonical)
       throw changed()
     target.file = next
   } finally {
@@ -371,7 +394,7 @@ export async function acceptFormatterReplacement(target: LocalPath) {
 export async function readWorkspaceFile(root: string, value: string, maxBytes?: number) {
   const requested = path.resolve(root, value)
   if (!FSUtil.contains(root, requested)) throw new Error("Path outside workspace")
-  const workspace = await fs.realpath(root)
+  const workspace = await realLocalPath(root)
   const target = await resolveLocalPath(requested)
   if (!FSUtil.contains(workspace, target.canonical)) throw new Error("Path outside workspace")
   const handle = await openFile(target, "read")

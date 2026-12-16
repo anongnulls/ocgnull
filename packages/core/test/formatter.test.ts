@@ -391,6 +391,54 @@ describe("Formatter", () => {
     ),
   )
 
+  it.live("falls back only to trusted formatters after selecting an earlier trusted command", () =>
+    withFormatter(false, (formatter, directory) =>
+      Effect.gen(function* () {
+        const access = yield* FileAccess.Service
+        const writer = yield* FileWrite.Service
+        const attempts = path.join(directory, "attempts")
+        yield* formatter.transform((editor) => {
+          editor.set({
+            name: "missing",
+            extensions: [".launch"],
+            enabled: Effect.succeed([path.join(directory, "absent-command"), "$FILE"]),
+          })
+          editor.set({
+            name: "unsuccessful",
+            extensions: [".exit", ".alone"],
+            enabled: Effect.succeed([
+              process.execPath,
+              "-e",
+              "require('fs').appendFileSync(process.argv.at(-1), 'x'); process.exit(1)",
+              attempts,
+            ]),
+          })
+          editor.set({
+            name: "project",
+            extensions: [".launch", ".exit", ".alone"],
+            project: { tmp: directory, workspace: directory },
+            enabled: Effect.die("unexpected project fallback"),
+          })
+          editor.set({
+            name: "trusted",
+            extensions: [".launch", ".exit"],
+            enabled: Effect.succeed(append("' trusted'")),
+          })
+        })
+        for (const extension of ["launch", "exit", "alone"]) {
+          const file = path.join(directory, "note." + extension)
+          const target = yield* access.resolve({ path: file })
+          const saved = yield* writer.commit(target, "draft")
+          expect(saved.formatted).toBe(extension === "alone" ? undefined : "draft trusted")
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe(
+            extension === "alone" ? "draft" : "draft trusted",
+          )
+        }
+        expect(yield* Effect.promise(() => fs.readFile(attempts, "utf8"))).toBe("xx")
+      }),
+    ),
+  )
+
   it.live("rebuilds formatter state and clears resolved commands", () =>
     withFormatter(false, (formatter, directory) =>
       Effect.gen(function* () {

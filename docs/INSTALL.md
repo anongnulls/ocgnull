@@ -204,7 +204,27 @@ revoke approval and restart to apply changes immediately. Trusted MCP names
 take precedence. Approve only trusted executables and arguments, since
 approval checks the definition and does not pin executable contents.
 
-Project formatters edit a disposable copy of the proposed text up to 8 MiB.
+### Formatter selection and fallback
+
+Formatters match the final filename's extension, including its case. An
+enabled trusted formatter (including a built-in) that comes before an
+approved project formatter now takes precedence even if its command fails.
+If it fails to start or exits with a nonzero status, ocgnull tries only
+the remaining matching trusted formatters after the save. Earlier versions
+could fall back to a project command here. If no trusted command succeeds,
+the save can finish without formatting. A command that exits successfully
+but removes the file causes an error. Check the current file before retrying.
+
+To select an approved project formatter, give it a distinct name and
+disable earlier competing formatters in trusted configuration. For the
+`format-go` example above, merge `"gofmt": { "disabled": true }` into
+the `formatter` object in `$OCGNULL_HOME/config/ocgnull.json` if the
+built-in `gofmt` takes precedence. Keep the approved `format-go` command
+in the workspace. A trusted entry under that same name reserves it, even
+when disabled.
+
+Project formatters receive only a disposable copy of the proposed text,
+up to 8 MiB. They never run against the saved file.
 The approved save writes the result once, preserving the existing file's inode
 and access rules. If the file changes during formatting, review the current
 contents before retrying the edit.

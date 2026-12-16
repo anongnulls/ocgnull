@@ -104,13 +104,16 @@ test("a bound removal allows exclusive re-creation but refuses an intervening fi
 })
 
 test("known file traversal through a search-only directory does not permit listing", async () => {
-  if (process.platform !== "linux" || process.getuid?.() === 0) return
+  if (process.platform === "win32" || process.getuid?.() === 0) return
   await using workspace = await tmpdir()
   const file = path.join(workspace.path, "file")
   await fs.writeFile(file, "fixture")
   await fs.chmod(workspace.path, 0o100)
   try {
     expect(await readWorkspaceFile(workspace.path, file)).toBe("fixture")
+    const known = await Effect.runPromise(bindLocalPath(localFiles, file))
+    await Effect.runPromise(known.files.write(file, Buffer.from("updated")))
+    expect(await fs.readFile(file, "utf8")).toBe("updated")
     const { files } = await Effect.runPromise(bindLocalPath(localFiles, workspace.path))
     expect(await Effect.runPromise(Effect.isFailure(files.list(workspace.path)))).toBe(true)
   } finally {
@@ -205,4 +208,25 @@ test("a case alias cannot adopt an earlier creation modified by another writer",
   await expect(sameLocalEntry(localBinding(files)!, destination)).rejects.toThrow("changed")
   expect(destination.file).toBeUndefined()
   expect(await fs.readFile(file, "utf8")).toBe("intervening content")
+})
+
+test("a write and removal under a non-listable parent retain traversal and link checks", async () => {
+  if (process.platform === "win32" || process.getuid?.() === 0) return
+  await using workspace = await tmpdir()
+  await using outside = await tmpdir()
+  const file = path.join(workspace.path, "new")
+  await fs.symlink(outside.path, path.join(workspace.path, "alias"))
+  await fs.writeFile(path.join(outside.path, "unrelated"), "unchanged")
+  await fs.chmod(workspace.path, 0o300)
+  try {
+    const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+    await Effect.runPromise(files.write(file, Buffer.from("contents")))
+    expect(await readWorkspaceFile(workspace.path, "new")).toBe("contents")
+    await expect(readWorkspaceFile(workspace.path, "alias/unrelated")).rejects.toThrow("outside workspace")
+    await Effect.runPromise(files.remove(file))
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" })
+    await expect(fs.readdir(workspace.path)).rejects.toMatchObject({ code: "EACCES" })
+  } finally {
+    await fs.chmod(workspace.path, 0o700)
+  }
 })

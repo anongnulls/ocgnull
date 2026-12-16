@@ -12,6 +12,7 @@ import {
   openParent,
   openTargetDirectory,
   openTemporary,
+  realLocalPath,
   recordEntry,
   relativePath,
   renameEntry,
@@ -174,7 +175,7 @@ export const localFiles: Files = {
     }),
   mkdir: (value) => attempt(value, () => fs.mkdir(value, { recursive: true }).then(() => undefined)),
   append: (value, bytes) => put(value, bytes, "append"),
-  realpath: (value) => attempt(value, () => fs.realpath(value), true),
+  realpath: (value) => attempt(value, () => realLocalPath(value), true),
   stream: (value, options) =>
     options?.bytesToRead !== undefined && options.bytesToRead <= 0
       ? Stream.empty

@@ -4,7 +4,7 @@ import type { Library } from "bun:ffi"
 // argument types shared by the two runtimes, including NUL-terminated buffers.
 type Signature = {
   args: readonly ("ptr" | "i32" | "i64" | "u16" | "u32")[]
-  returns: "i32" | "i64"
+  returns: "i32" | "i64" | "ptr"
 }
 
 export function dlopen<const Symbols extends Record<string, Signature>>(

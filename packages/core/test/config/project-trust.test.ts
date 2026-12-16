@@ -202,8 +202,10 @@ it.live("starts only approved project definitions and keeps trusted server names
       const builtin = yield* check(prettier, { name: "prettier" })
       expect(builtin.starts).toHaveLength(sandboxSupported ? 1 : 0)
       expect(builtin.formatted).toBe(sandboxSupported)
-      yield* settings({ prettier: { disabled: true } })
+      yield* settings({ prettier: { disabled: true, extensions: [".fixture"] } })
       expect(yield* check(prettier, { name: "prettier" })).toEqual(skipped)
+      // Disabling a trusted name still permits a separately approved project name.
+      expect((yield* check(approved)).formatted).toBe(sandboxSupported)
       yield* settings(undefined)
       const fromLink = yield* check(approved, { directory: linked })
       expect(fromLink.project).toMatchObject(server)

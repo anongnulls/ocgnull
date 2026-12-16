@@ -277,10 +277,6 @@ export const Plugin = {
                       yield* change.target.environment.files
                         .move(change.target.absolute, moveTarget.absolute)
                         .pipe(Effect.mapError((error) => fail(`Failed to rename ${change.target.resource}`, error)))
-                      if (source && destination)
-                        yield* Effect.tryPromise(() => recordRecase(source, destination)).pipe(
-                          Effect.mapError((error) => fail(`Failed to verify ${target.resource}`, error)),
-                        )
                     }
                     if (moveTarget && !recased)
                       yield* change.target.environment.files
@@ -291,6 +287,15 @@ export const Plugin = {
                           ),
                         )
                     completed.push(target.resource)
+                    if (recased && source && destination)
+                      yield* Effect.tryPromise({
+                        try: () => recordRecase(source, destination),
+                        catch: (error) =>
+                          fail(
+                            `Renamed ${change.target.resource} to ${target.resource} but could not verify the result. Inspect both paths and their contents before retrying`,
+                            error,
+                          ),
+                      })
                   }),
                 { discard: true },
               )

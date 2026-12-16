@@ -48,6 +48,7 @@ let failRemoveErrorTarget: string | undefined
 let failWriteTarget: string | undefined
 let readsBeforeEditApproval = 0
 let editApproved = false
+let afterMove = (_to: string): Effect.Effect<void> => Effect.void
 let afterEditApproval = (): Effect.Effect<void> => Effect.void
 let prepare: Formatter.Interface["prepare"] = () => Effect.succeed(undefined)
 let formatFile = (_target: string): Effect.Effect<boolean> => Effect.succeed(false)
@@ -86,6 +87,7 @@ const reset = () => {
   failWriteTarget = undefined
   readsBeforeEditApproval = 0
   editApproved = false
+  afterMove = () => Effect.void
   afterEditApproval = () => Effect.void
   prepare = () => Effect.succeed(undefined)
   formatFile = () => Effect.succeed(false)
@@ -113,6 +115,7 @@ const withTool = <A, E, R>(
               Effect.sync(() => {
                 if (!editApproved) readsBeforeEditApproval++
               }).pipe(Effect.andThen(files.read(target, range))),
+            move: (from, to) => files.move(from, to).pipe(Effect.tap(() => afterMove(to))),
             remove: (target) => {
               if (failRemoveTarget && path.basename(target) === failRemoveTarget)
                 return Effect.die("forced remove failure")
@@ -587,6 +590,32 @@ describe("PatchTool", () => {
           "*** Begin Patch\n*** Add File: notes.txt\n+old\n*** Update File: notes.txt\n*** Move to: Notes.txt\n@@\n-old\n+new\n*** End Patch"
         expect(yield* executeTool(registry, call(patch))).toMatchObject({ status: "error" })
         expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("other\n")
+      }),
+    ),
+  )
+
+  it.live("reports a completed case rename when its result cannot be verified", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const original = path.join(directory, "notes.txt")
+        const destination = path.join(directory, "Notes.txt")
+        const saved = path.join(directory, "saved")
+        yield* Effect.promise(() => fs.writeFile(original, "old\n"))
+        // The in-place rename path only applies on a case-insensitive volume.
+        if (!(yield* exists(destination))) return
+        afterMove = (to) =>
+          Effect.promise(async () => {
+            await fs.rename(to, saved)
+            await fs.writeFile(to, "intervening\n")
+          })
+        const patch =
+          "*** Begin Patch\n*** Add File: earlier.txt\n+first\n*** Update File: notes.txt\n*** Move to: Notes.txt\n@@\n-old\n+new\n*** End Patch"
+        const result = yield* executeTool(registry, call(patch))
+        expect(result.status).toBe("error")
+        expect(result.error?.message).toContain("Renamed notes.txt to Notes.txt but could not verify the result")
+        expect(result.error?.message).toContain("Completed before failure: earlier.txt, Notes.txt")
+        expect(yield* Effect.promise(() => fs.readFile(saved, "utf8"))).toBe("new\n")
+        expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("intervening\n")
       }),
     ),
   )
