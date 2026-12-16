@@ -303,7 +303,7 @@ export const layer = (options?: Options) =>
           videoID: recovery.videoID,
           path: recovery.path,
         }
-        if (!recovery.target) return yield* VideoGenerateTool.track({ ...trackBase, files: environment.files })
+        if (!recovery.target) return yield* VideoGenerateTool.track({ ...trackBase, environment })
         if (!environments || !access || !permission) return yield* recoverToolJob(background, recovery)
         const target = recovery.target
         const environmentOf = (id: Environment.ID) =>
@@ -314,7 +314,7 @@ export const layer = (options?: Options) =>
           : undefined
         const resume = VideoGenerateTool.track({
           ...trackBase,
-          files: targetEnvironment.files,
+          environment: targetEnvironment,
           authorization: {
             access,
             permission,

@@ -6,6 +6,7 @@ import { BlobStore } from "@opencode/core/blob-store"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Environment } from "@opencode/core/environment/index"
+import { FileAccess } from "@opencode/core/file-access"
 import { Generate } from "@opencode/core/generate"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
@@ -17,14 +18,16 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { Provider } from "@opencode/core/provider"
 import { Session } from "@opencode/core/session"
+import { SessionMessage } from "@opencode/core/session/message"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Tool } from "@opencode/core/tool"
 import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { ClassifyTool } from "@opencode/core/tool/plugin/classify"
 import { VideoGenerateTool } from "@opencode/core/tool/plugin/video-generate"
+import { VideoGeneration } from "@opencode/core/video-generation"
 import { Document, Event, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
-import type { DecisionRequest } from "@opencode/schema/generate"
+import { type DecisionRequest, VideoID } from "@opencode/schema/generate"
 import { Effect, Layer, Schedule, Stream } from "effect"
 import { makeWorker } from "./fixture/machine-worker"
 import { advance } from "./lib/clock"
@@ -374,6 +377,66 @@ describe("generate_video", () => {
         ["take.mp4"],
         ["take-1.mp4"],
       ])
+    }),
+  )
+
+  it.effect("keeps recovered video blobs without overwriting unverified output files", () =>
+    Effect.gen(function* () {
+      const { directory, session, notice } = yield* setup()
+      const environment = yield* Environment.Service
+      const blobs = yield* BlobStore.Service
+      const videos = yield* VideoGeneration.Service
+      const blob = yield* blobs.write(Stream.make(MP4))
+      const authorization = {
+        access: yield* FileAccess.Service,
+        permission: yield* Permission.Service,
+        context: { ...toolIdentity, sessionID: session.id, id: Tool.CallID.make("call_recovered") },
+        base: { absolute: directory, environment: { id: environment.id } },
+        authorizedExternal: new Set<string>(),
+      }
+      const resume = Effect.fnUntraced(function* (name: string, explicit = true) {
+        const videoID = VideoID.create()
+        yield* VideoGenerateTool.track({
+          jobs: yield* Job.Service,
+          sessions: yield* Session.Service,
+          videos: { ...videos, wait: (id) => Effect.succeed({ id, status: "completed", blobs: [blob, blob] }) },
+          blobs,
+          environment,
+          scope: yield* Effect.scope,
+          notificationID: SessionMessage.ID.create(),
+          sessionID: session.id,
+          videoID,
+          path: path.join(directory, name),
+          authorization: explicit ? authorization : undefined,
+        })
+        return yield* notice({ metadata: { jobID: videoID } })
+      })
+
+      const first = path.join(directory, "first.mp4")
+      yield* Effect.promise(() => fs.writeFile(first, "replacement"))
+      expect(yield* resume("first.mp4")).toContain("Refusing to overwrite")
+      expect(yield* resume("first.mp4", false)).toContain("Refusing to overwrite")
+      const sibling = path.join(directory, "second-1.mp4")
+      yield* Effect.promise(() => fs.writeFile(sibling, "unrelated"))
+      expect(yield* resume("second.mp4")).toContain("Refusing to overwrite")
+      expect(yield* Effect.promise(() => fs.readFile(sibling, "utf8"))).toBe("unrelated")
+      if (process.platform !== "win32") {
+        yield* Effect.promise(() => fs.symlink(first, path.join(directory, "alias.mp4")))
+        expect(yield* resume("alias.mp4")).toContain("Refusing to overwrite")
+        const folder = path.join(directory, "folder")
+        yield* Effect.promise(() => fs.mkdir(folder))
+        yield* Effect.promise(() => fs.symlink(folder, path.join(directory, "redirect")))
+        const redirected = path.join("redirect", "new.mp4")
+        expect(yield* resume(redirected, false)).toContain("Refusing to redirect")
+        fixture.denyAction = "edit"
+        expect(yield* resume(redirected)).toContain("Permission denied: edit")
+        expect(yield* Effect.promise(() => fs.readdir(folder))).toEqual([])
+        fixture.denyAction = undefined
+      }
+      expect(yield* Effect.promise(() => fs.readFile(first, "utf8"))).toBe("replacement")
+      expect(yield* blobs.get(blob.id)).toEqual(blob)
+      expect(yield* resume("new.mp4")).toContain("Saved 2 videos")
+      expect((yield* environment.files.read(path.join(directory, "new-1.mp4"))).bytes).toEqual(MP4)
     }),
   )
 

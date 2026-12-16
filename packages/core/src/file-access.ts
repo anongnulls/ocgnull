@@ -61,6 +61,17 @@ export const resources = (target: Target) => [
 
 export const canonical = (target: Target) => localBinding(target.environment.files)?.canonical ?? target.absolute
 
+/** Decide overwrite policy from the same entry the write will use. A second lookup
+ * of an alias could miss an existing referent if the alias was moved after resolution. */
+export const wouldReplace = (files: Environment.Files, path: string) => {
+  const target = localBinding(files)
+  if (target?.requested === path) return Effect.succeed(Boolean(target.file || target.link))
+  return files.stat(path).pipe(
+    Effect.as(true),
+    Effect.catchTag("Environment.NotFound", () => Effect.succeed(false)),
+  )
+}
+
 const hasSave = (
   item: ExternalDirectoryAuthorization,
 ): item is ExternalDirectoryAuthorization & { readonly save: string } => item.save !== undefined

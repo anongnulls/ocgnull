@@ -9,7 +9,7 @@ import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
 import { localBinding } from "../../environment/local.js"
-import { recordRecase, sameLocalEntry } from "../../environment/secure-path.js"
+import { guardMoveSource, recordRecase, sameLocalEntry } from "../../environment/secure-path.js"
 import { Formatter } from "../../formatter.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileAccess } from "../../file-access.js"
@@ -283,6 +283,18 @@ export const Plugin = {
                           update.staged = true
                         }
                       }
+                      const removal =
+                        moveTarget && source
+                          ? yield* Effect.tryPromise({
+                              try: () => guardMoveSource(source, recased ? source : destination),
+                              catch: (error) =>
+                                fail(
+                                  `Failed to move ${change.target.resource} to ${target.resource}. Inspect both paths before retrying`,
+                                  error,
+                                  prepared.length,
+                                ),
+                            })
+                          : undefined
                       // The guarded save can still reject an intervening edit after staging.
                       const guarded = update?.staged || (recased ? source : destination)?.expectedWrite
                       yield* written.environment.files
@@ -292,6 +304,7 @@ export const Plugin = {
                             fail(`Failed to write ${written.resource}`, error, guarded ? prepared.length : undefined),
                           ),
                         )
+                      if (source && removal && !recased) source.expectedRemoval = removal.file
                     }
                     if (moveTarget && recased) {
                       yield* change.target.environment.files
@@ -310,10 +323,14 @@ export const Plugin = {
                         .remove(change.target.absolute)
                         .pipe(
                           Effect.mapError((error) =>
-                            fail(`Wrote ${moveTarget.resource} but failed to remove ${change.target.resource}`, error),
+                            fail(
+                              `Wrote ${moveTarget.resource} but failed to remove ${change.target.resource}`,
+                              error,
+                              prepared.length,
+                            ),
                           ),
                         )
-                    completed.push(target.resource)
+                    completed.push(moveTarget ? `${change.target.resource} -> ${moveTarget.resource}` : target.resource)
                     if (recased && source && destination)
                       yield* Effect.tryPromise({
                         try: () => recordRecase(source, destination),

@@ -350,11 +350,7 @@ export const Plugin = {
                           : access.authorizeExternal([actual], context)
                       }
                       const replaces =
-                        changed &&
-                        (yield* files.stat(actual.absolute).pipe(
-                          Effect.as(true),
-                          Effect.catchTag("Environment.NotFound", () => Effect.succeed(false)),
-                        ))
+                        changed && (yield* FileAccess.wouldReplace(actual.environment.files, actual.absolute))
                       const request = {
                         action: "edit",
                         resources: FileAccess.resources(actual),

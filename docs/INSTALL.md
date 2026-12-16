@@ -284,10 +284,16 @@ is saved without the project formatter.
 ### Recovering a partially applied patch
 
 Patch applies file operations in order. It runs project formatting, when
-selected, before saving the last change to each file. If another writer
-changes the file during formatting, Patch refuses the conflicting save and
-stops. Earlier changes to that file or others stay in place. Later
-operations do not run.
+selected, before saving the last change to each file. For local files,
+Patch checks for changes during project formatting and checks a move's
+source before saving the destination and again before removing the source.
+If it detects a conflict, Patch stops. A destination already saved and any
+earlier changes stay in place. Later operations do not run.
+
+These checks and the filesystem operations are separate. Avoid editing
+either path while a move is in progress. Remote filesystems may provide
+different conflict checks. Each completed move appears as
+`source -> destination` in the progress report and counts as one operation.
 
 When Patch reports a hunk number, count file-operation sections from one.
 Each `*** Add File`, `*** Update File` or `*** Delete File` starts a new

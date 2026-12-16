@@ -82,7 +82,9 @@ const put = (value: string, bytes: Uint8Array, mode: "write" | "append") =>
       const handle = await openFile(target, mode)
       try {
         await writeAll(handle, bytes)
-        if (created) target.created = await handle.stat({ bigint: true })
+        // Later patch operations must compare against our completed write.
+        target.file = await handle.stat({ bigint: true })
+        if (created) target.created = target.file
       } finally {
         await handle.close()
       }

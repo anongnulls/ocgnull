@@ -11,6 +11,7 @@ import { toolFailure } from "../runtime.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { Environment } from "../../environment/index.js"
+import { bindLocalPath } from "../../environment/local.js"
 import { FileAccess } from "../../file-access.js"
 import { BlobStore } from "../../blob-store.js"
 import { Job } from "../../job.js"
@@ -108,7 +109,7 @@ export const track = Effect.fnUntraced(function* (input: {
   readonly sessions: Pick<Session.Interface, "synthetic">
   readonly videos: VideoGeneration.Interface
   readonly blobs: BlobStore.Interface
-  readonly files: Environment.Files
+  readonly environment: Environment.Interface
   readonly scope: Scope.Scope
   readonly notificationID: SessionMessage.ID
   readonly sessionID: SessionSchema.ID
@@ -126,46 +127,48 @@ export const track = Effect.fnUntraced(function* (input: {
     const files = yield* Effect.forEach(job.blobs, (blob, index) =>
       Effect.gen(function* () {
         const file = VideoGeneration.videoPath(input.path, index)
+        const approved = index === 0 ? auth?.target : undefined
         const saved = auth
-          ? yield* Effect.gen(function* () {
-              const actual =
-                index === 0 && auth.target
-                  ? auth.target
-                  : yield* auth.access.resolve({
-                      path: file,
-                      base: auth.base,
-                      kind: "file",
-                    })
-              const external = FileAccess.externalDirectoryRequest([actual])
-              if (external) {
-                yield* external.resources.every((resource) => auth.authorizedExternal.has(resource))
-                  ? auth.permission.assertNotDenied({
-                      action: "external_directory",
-                      resources: external.resources,
-                      ...Permission.invocation(auth.context),
-                    })
-                  : auth.access.authorizeExternal([actual], auth.context)
-              }
-              const replaces =
-                index > 0 &&
-                (yield* input.files.stat(actual.absolute).pipe(
-                  Effect.as(true),
-                  Effect.catchTag("Environment.NotFound", () => Effect.succeed(false)),
-                ))
-              const request = {
-                action: "edit",
-                resources: FileAccess.resources(actual),
-                ...Permission.invocation(auth.context),
-              }
-              yield* replaces
-                ? auth.permission.assert({ ...request, save: [FileAccess.always(actual)] })
-                : auth.permission.assertNotDenied(request)
-              return actual
-            })
+          ? (approved ?? (yield* auth.access.resolve({ path: file, base: auth.base, kind: "file" })))
           : undefined
-        const content = yield* input.blobs.content(blob.id)
-        const destination = saved?.environment.files ?? input.files
+        if (auth && saved) {
+          const external = FileAccess.externalDirectoryRequest([saved])
+          if (external) {
+            yield* external.resources.every((resource) => auth.authorizedExternal.has(resource))
+              ? auth.permission.assertNotDenied({
+                  action: "external_directory",
+                  resources: external.resources,
+                  ...Permission.invocation(auth.context),
+                })
+              : auth.access.authorizeExternal([saved], auth.context)
+          }
+        }
         const path = saved?.absolute ?? file
+        const temporary =
+          !saved && input.environment.local ? yield* bindLocalPath(input.environment.files, path) : undefined
+        const destination = saved?.environment.files ?? temporary?.files ?? input.environment.files
+        const replaces = !approved && (yield* FileAccess.wouldReplace(destination, path))
+        // Recovery restores the requested path, never the approved file identity.
+        // Generated temporary names also have no approval to replace an entry.
+        if (replaces && !auth?.target) {
+          return yield* Effect.fail(
+            new Error(`Refusing to overwrite ${path}. The generated videos remain in the blob store.`),
+          )
+        }
+        if (temporary && temporary.canonical !== path) {
+          return yield* Effect.fail(new Error(`Refusing to redirect temporary video output ${path}.`))
+        }
+        if (auth && saved) {
+          const request = {
+            action: "edit",
+            resources: FileAccess.resources(saved),
+            ...Permission.invocation(auth.context),
+          }
+          yield* replaces || (!approved && FileAccess.canonical(saved) !== path)
+            ? auth.permission.assert({ ...request, save: [FileAccess.always(saved)] })
+            : auth.permission.assertNotDenied(request)
+        }
+        const content = yield* input.blobs.content(blob.id)
         yield* destination.write(path, new Uint8Array())
         yield* content.pipe(Stream.runForEach((chunk) => destination.append(path, chunk)))
         return path
@@ -417,7 +420,7 @@ export const Plugin = {
                 sessions,
                 videos,
                 blobs,
-                files: target?.environment.files ?? environment.files,
+                environment: target?.environment ?? environment,
                 scope,
                 notificationID: SessionMessage.ID.create(),
                 sessionID: context.sessionID,

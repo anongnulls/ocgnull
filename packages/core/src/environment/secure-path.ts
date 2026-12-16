@@ -97,6 +97,7 @@ export interface LocalPath {
   file?: BigIntStats
   created?: BigIntStats
   expectedWrite?: BigIntStats
+  expectedRemoval?: BigIntStats
 }
 
 /** Capture the actual target before asking for permission. Missing components
@@ -163,6 +164,7 @@ export async function verifyEntry(dir: DirectoryHandle, target: LocalPath) {
     if (!missing(error)) throw error
   })
   if (target.file ? !entry || !same(target.file, entry) : entry) throw changed()
+  return entry
 }
 
 /** Update the binding only after the directory mutation succeeds. A replaced
@@ -174,6 +176,7 @@ export function recordEntry(target: LocalPath, entry: LocalPath, file?: BigIntSt
   target.file = file
   target.created = undefined
   target.expectedWrite = undefined
+  target.expectedRemoval = undefined
 }
 
 const sameVersion = (a: BigIntStats, b: BigIntStats) =>
@@ -243,11 +246,25 @@ export async function sameLocalEntry(from: LocalPath, to: LocalPath) {
   }
 }
 
+/** A move may format a different path from the one it will remove. Check
+ * the source version from the read (or a previous hunk's completed write)
+ * before saving. For a shared inode the save itself changes that version,
+ * so guard the descriptor and use its post-write stat for removal. */
+export async function guardMoveSource(source: LocalPath, written?: LocalPath) {
+  const expected = source.file
+  if (!expected || !sameVersion(expected, await verifyFormatterTarget(source))) throw changed()
+  if (written?.file && same(expected, written.file)) {
+    written.expectedWrite ??= expected
+    return written
+  }
+  return source
+}
+
 export async function changeEntry(target: LocalPath, to?: string) {
   const entry = target.link ?? target
   const dir = await openParent(entry, false)
   try {
-    await verifyEntry(dir, entry)
+    const current = await verifyEntry(dir, entry)
     if (to !== undefined) {
       // The patch tool uses move only to change the case of one name.
       if (target.requested.toLowerCase() !== to.toLowerCase()) throw changed()
@@ -256,6 +273,10 @@ export async function changeEntry(target: LocalPath, to?: string) {
       await verifyEntry(dir, destination)
       await renameEntry(dir, entry.canonical, path.join(path.dirname(entry.canonical), path.basename(to)))
     } else {
+      if (target.expectedRemoval) {
+        const version = target.link ? await checkedStat(target, true) : current
+        if (!version || !sameVersion(version, target.expectedRemoval)) throw changed()
+      }
       await unlinkEntry(dir, entry.canonical)
       recordEntry(target, entry)
     }
