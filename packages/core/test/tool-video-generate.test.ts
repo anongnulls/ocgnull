@@ -352,6 +352,40 @@ describe("generate_video", () => {
       }),
   )
 
+  it.effect("rejects a dangling primary output before submission and accepts usable local paths", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return
+      yield* videoModel("test", "director")
+      const { run, notice, directory } = yield* setup()
+      const primary = path.join(directory, "take.mp4")
+      const alias = path.join(directory, "take-1.mp4")
+      const body = path.join(directory, "body.mp4")
+      yield* Effect.promise(() => fs.symlink("body.mp4", alias))
+
+      const rejected = yield* run({ prompt: "dangling", path: "take-1.mp4" })
+      expect(rejected.status).toBe("error")
+      expect(rejected.error?.message).toContain("Use a direct file path")
+      expect(fixture.starts).toEqual([])
+      expect(yield* (yield* Job.Service).pendingBackground).toEqual([])
+      expect(yield* Effect.promise(() => fs.readlink(alias))).toBe("body.mp4")
+      expect(yield* Effect.promise(() => Bun.file(body).exists())).toBe(false)
+
+      // An unused numbered destination must not prevent a single-video export.
+      const direct = yield* run({ prompt: "direct", path: "take.mp4" })
+      expect(yield* notice(direct)).toContain(`Saved video: ${primary}`)
+      expect((yield* (yield* Environment.Service).files.read(primary)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+      expect(yield* Effect.promise(() => Bun.file(body).exists())).toBe(false)
+
+      // An existing regular referent can still be approved for an overwrite.
+      yield* Effect.promise(() => fs.writeFile(body, "original"))
+      const linked = yield* run({ prompt: "linked", path: "take-1.mp4" })
+      expect(yield* notice(linked)).toContain(`Saved video: ${alias}`)
+      expect((yield* (yield* Environment.Service).files.read(body)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+      expect(yield* Effect.promise(() => fs.readlink(alias))).toBe("body.mp4")
+      expect(fixture.starts.map((request) => request.prompt)).toEqual(["direct", "linked"])
+    }),
+  )
+
   it.effect("enforces edit deny and overwrite checks on derived -1 outputs and blocks workspace-root escapes", () =>
     Effect.gen(function* () {
       yield* videoModel("test", "director")
@@ -368,8 +402,14 @@ describe("generate_video", () => {
         ["external_directory", [path.join(path.dirname(directory), "*").replaceAll("\\", "/")]],
       ])
 
-      // An edit deny rule matching *-1* rejects the derived output before writing it.
       fixture.denyAction = undefined
+      yield* Effect.promise(() => fs.mkdir(path.join(directory, "folder")))
+      const folder = yield* run({ prompt: "directory", path: "folder" })
+      expect(folder.status).toBe("error")
+      expect(folder.error?.message).toContain("must be a regular file")
+      expect(fixture.starts).toEqual([])
+
+      // An edit deny rule matching *-1* rejects the derived output before writing it.
       fixture.denyResource = /-1\.mp4$/
       const denied = yield* run({ prompt: "two takes", path: "take.mp4" })
       expect(yield* notice(denied)).toContain("Permission denied: edit")

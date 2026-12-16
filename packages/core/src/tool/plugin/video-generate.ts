@@ -528,6 +528,19 @@ export const Plugin = {
               })
               if (target && sibling) {
                 yield* access.authorizeExternal([target, sibling], context)
+                // Only the primary output is guaranteed. A dangling link is an
+                // existing entry without an approved file to overwrite.
+                const local = localBinding(target.environment.files)
+                if (local?.link && !local.file) {
+                  return yield* new ToolFailure({
+                    message: `The video output ${target.absolute} is a dangling symlink. Use a direct file path to create a new video.`,
+                  })
+                }
+                if (local?.file && !local.file.isFile()) {
+                  return yield* new ToolFailure({
+                    message: `The video output ${target.absolute} must be a regular file or a new file path.`,
+                  })
+                }
                 yield* permission.assert({
                   action: "edit",
                   resources: FileAccess.resources(target),
