@@ -82,7 +82,6 @@ const reSpnl = / *(?:\n *)?/y
 const reWhitespaceChar = /^[ \t\n\x0b\x0c\x0d]/
 const reUnicodeWhitespaceChar = /^\s/
 const reInitialSpace = / */y
-const reSpaceAtEndOfLine = / *(?:\n|$)/y
 const reLinkLabel = /\[(?:[^\\[\]]|\\.){0,1000}\]/sy
 const reMainCore = /[^\n`[\]\\!<&*_'"]+/y
 const reMainGfm = /[^\n`[\]\\!<&*_'"~]+/y
@@ -780,6 +779,17 @@ class InlineParser {
     return true
   }
 
+  private consumeLineEnd(): boolean {
+    let end = this.pos
+    while (this.subject[end] === " ") end++
+    if (end < this.subject.length) {
+      if (this.subject[end] !== "\n") return false
+      end++
+    }
+    this.pos = end
+    return true
+  }
+
   /** Attempt to parse a link reference definition at the start of `s`, adding it to `refmap`. Returns chars consumed. */
   parseReference(s: string, refmap: RefMap): number {
     this.subject = s
@@ -811,13 +821,13 @@ class InlineParser {
     if (title === null) this.pos = beforetitle
 
     let atLineEnd = true
-    if (this.match(reSpaceAtEndOfLine) === null) {
+    if (!this.consumeLineEnd()) {
       if (title === null) {
         atLineEnd = false
       } else {
         title = null
         this.pos = beforetitle
-        atLineEnd = this.match(reSpaceAtEndOfLine) !== null
+        atLineEnd = this.consumeLineEnd()
       }
     }
     if (!atLineEnd) {
