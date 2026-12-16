@@ -308,3 +308,23 @@ reported completed paths, including both names of any move. Compare the
 current files with the intended result, preserve concurrent edits, and
 build a new patch containing only the changes still needed. Review its diff
 before approving it.
+
+### Recovering an interrupted video export
+
+A video can finish generating even if a workspace copy fails. Check the
+job result for the paths already saved and the files that need attention.
+Inspect each file before retrying. Keep the job ID and the original files
+while the generated videos are still available in the blob store.
+
+New local outputs require a filesystem that supports hard links. The
+worker finishes the copy before publishing it and refuses to replace an
+entry created in the meantime. An approved overwrite of an existing file
+can still leave partial contents if the worker stops.
+
+After a restart, the worker checks completed copies against the generated
+bytes. To retry a partial local overwrite, it needs a matching saved file
+identity, stable creation time, matching content prefix and current edit
+permission. Avoid concurrent edits. If the worker cannot verify a partial
+copy, including on a remote filesystem, it leaves that file alone and
+continues with the other outputs. Preserve the existing file and choose
+a new destination for any manual recovery.
