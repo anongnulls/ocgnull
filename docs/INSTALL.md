@@ -261,3 +261,16 @@ Bubblewrap at `/usr/bin/bwrap` with user namespaces enabled. macOS uses
 `sandbox-exec`. Only `LANG`, `LC_ALL`, `NO_COLOR` and `FORCE_COLOR` may be
 specified as environment overrides. If isolation is unavailable, the file
 is saved without the project formatter.
+
+### Recovering a partially applied patch
+
+Patch applies hunks in order. It runs an approved project formatter before
+saving the last change to each file. If another writer changes the file
+during formatting, Patch refuses the conflicting save and stops. Earlier
+hunks may already have changed that same file or other files. Patch leaves
+those changes in place and skips later hunks.
+
+Do not replay the original patch. Use the reported hunk number and completed
+paths to inspect the current files, including both names of any move. Compare
+them with the intended result, preserve concurrent edits, and build a new patch
+containing only the changes still needed. Review its diff before approving it.

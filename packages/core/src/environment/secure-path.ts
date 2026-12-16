@@ -397,9 +397,12 @@ export async function acceptFormatterReplacement(target: LocalPath) {
   const dir = await openParent(target, false)
   try {
     const next = await inspect(relativePath(dir, target.canonical))
-    if (target.file && same(target.file, next)) return
-    if (!next.isFile() || next.nlink !== 1n || (await realLocalPath(target.requested)) !== target.canonical)
-      throw changed()
+    if (!target.file || !same(target.file, next)) {
+      if (!next.isFile() || next.nlink !== 1n || (await realLocalPath(target.requested)) !== target.canonical)
+        throw changed()
+    }
+    if (target.link) await checkedStat(target, false)
+    await checkedStat({ ...target, file: next }, true)
     target.file = next
   } finally {
     await dir.close()

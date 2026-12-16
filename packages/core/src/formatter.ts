@@ -157,13 +157,13 @@ const layer = Layer.effect(
             ),
           )
         if (!result) continue
-        if (result.exitCode === 0) {
-          yield* Effect.tryPromise({
-            try: () => acceptFormatterReplacement(local),
-            catch: (cause) => new Failed({ path: target.absolute, cause }),
-          })
-          return true
-        }
+        // A trusted formatter can publish an atomic save before exiting
+        // unsuccessfully. Validate that output now, before resolving a fallback.
+        yield* Effect.tryPromise({
+          try: () => acceptFormatterReplacement(local),
+          catch: (cause) => new Failed({ path: target.absolute, cause }),
+        })
+        if (result.exitCode === 0) return true
         yield* Effect.logError("formatter exited unsuccessfully", {
           file: filepath,
           command: cmd,

@@ -60,6 +60,23 @@ test("a replacement from a formatter must not redirect subsequent reads to a lin
   await expect(acceptFormatterReplacement(target)).rejects.toThrow("changed")
 })
 
+test("formatter output cannot refresh a replaced alias even if it still resolves to the same name", async () => {
+  if (process.platform === "win32") return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "file")
+  const alias = path.join(workspace.path, "alias")
+  await fs.writeFile(file, "first")
+  await fs.symlink(file, alias)
+  const target = await resolveLocalPath(alias)
+  const original = target.file
+  await fs.writeFile(file + ".new", "replacement")
+  await fs.rename(file + ".new", file)
+  await fs.symlink(file, alias + ".new")
+  await fs.rename(alias + ".new", alias)
+  await expect(acceptFormatterReplacement(target)).rejects.toThrow("changed")
+  expect(target.file).toBe(original)
+})
+
 test("dangling symlinks keep entry metadata but cannot create or modify their missing referent", async () => {
   if (process.platform === "win32") return
   await using workspace = await tmpdir()

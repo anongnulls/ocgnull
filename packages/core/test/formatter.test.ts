@@ -483,7 +483,8 @@ describe("Formatter", () => {
             enabled: Effect.succeed([
               process.execPath,
               "-e",
-              "require('fs').appendFileSync(process.argv.at(-1), 'x'); process.exit(1)",
+              "const fs = require('fs'), file = process.argv.at(-2); fs.copyFileSync(file, file + '.tmp'); fs.renameSync(file + '.tmp', file); fs.appendFileSync(process.argv.at(-1), 'x'); process.exit(1)",
+              "$FILE",
               attempts,
             ]),
           })
@@ -504,14 +505,72 @@ describe("Formatter", () => {
           const target = yield* access.resolve({ path: file })
           const saved = yield* writer.commit(target, "draft")
           expect(saved.formatted).toBe(extension === "alone" ? undefined : "draft trusted")
-          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe(
-            extension === "alone" ? "draft" : "draft trusted",
-          )
+          const current = yield* target.environment.files.read(file)
+          expect(new TextDecoder().decode(current.bytes)).toBe(extension === "alone" ? "draft" : "draft trusted")
         }
         expect(yield* Effect.promise(() => fs.readFile(attempts, "utf8"))).toBe("xx")
       }),
     ),
   )
+
+  for (const change of ["alias", "parent", "file"] as const) {
+    symlinkTest(`rejects a changed ${change} between trusted formatter attempts`, () =>
+      withFormatter(false, (formatter, directory) =>
+        Effect.gen(function* () {
+          const parent = path.join(directory, "folder")
+          const file = path.join(parent, "body")
+          const alias = path.join(directory, "notes.test")
+          const other = path.join(directory, "other")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(parent)
+            await fs.writeFile(file, "before")
+            await fs.writeFile(other, "unrelated")
+            await fs.symlink(file, alias)
+          })
+          yield* formatter.transform((editor) => {
+            editor.set({
+              name: "first",
+              extensions: [".test"],
+              enabled: Effect.succeed([
+                process.execPath,
+                "-e",
+                "const fs = require('fs'), file = process.argv.at(-1); fs.writeFileSync(file + '.tmp', 'first'); fs.renameSync(file + '.tmp', file); process.exit(1)",
+                "$FILE",
+              ]),
+            })
+            editor.set({
+              name: "second",
+              extensions: [".test"],
+              enabled: Effect.promise(async () => {
+                expect(await fs.readFile(file, "utf8")).toBe("first")
+                if (change === "alias") {
+                  await fs.symlink(other, alias + ".new")
+                  await fs.rename(alias + ".new", alias)
+                } else {
+                  if (change === "parent") {
+                    await fs.rename(parent, parent + ".old")
+                    await fs.mkdir(parent)
+                    // The original inode alone must not authorize a new parent.
+                    await fs.rename(path.join(parent + ".old", "body"), file)
+                  } else {
+                    await fs.rename(file, file + ".old")
+                    await fs.writeFile(file, "new")
+                  }
+                }
+                return append("'unexpected'")
+              }),
+            })
+          })
+          expect(yield* format(formatter, alias).pipe(Effect.result)).toMatchObject({
+            _tag: "Failure",
+            failure: { _tag: "Environment.Failed", path: alias },
+          })
+          expect(yield* Effect.promise(() => fs.readFile(other, "utf8"))).toBe("unrelated")
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe(change === "file" ? "new" : "first")
+        }),
+      ),
+    )
+  }
 
   it.live("rebuilds formatter state and clears resolved commands", () =>
     withFormatter(false, (formatter, directory) =>

@@ -8,6 +8,8 @@ import { Environment } from "@opencode/core/environment/index"
 import { Config } from "@opencode/core/config"
 import { Flag } from "@opencode/core/flag"
 import { Formatter } from "@opencode/core/formatter"
+import { formatProject } from "@opencode/core/formatter/project"
+import type { AppProcess } from "@opencode/util/process"
 import { FileMutation } from "@opencode/core/file-mutation"
 import { Location } from "@opencode/core/location"
 import { FileAccess } from "@opencode/core/file-access"
@@ -192,6 +194,68 @@ describe("PatchTool", () => {
       }),
     ),
   )
+
+  for (const timing of ["during", "after"]) {
+    it.live(`reports partial progress when an independent edit lands ${timing} project formatting`, () =>
+      withTempTool((directory, registry) =>
+        Effect.gen(function* () {
+          if (process.platform !== "linux" && process.platform !== "darwin") return
+          const file = path.join(directory, "notes.txt")
+          yield* Effect.promise(() => fs.writeFile(file, "old\n"))
+          const concurrentEdit = () => fs.appendFile(file, "independent\n")
+          const run: AppProcess.Interface["run"] = (cmd) =>
+            Effect.promise(async () => {
+              if (cmd._tag !== "StandardCommand" || !cmd.options.cwd) throw new Error("expected a staged command")
+              const staged = path.join(cmd.options.cwd, "input.txt")
+              expect(await fs.readFile(file, "utf8")).toBe("middle\n")
+              expect(await fs.readFile(staged, "utf8")).toBe("proposed\n")
+              await fs.writeFile(staged, "formatted\n")
+              if (timing === "during") await concurrentEdit()
+              return {
+                command: "",
+                exitCode: 0,
+                stdout: Buffer.alloc(0),
+                stderr: Buffer.alloc(0),
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              }
+            })
+          prepare = (target, content) =>
+            target.absolute !== file
+              ? Effect.succeed(undefined)
+              : formatProject({ run }, target, directory, ["fixture", "$FILE"], content).pipe(
+                  Effect.tap(() => (timing === "after" ? Effect.promise(concurrentEdit) : Effect.void)),
+                )
+          const patch = [
+            "*** Begin Patch",
+            "*** Add File: earlier.txt",
+            "+first",
+            "*** Update File: notes.txt",
+            "@@",
+            "-old",
+            "+middle",
+            "*** Update File: notes.txt",
+            "@@",
+            "-middle",
+            "+proposed",
+            "*** Add File: later.txt",
+            "+last",
+            "*** End Patch",
+          ].join("\n")
+          const result = yield* executeTool(registry, call(patch))
+          expect(result.status).toBe("error")
+          expect(result.error?.message).toContain("Completed before failure: earlier.txt, notes.txt")
+          expect(result.error?.message).toContain("Patch stopped at hunk 3 of 4")
+          expect(result.error?.message).toContain("Earlier changes were not rolled back. Later hunks did not run.")
+          expect(result.error?.message).toContain("Inspect the current files and rebuild only the remaining changes")
+          expect(result.error?.message).toContain("Do not replay the original patch")
+          expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "earlier.txt"), "utf8"))).toBe("first\n")
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("middle\nindependent\n")
+          expect(yield* exists(path.join(directory, "later.txt"))).toBe(false)
+        }),
+      ),
+    )
+  }
 
   it.live("registers and sequentially applies add, update, and delete hunks", () =>
     withTempDir((tmp) => {

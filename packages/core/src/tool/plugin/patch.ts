@@ -87,12 +87,20 @@ export const Plugin = {
                   ...(hunk.type === "update" && hunk.movePath ? [hunk.movePath] : []),
                 ])
               : []
-            const fail = (operation: string, error: unknown) => {
+            const fail = (operation: string, error: unknown, hunkCount?: number) => {
               const reason = `${operation}: ${errorMessage(error)}`
               const progress = completed.length
                 ? `${reason.endsWith(".") ? "" : "."} Completed before failure: ${completed.join(", ")}`
                 : ""
-              return new ToolFailure({ message: reason + progress })
+              if (!hunkCount || hunkCount === 1) return new ToolFailure({ message: reason + progress })
+              const stopped = completed.length + 1
+              const recovery = [`Patch stopped at hunk ${stopped} of ${hunkCount}.`]
+              if (completed.length) recovery.push("Earlier changes were not rolled back.")
+              if (stopped < hunkCount) recovery.push("Later hunks did not run.")
+              recovery.push(
+                "Inspect the current files and rebuild only the remaining changes. Do not replay the original patch.",
+              )
+              return new ToolFailure({ message: `${reason}${progress}\n${recovery.join(" ")}` })
             }
             return Effect.gen(function* () {
               if (!input.patchText) return yield* new ToolFailure({ message: "patchText is required" })
@@ -265,15 +273,25 @@ export const Plugin = {
                       if (update?.final === change) {
                         const output = yield* formatter
                           .prepare(written, content, recased ? target : undefined)
-                          .pipe(Effect.mapError((error) => fail(`Failed to format ${target.resource}`, error)))
+                          .pipe(
+                            Effect.mapError((error) =>
+                              fail(`Failed to format ${target.resource}`, error, prepared.length),
+                            ),
+                          )
                         if (output !== undefined) {
                           content = output
                           update.staged = true
                         }
                       }
+                      // The guarded save can still reject an intervening edit after staging.
+                      const guarded = update?.staged || (recased ? source : destination)?.expectedWrite
                       yield* written.environment.files
                         .write(written.absolute, new TextEncoder().encode(content))
-                        .pipe(Effect.mapError((error) => fail(`Failed to write ${written.resource}`, error)))
+                        .pipe(
+                          Effect.mapError((error) =>
+                            fail(`Failed to write ${written.resource}`, error, guarded ? prepared.length : undefined),
+                          ),
+                        )
                     }
                     if (moveTarget && recased) {
                       yield* change.target.environment.files
