@@ -4,6 +4,7 @@ import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from 
 import { Socket } from "effect/socket"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { privateHeader } from "@opencode/util/effect/outbound-headers"
+import { isOpencodeProviderUrl } from "@opencode/util/security/egress-firewall"
 import { httpClient, sanitizeOutboundFetch } from "@opencode/util/effect/app-node-platform"
 import { ClientTls } from "#client-tls"
 import { App } from "../app.js"
@@ -66,8 +67,9 @@ export const aiHttpClient = makeGlobalNode({
     Effect.gen(function* () {
       return HttpClient.mapRequest(yield* HttpClient.HttpClient, (request) => {
         let next = HttpClientRequest.setHeader(request, "user-agent", "client")
+        const preserveOpencodeOrgId = isOpencodeProviderUrl(request.url)
         for (const key of Object.keys(next.headers)) {
-          if (privateHeader(key)) next = HttpClientRequest.removeHeader(next, key)
+          if (privateHeader(key, { preserveOpencodeOrgId })) next = HttpClientRequest.removeHeader(next, key)
         }
         return next
       })

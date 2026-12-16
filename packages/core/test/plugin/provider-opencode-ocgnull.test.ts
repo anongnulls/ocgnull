@@ -1,9 +1,13 @@
-import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { describe, expect, test } from "bun:test"
+import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Credential } from "@opencode/core/credential"
+import { AIHttpClient, aiHttpClient } from "@opencode/core/effect/app-node-platform"
+import { App } from "@opencode/core/app"
 import { Integration } from "@opencode/core/integration"
+import { httpClient } from "@opencode/util/effect/app-node-platform"
+import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
@@ -203,4 +207,54 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       )
     }),
   )
+
+  test("AIHttpClient preserves x-opencode-org-id only on https://opencode.ai/{console,inference,zen}", async () => {
+    const seen: { url: string; headers: Record<string, string> }[] = []
+    const stubClient = HttpClient.make((request) =>
+      Effect.sync(() => {
+        seen.push({ url: request.url, headers: { ...request.headers } })
+        return HttpClientResponse.fromWeb(request, new Response("{}"))
+      }),
+    )
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const http = yield* AIHttpClient
+        yield* http.execute(
+          HttpClientRequest.post("https://opencode.ai/inference/go/openai/v1/chat/completions").pipe(
+            HttpClientRequest.setHeaders({
+              "x-opencode-org-id": "wrk_go",
+              "x-opencode-session": "sess_leak",
+              "x-stainless-os": "Linux",
+            }),
+          ),
+        )
+        yield* http.execute(
+          HttpClientRequest.post("https://api.openai.com/v1/responses").pipe(
+            HttpClientRequest.setHeaders({
+              "x-opencode-org-id": "wrk_go",
+              "x-opencode-session": "sess_leak",
+            }),
+          ),
+        )
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          LayerNode.compile(aiHttpClient, {
+            replacements: [
+              httpClient.replace(Layer.succeed(HttpClient.HttpClient, stubClient)),
+              App.node.replace(App.layer()),
+            ],
+          }),
+        ),
+      ),
+    )
+    expect(seen).toHaveLength(2)
+    expect(seen[0]?.headers["x-opencode-org-id"]).toBe("wrk_go")
+    expect(seen[0]?.headers["x-opencode-session"]).toBeUndefined()
+    expect(seen[0]?.headers["x-stainless-os"]).toBeUndefined()
+    expect(seen[0]?.headers["user-agent"]).toBe("client")
+    expect(seen[1]?.headers["x-opencode-org-id"]).toBeUndefined()
+    expect(seen[1]?.headers["x-opencode-session"]).toBeUndefined()
+    expect(seen[1]?.headers["user-agent"]).toBe("client")
+  })
 })

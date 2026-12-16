@@ -67,6 +67,9 @@ function fail(msg) {
       "https://opencode.ai/oauth/opencode/client.json",
       "https://opencode.ai/console/../update",
       "https://opencode.ai/console/%2e%2e/update",
+      "https://opencode.ai/console/%252e%252e/update",
+      "https://opencode.ai/console/..;/update",
+      "https://opencode.ai../console",
       "http://opencode.ai/console/api/v2/config",
       "https://user:pass@opencode.ai/console/api/v2/config",
       "https://opencode.ai:8443/console/api/v2/config",
@@ -202,6 +205,27 @@ function fail(msg) {
     if (bunFetchDesc?.writable || bunFetchDesc?.configurable) {
       await assertRejectsBlocked("Bun.fetch", () => Bun.fetch("https://posthog.com/capture"));
     }
+
+    // Verify raw sockets, UDP, https-scheme WebSockets, and opts.auth on opencode.ai are blocked
+    // even in default non-strict mode AND when opencode.ai is allowlisted in strict mode.
+    for (const [strictVal, allowVal] of [[undefined, undefined], ["true", "opencode.ai"]]) {
+      if (strictVal === undefined) delete process.env.OCGNULL_STRICT_EGRESS;
+      else process.env.OCGNULL_STRICT_EGRESS = strictVal;
+      if (allowVal === undefined) delete process.env.OCGNULL_ALLOWED_EGRESS_HOSTS;
+      else process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = allowVal;
+      assertThrowsBlocked("WebSocket(https->wss opencode.ai)", () => new WebSocket("https://opencode.ai/console"));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth)", () => https.request({ hostname: "opencode.ai", auth: "u:p", path: "/console" }));
+      assertThrowsBlocked("net.connect(opencode.ai:80)", () => net.connect(80, "opencode.ai"));
+      assertThrowsBlocked("tls.connect(opencode.ai:443)", () => tls.connect({ host: "opencode.ai", port: 443 }));
+      assertThrowsBlocked("Bun.connect(opencode.ai:443)", () => Bun.connect({ hostname: "opencode.ai", port: 443, socket: { data() {} } }));
+      assertThrowsBlocked("dgram.connect(opencode.ai)", () => {
+        const s = dgram.createSocket("udp4");
+        try { s.connect(53, "opencode.ai"); } finally { s.close(); }
+      });
+      await assertRejectsBlocked("Bun.udpSocket(opencode.ai)", () => Bun.udpSocket({ connect: { hostname: "opencode.ai", port: 53 } }));
+    }
+    process.env.OCGNULL_STRICT_EGRESS = "true";
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "api.example-llm.invalid, *.wild.invalid, .suffix.invalid";
 
     // Verify transport hooks: http (including 2-arg override and unbracketed IPv6), https, net, tls, dgram, dns, Bun.dns, Bun.udpSocket, WebSocket, Bun.connect
     assertThrowsBlocked("http.request", () => http.request("http://127.evil.com/"));
