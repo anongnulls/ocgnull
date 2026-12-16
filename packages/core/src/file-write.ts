@@ -3,7 +3,7 @@ export * as FileWrite from "./file-write.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import { Bom } from "@opencode/util/bom"
-import { Context, Effect, Layer } from "effect"
+import { Context, Data, Effect, Layer } from "effect"
 import { Environment } from "./environment/index.js"
 import { FileAccess } from "./file-access.js"
 import { FileMutation } from "./file-mutation.js"
@@ -22,6 +22,17 @@ export interface Written extends FileMutation.TextWriteResult {
   readonly formatted?: string
 }
 
+/** The requested mutation was committed. Subsequent processing cannot roll it back. */
+export class PostSaveError extends Data.TaggedError("FileWrite.PostSaveError")<{
+  readonly resource: string
+  readonly operation: "formatting" | "reading the saved file"
+  readonly cause: Environment.NotFound | Environment.WrongKind | Environment.Failed
+}> {
+  override get message() {
+    return `Saved ${this.resource}, but ${this.operation} failed. Read the current file before retrying.`
+  }
+}
+
 export interface Interface {
   /** Resolve a file to write and obtain external-directory approval. */
   readonly target: (
@@ -38,14 +49,19 @@ export interface Interface {
   readonly commit: (
     target: FileAccess.Target,
     content: string,
-  ) => Effect.Effect<Written, Environment.NotFound | Environment.WrongKind | Environment.Failed>
+  ) => Effect.Effect<Written, PostSaveError | Environment.WrongKind | Environment.Failed>
   /** Resolve, approve, write and format a whole file. */
   readonly write: (
     input: WriteInput,
     context: FileAccess.Invocation,
   ) => Effect.Effect<
     Written,
-    Environment.NotFound | Environment.WrongKind | Environment.Failed | Permission.Error | SessionErrors.NotFoundError
+    | PostSaveError
+    | Environment.NotFound
+    | Environment.WrongKind
+    | Environment.Failed
+    | Permission.Error
+    | SessionErrors.NotFoundError
   >
 }
 
@@ -81,11 +97,15 @@ const layer = Layer.effect(
 
     const commit = Effect.fn("FileWrite.commit")(function* (target: FileAccess.Target, content: string) {
       const written = yield* fileMutation.writeTextPreservingBom({ target, content })
-      if (!(yield* formatter.file(target))) return written
-      return {
-        ...written,
-        formatted: yield* FileMutation.syncTextBom(target.environment.files, target.absolute, written.bom),
-      } satisfies Written
+      return yield* Effect.gen(function* () {
+        if (!(yield* formatter.file(target))) return written
+        return {
+          ...written,
+          formatted: yield* FileMutation.syncTextBom(target.environment.files, target.absolute, written.bom),
+        } satisfies Written
+      }).pipe(
+        Effect.mapError((cause) => new PostSaveError({ resource: written.resource, operation: "formatting", cause })),
+      )
     })
 
     const write = Effect.fn("FileWrite.write")(function* (input: WriteInput, context: FileAccess.Invocation) {
@@ -95,7 +115,12 @@ const layer = Layer.effect(
         yield* authorize(
           resolved,
           context,
-          fileDiff(resolved.resource, current?.text ?? "", Bom.split(input.content).text, current ? "modified" : "added"),
+          fileDiff(
+            resolved.resource,
+            current?.text ?? "",
+            Bom.split(input.content).text,
+            current ? "modified" : "added",
+          ),
         )
         return yield* commit(resolved, input.content)
       }).pipe(fileMutation.withLock([resolved]))

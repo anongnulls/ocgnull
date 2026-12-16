@@ -50,7 +50,7 @@ const makeEditFixture = () => {
     readAllowed: boolean
     afterRead: () => Effect.Effect<void>
     onAssert?: (input: Permission.AssertInput) => void
-    formatFile: (target: string) => Effect.Effect<boolean>
+    formatFile: (target: string) => Effect.Effect<boolean, Environment.Failed>
   } = {
     assertions: [],
     writes: [],
@@ -133,6 +133,66 @@ const call = (input: typeof EditTool.Input.Type, id = "call-edit") => ({
 const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 
 describe("EditTool", () => {
+  it.live("acknowledges an applied edit when formatting detects a concurrent change", () =>
+    withTempDir((tmp) => {
+      const edit = makeEditFixture()
+      const target = path.join(tmp.path, "note.txt")
+      edit.formatFile = (file) =>
+        Effect.gen(function* () {
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("item added")
+          yield* Effect.promise(() => fs.writeFile(file, "item added by another editor"))
+          return yield* new Environment.Failed({ path: file, cause: new Error("File changed during formatting") })
+        })
+      return Effect.promise(() => fs.writeFile(target, "item")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, edit, (registry) =>
+            Effect.gen(function* () {
+              const result = yield* executeTool(
+                registry,
+                call({ path: "note.txt", oldString: "item", newString: "item added" }),
+              )
+              expect(result).toMatchObject({
+                status: "error",
+                error: {
+                  type: "tool.execution",
+                  message: "Saved note.txt, but formatting failed. Read the current file before retrying.",
+                },
+              })
+              expect(edit.writes).toHaveLength(1)
+              expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("item added by another editor")
+            }),
+          ),
+        ),
+      )
+    }),
+  )
+
+  it.live("acknowledges the save if the edited file moves before readback", () =>
+    withTempDir((tmp) => {
+      const edit = makeEditFixture()
+      const target = path.join(tmp.path, "moved.txt")
+      edit.formatFile = (file) => Effect.promise(() => fs.rename(file, target)).pipe(Effect.as(false))
+      return withTool(tmp.path, edit, (registry) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "note.txt"), "before"))
+          const result = yield* executeTool(
+            registry,
+            call({ path: "note.txt", oldString: "before", newString: "after" }),
+          )
+          expect(result).toMatchObject({
+            status: "error",
+            error: {
+              type: "tool.execution",
+              message: "Saved note.txt, but reading the saved file failed. Read the current file before retrying.",
+            },
+          })
+          expect(edit.writes).toHaveLength(1)
+          expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after")
+        }),
+      )
+    }),
+  )
+
   it.live("registers and replaces relative exact text through FileMutation once", () =>
     withTempDir((tmp) => {
       const edit = makeEditFixture()

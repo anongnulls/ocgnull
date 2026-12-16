@@ -24,11 +24,11 @@ const child = (dir: DirectoryHandle, parent: string, name: string) =>
 // mkdir, unlink and rename have no no-follow flag. Use the directory
 // descriptor directly for these operations on Darwin.
 async function darwinAt() {
-  const { dlopen } = await import("bun:ffi")
+  const { dlopen } = await import("#file-ffi")
   return dlopen("/usr/lib/libSystem.B.dylib", {
-    mkdirat: { args: ["i32", "cstring", "u16"], returns: "i32" },
-    unlinkat: { args: ["i32", "cstring", "i32"], returns: "i32" },
-    renameat: { args: ["i32", "cstring", "i32", "cstring"], returns: "i32" },
+    mkdirat: { args: ["i32", "ptr", "u16"], returns: "i32" },
+    unlinkat: { args: ["i32", "ptr", "i32"], returns: "i32" },
+    renameat: { args: ["i32", "ptr", "i32", "ptr"], returns: "i32" },
   })
 }
 const nameOf = (value: string) => Buffer.from(path.basename(value) + "\0")

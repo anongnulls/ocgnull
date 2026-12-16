@@ -376,7 +376,17 @@ export const Plugin = {
               }
               const result = yield* fileWrite.commit(target, replaced)
               const formatted =
-                result.formatted ?? (yield* FileMutation.readText(target.environment.files, target.absolute)).text
+                result.formatted ??
+                (yield* FileMutation.readText(target.environment.files, target.absolute).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new FileWrite.PostSaveError({
+                        resource: result.resource,
+                        operation: "reading the saved file",
+                        cause,
+                      }),
+                  ),
+                )).text
               const diff =
                 preview && result.resource === target.resource && formatted === replaced
                   ? preview
@@ -385,7 +395,13 @@ export const Plugin = {
                 output: `Edited ${result.resource} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
                 metadata: { files: [diff] },
               }
-            }).pipe(fileMutation.withLock([input.path]), Effect.mapError(toolFailure(`Unable to edit ${input.path}`)))
+            }).pipe(
+              fileMutation.withLock([input.path]),
+              Effect.catchTag("FileWrite.PostSaveError", (error) =>
+                Effect.fail(new ToolFailure({ message: error.message })),
+              ),
+              Effect.mapError(toolFailure(`Unable to edit ${input.path}`)),
+            )
           },
         }),
       )

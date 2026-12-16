@@ -39,7 +39,7 @@ const makeWriteFixture = () => {
     writes: string[]
     denyAction?: string
     denyResource?: string
-    formatFile: (target: string) => Effect.Effect<boolean>
+    formatFile: (target: string) => Effect.Effect<boolean, Environment.Failed>
   } = {
     assertions: [],
     reads: [],
@@ -115,6 +115,28 @@ const call = (input: typeof WriteTool.Input.Type, id = "call-write") => ({
 const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 
 describe("WriteTool", () => {
+  it.live("acknowledges the save if the formatter cannot commit its output", () =>
+    withTempDir((tmp) => {
+      const fixture = makeWriteFixture()
+      fixture.formatFile = (file) =>
+        Effect.fail(new Environment.Failed({ path: file, cause: new Error("replacement failed") }))
+      return withTool(tmp.path, fixture, (registry) =>
+        Effect.gen(function* () {
+          const result = yield* executeTool(registry, call({ path: "note.txt", content: "saved text" }))
+          expect(result).toMatchObject({
+            status: "error",
+            error: {
+              type: "tool.execution",
+              message: "Saved note.txt, but formatting failed. Read the current file before retrying.",
+            },
+          })
+          expect(fixture.writes).toHaveLength(1)
+          expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "note.txt"), "utf8"))).toBe("saved text")
+        }),
+      )
+    }),
+  )
+
   it.live("registers and creates a relative file through FileMutation once", () =>
     withTempDir((tmp) => {
       const fixture = makeWriteFixture()

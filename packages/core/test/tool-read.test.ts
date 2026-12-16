@@ -884,11 +884,20 @@ describe("ReadTool", () => {
     withTempDir((tmp) =>
       Effect.gen(function* () {
         if (process.platform === "win32") return
+        const requested = "report final.txt"
+        const recovered = "report\u202ffinal.txt"
         yield* Effect.promise(async () => {
-          await fs.symlink("missing.txt", path.join(tmp.path, "report final.txt"))
-          await fs.writeFile(path.join(tmp.path, "report\u202ffinal.txt"), "fixture")
+          await fs.symlink("missing.txt", path.join(tmp.path, requested))
+          await fs.writeFile(path.join(tmp.path, recovered), "fixture")
         })
-        expect(yield* readReal(tmp.path, "report final.txt")).toMatchObject({ status: "completed" })
+        expect(yield* readReal(tmp.path, requested)).toMatchObject({
+          status: "completed",
+          content: [{ type: "text", text: `Read file ${recovered}, lines 1-1\n1: fixture` }],
+        })
+        expect(assertions).toMatchObject([
+          { action: "read", resources: [requested] },
+          { action: "read", resources: [recovered] },
+        ])
       }),
     ),
   )

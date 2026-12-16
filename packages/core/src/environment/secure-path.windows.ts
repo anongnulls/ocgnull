@@ -14,7 +14,7 @@ const directory = 0x10
 const reparsePoint = 0x400
 
 async function kernel32() {
-  const { dlopen } = await import("bun:ffi")
+  const { dlopen } = await import("#file-ffi")
   return dlopen("kernel32.dll", {
     CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
     GetFileInformationByHandle: { args: ["i64", "ptr"], returns: "i32" },

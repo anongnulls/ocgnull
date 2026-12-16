@@ -26,12 +26,24 @@ import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
-import { approvals, markProject, restrictLaunches } from "./config/project-trust.js"
+import { approvals, isProject, markProject, projectWorkspace, restrictLaunches } from "./config/project-trust.js"
 import { restrictProjectProviders } from "./config/project-provider.js"
 import { readWorkspaceFile } from "./environment/secure-path.js"
 import { ConfigHost } from "#config-host"
 
-export { isProject, markProject, projectWorkspace } from "./config/project-trust.js"
+export { isProject, markProject, projectWorkspace }
+
+// Project provenance lives outside the documents. A workspace alias can
+// change its target while the config paths and approved definitions stay equal.
+function sameEntries(current: readonly Entry[], next: readonly Entry[]) {
+  return (
+    isDeepStrictEqual(current, next) &&
+    current.every(
+      (entry, index) =>
+        isProject(entry) === isProject(next[index]) && projectWorkspace(entry) === projectWorkspace(next[index]),
+    )
+  )
+}
 
 const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
@@ -536,7 +548,7 @@ export const layer = (options?: Options) =>
         const compatibilityChanged =
           !isDeepStrictEqual(sources.claude, next.sources.claude) ||
           !isDeepStrictEqual(sources.agents, next.sources.agents)
-        if (isDeepStrictEqual(configs, next.configs) && !compatibilityChanged) return
+        if (sameEntries(configs, next.configs) && !compatibilityChanged) return
         sources = next.sources
         configs = next.configs
         yield* bus.publish(Event.Updated, {})

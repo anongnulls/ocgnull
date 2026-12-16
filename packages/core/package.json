@@ -28,6 +28,10 @@
     "./*": "./src/*.ts"
   },
   "imports": {
+    "#file-ffi": {
+      "bun": "./src/environment/file-ffi.bun.ts",
+      "default": "./src/environment/file-ffi.node.ts"
+    },
     "#sqlite": {
       "workerd": "./src/database/sqlite.workerd.ts",
       "bun": "./src/database/sqlite.bun.ts",

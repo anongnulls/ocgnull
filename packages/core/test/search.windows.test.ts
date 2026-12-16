@@ -9,6 +9,24 @@ import { bindLocalPath, localFiles } from "@opencode/core/environment/local"
 import { windowsGlob, windowsGrep, PatternError } from "@opencode/core/ripgrep/windows"
 import { tmpdirScoped } from "./fixture/tmpdir"
 
+const bind = Effect.fnUntraced(function* (directory: string, name: string) {
+  const absolute = AbsolutePath.make(path.resolve(directory, name))
+  const { files } = yield* bindLocalPath(localFiles, absolute)
+  return {
+    absolute,
+    resource: name,
+    environment: {
+      local: true,
+      id: localID,
+      available: true,
+      files,
+      path,
+      spawner: ChildProcessSpawner.make(() => Effect.die("unexpected child")),
+      spawnToFile: () => Effect.die("unexpected child"),
+    },
+  }
+})
+
 test("Windows search backend checks bound children without starting an ambient process", () =>
   Effect.runPromise(
     Effect.scoped(
@@ -26,24 +44,7 @@ test("Windows search backend checks bound children without starting an ambient p
           await fs.writeFile(path.join(outside.path, "outside.ts"), "needle")
           await fs.symlink(outside.path, path.join(directory, "alias"), "junction")
         })
-        const bind = Effect.fnUntraced(function* (name: string) {
-          const absolute = AbsolutePath.make(path.resolve(directory, name))
-          const { files } = yield* bindLocalPath(localFiles, absolute)
-          return {
-            absolute,
-            resource: name,
-            environment: {
-              local: true,
-              id: localID,
-              available: true,
-              files,
-              path,
-              spawner: ChildProcessSpawner.make(() => Effect.die("unexpected child")),
-              spawnToFile: () => Effect.die("unexpected child"),
-            },
-          }
-        })
-        const root = yield* bind(".")
+        const root = yield* bind(directory, ".")
         const input = {
           readable: (name: string) => Effect.succeed(name !== ".env" && !name.startsWith("private/")),
           environment: root.environment,
@@ -73,7 +74,7 @@ test("Windows search backend checks bound children without starting an ambient p
         expect(yield* Effect.flip(windowsGrep({ ...input, pattern: "[" }, root, preview, 100))).toBeInstanceOf(
           PatternError,
         )
-        const single = yield* bind("src/index.ts")
+        const single = yield* bind(directory, "src/index.ts")
         const fileInput = {
           ...input,
           environment: single.environment,
@@ -92,3 +93,56 @@ test("Windows search backend checks bound children without starting an ambient p
       }),
     ),
   ))
+
+test("Windows globs and includes prune ignored directories but override file exclusions", () =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { path: directory } = yield* tmpdirScoped()
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(directory, ".git"))
+          await fs.mkdir(path.join(directory, "vendor"))
+          await fs.writeFile(path.join(directory, ".gitignore"), "vendor/\ntop.ts\n")
+          await fs.writeFile(path.join(directory, "vendor", "a.ts"), "needle")
+          await fs.writeFile(path.join(directory, "top.ts"), "needle")
+        })
+        const root = yield* bind(directory, ".")
+        const input = { environment: root.environment, cwd: directory, limit: 10, readable: () => Effect.succeed(true) }
+        const preview = (value: { text: string }) => value.text
+        const entries = yield* windowsGlob({ ...input, pattern: "**/*.ts" }, root)
+        expect(entries.map((e) => e.path)).toEqual([RelativePath.make("top.ts")])
+        const matches = yield* windowsGrep({ ...input, include: "**/*.ts", pattern: "needle" }, root, preview, 100)
+        expect(matches.map((m) => m.entry.path)).toEqual([RelativePath.make("top.ts")])
+        expect(yield* windowsGrep({ ...input, pattern: "needle" }, root, preview, 100)).toHaveLength(0)
+      }),
+    ),
+  ))
+
+for (const [pattern, expected] of [
+  ["(?i)needle", [1, 2]],
+  ["(?P<x>needle)", [2]],
+  ["(?i)(?P<x>need)le", [1, 2]],
+  ["(?i)need(?-i)le", [1, 2]],
+  ["(?i:needle)", [1, 2]],
+  ["N(?i)eed|NEEDLE", [1, 2]],
+  ["(?:(?i)n)eedle", [1, 2]],
+  ["(?i)n(?-i)EEDLE", []],
+  ["(?i)^NEEDLE$", [1, 2]],
+  ["\\(\\?i\\)literal", [3]],
+] as const) {
+  test("Windows grep accepts ripgrep pattern " + pattern, () =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { path: directory } = yield* tmpdirScoped()
+          const file = "text"
+          yield* Effect.promise(() => fs.writeFile(path.join(directory, file), "Needle\nneedle\n(?i)literal\n"))
+          const root = yield* bind(directory, file)
+          const input = { environment: root.environment, cwd: directory, limit: 10, file, pattern }
+          const matches = yield* windowsGrep(input, root, (value) => value.text, 100)
+          expect(matches.map((m) => m.line)).toEqual([...expected])
+        }),
+      ),
+    ),
+  )
+}
