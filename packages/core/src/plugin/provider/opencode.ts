@@ -449,13 +449,25 @@ export const OpencodePlugin = define<
             // Only well-formed Console errors change the connection status; anything else may be transient.
             const next = connectionStatus(cause)
             if (next) yield* status(next)
-            if (cause instanceof SignedOutError && resolvedWorkspace) {
+            const signedOut = isSignedOutCause(cause)
+            if (signedOut && resolvedWorkspace) {
               clearPersistedRemote(resolvedWorkspace)
             }
             yield* Effect.logWarning("failed to load OpenCode provider config", { cause })
-            // A load that fails for the exact same workspace keeps its last config (in memory or persisted across
-            // restarts) so an outage cannot silently drop organization policies. Never reuse a different workspace's
-            // Console document after an account or org switch.
+            // Never reuse cached/snapshot Console config or policies after an explicit sign-out (including
+            // `invalid_grant` refresh errors wrapped in `Integration.AuthorizationError`).
+            if (signedOut) {
+              return {
+                remote: undefined,
+                connection,
+                organization: undefined,
+                workspace: resolvedWorkspace,
+                catalog: {},
+              }
+            }
+            // A load that fails for the exact same workspace keeps its last config (in memory, in SharedCache,
+            // or persisted across restarts) so a transient outage cannot silently drop organization policies.
+            // Never reuse a different workspace's Console document after an account or org switch.
             const sameWorkspace =
               IntegrationConnection.key(connection) === IntegrationConnection.key(snapshot.connection) &&
               resolvedWorkspace !== undefined &&
@@ -469,7 +481,7 @@ export const OpencodePlugin = define<
                 catalog: snapshot.catalog,
               }
             }
-            if (resolvedWorkspace && !(cause instanceof SignedOutError)) {
+            if (resolvedWorkspace) {
               // First check SharedCache for the exact stored workspace (covers transient OAuth refresh failures
               // in a fresh location graph even when disk persistence is unavailable), then fall back to disk.
               const cached = yield* cache.peek<
@@ -914,6 +926,13 @@ function ssoUrl(server: string, connectionID: string) {
   )
 }
 
+function isSignedOutCause(cause: unknown): boolean {
+  return (
+    cause instanceof SignedOutError ||
+    (cause instanceof Integration.AuthorizationError && cause.cause instanceof SignedOutError)
+  )
+}
+
 function connectionStatus(cause: unknown): IntegrationConnection.Status | undefined {
   if (cause instanceof SsoRequiredError)
     return {
@@ -921,11 +940,7 @@ function connectionStatus(cause: unknown): IntegrationConnection.Status | undefi
       message: ssoMessage(cause.organization),
       url: cause.url,
     }
-  if (
-    cause instanceof SignedOutError ||
-    (cause instanceof Integration.AuthorizationError && cause.cause instanceof SignedOutError)
-  )
-    return { status: "needs_auth", message: signedOutMessage }
+  if (isSignedOutCause(cause)) return { status: "needs_auth", message: signedOutMessage }
   return undefined
 }
 

@@ -798,16 +798,21 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
 
   it.effect("preserves workspace policies when OAuth refresh fails transiently and retains live models across 5xx", () =>
     Effect.gen(function* () {
-      let failRefresh = false
+      let refreshMode: "ok" | "520" | "invalid_grant" = "ok"
       let failLiveModels = false
       let liveModelOutageCalls = 0
       let refreshOutageCalls = 0
+      let invalidGrantCalls = 0
       const handler = async (req: Request) => {
         const url = new URL(req.url)
         if (url.pathname === "/auth/device/token") {
-          if (failRefresh) {
+          if (refreshMode === "520") {
             refreshOutageCalls += 1
             return new Response("upstream refresh outage", { status: 520 })
+          }
+          if (refreshMode === "invalid_grant") {
+            invalidGrantCalls += 1
+            return Response.json({ error: "invalid_grant" }, { status: 400 })
           }
           return Response.json({
             access_token: "tok_ok",
@@ -818,6 +823,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         }
         if (url.pathname === "/api/v2/config") {
           return Response.json({
+            policies: [{ action: "provider.use", resource: "openai", effect: "deny" }],
             providers: {
               "opencode-go": {
                 name: "OpenCode Go",
@@ -911,9 +917,9 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         )
 
         // 3. Remove persisted disk file, expire the OAuth token, and make /auth/device/token return 520 in a brand-new graph ->
-        // proves load() resolves stored workspace identity independently of refresh and falls back to SharedCache.peek.
+        // proves load() resolves stored workspace identity independently of refresh and retains BOTH providers and policies via SharedCache.peek.
         fs.rmSync(cacheFile, { recursive: true, force: true })
-        failRefresh = true
+        refreshMode = "520"
         yield* credentials.update(created.id, {
           value: Credential.OAuth.make({
             type: "oauth",
@@ -931,6 +937,28 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             expect(refreshOutageCalls).toBeGreaterThanOrEqual(1)
             const models = yield* Model.Service
             expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(true)
+            const config = yield* Config.Service
+            const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+            expect(
+              policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
+            ).toBe(true)
+          }).pipe(Effect.provide(sharedGraphLayer())),
+        )
+
+        // 4. An explicit sign-out (`invalid_grant` wrapped in `Integration.AuthorizationError`) MUST NOT reuse
+        // cached providers or policies from SharedCache or disk.
+        refreshMode = "invalid_grant"
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(invalidGrantCalls).toBeGreaterThanOrEqual(1)
+            const models = yield* Model.Service
+            expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(false)
+            const config = yield* Config.Service
+            const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+            expect(
+              policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
+            ).toBe(false)
           }).pipe(Effect.provide(sharedGraphLayer())),
         )
       } finally {
