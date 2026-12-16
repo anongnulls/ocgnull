@@ -214,7 +214,12 @@ function fail(msg) {
       if (allowVal === undefined) delete process.env.OCGNULL_ALLOWED_EGRESS_HOSTS;
       else process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = allowVal;
       assertThrowsBlocked("WebSocket(https->wss opencode.ai)", () => new WebSocket("https://opencode.ai/console"));
+      assertThrowsBlocked("WebSocket(leading-space https->wss opencode.ai)", () => new WebSocket(" https://opencode.ai/console"));
+      assertThrowsBlocked("WebSocket(embedded-tab https->wss opencode.ai)", () => new WebSocket("ht\ttps://opencode.ai/console"));
       assertThrowsBlocked("https.request(opencode.ai opts.auth)", () => https.request({ hostname: "opencode.ai", auth: "u:p", path: "/console" }));
+      assertThrowsBlocked("https.request(opencode.ai custom createConnection)", () =>
+        https.request({ hostname: "opencode.ai", path: "/console", createConnection: () => net.connect(443, "opencode.ai") }),
+      );
       assertThrowsBlocked("net.connect(opencode.ai:80)", () => net.connect(80, "opencode.ai"));
       assertThrowsBlocked("tls.connect(opencode.ai:443)", () => tls.connect({ host: "opencode.ai", port: 443 }));
       assertThrowsBlocked("Bun.connect(opencode.ai:443)", () => Bun.connect({ hostname: "opencode.ai", port: 443, socket: { data() {} } }));

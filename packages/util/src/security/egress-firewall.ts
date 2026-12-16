@@ -769,13 +769,23 @@ export function installEgressFirewall(): void {
     const GuardedWebSocket = new Proxy(OrigWebSocket, {
       construct(target, args, newTarget) {
         const raw = tryGetIntrinsicUrlHref(args[0]) ?? String(args[0] ?? "")
-        // Per WHATWG WebSocket spec, http(s): URLs upgrade to ws(s):; validate with the effective WebSocket scheme
-        // so http(s)://opencode.ai/{console,inference,zen} cannot open wss://opencode.ai/*.
-        const effectiveWsUrl = raw.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
+        // Parse via WHATWG URL first so leading whitespace and embedded \t/\n/\r are stripped
+        // before upgrading http(s): -> ws(s):, and forward the canonical URL to eliminate parser differentials.
+        let effectiveWsUrl = raw
+        try {
+          const parsed = new URL(raw)
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            effectiveWsUrl = parsed.href.replace(/^https:/, "wss:").replace(/^http:/, "ws:")
+          } else {
+            effectiveWsUrl = parsed.href
+          }
+        } catch {
+          // Leave raw intact so assertAllowedUrl fails closed with EgressBlockedError.
+        }
         assertAllowedUrl(effectiveWsUrl)
         const nextArgs = [...args]
-        nextArgs[0] = raw
-        const preserveLocalRpc = isLoopbackUrl(raw)
+        nextArgs[0] = effectiveWsUrl
+        const preserveLocalRpc = isLoopbackUrl(effectiveWsUrl)
         for (const idx of [1, 2]) {
           const opt = nextArgs[idx]
           if (opt && typeof opt === "object" && !Array.isArray(opt) && "headers" in opt) {
@@ -815,8 +825,10 @@ export function installEgressFirewall(): void {
         for (const u of urls) assertAllowedUrl(u)
         const isValidatedOpencodeHttps =
           protocol === "https:" && urls.length > 0 && urls.every((u) => isOpencodeProviderUrl(u))
+        const allowOpencodeDepth =
+          isValidatedOpencodeHttps && !optionsObj?.createConnection && !optionsObj?.agent
         const invoke = (callArgs: unknown[]) => {
-          if (!isValidatedOpencodeHttps) return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
+          if (!allowOpencodeDepth) return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
           httpsOpencodeDepth += 1
           try {
             return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
