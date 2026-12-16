@@ -228,8 +228,14 @@ approval checks the definition and does not pin executable contents.
 
 ### Formatter selection and fallback
 
-Formatters match the final filename's extension, including its case. An
-enabled trusted formatter (including a built-in) that comes before an
+Formatters match the extension of the requested filename, including its
+case. A move uses the destination name. If `notes.md` is a symbolic link
+to `body.txt`, the `.md` rules apply. Both names require permission.
+A project formatter receives a disposable `.md` copy only when the target
+is inside the approved workspace. A trusted formatter receives the verified
+path to `body.txt` as `$FILE`.
+
+An enabled trusted formatter (including a built-in) that comes before an
 approved project formatter now takes precedence even if its command fails.
 If it fails to start or exits with a nonzero status, ocgnull tries only
 the remaining matching trusted formatters after the save. Earlier versions

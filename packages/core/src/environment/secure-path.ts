@@ -376,6 +376,21 @@ export async function openFile(target: LocalPath, mode: "read" | "write" | "appe
   }
 }
 
+/** Recheck the approved name and the canonical entry independently. A
+ * changed alias must never redirect a formatter to a different file. */
+export async function verifyFormatterTarget(target: LocalPath) {
+  const current = await checkedStat(target, true)
+  if (!current.isFile()) throw changed()
+  if (target.link) await checkedStat(target, false)
+  const dir = await openParent(target, false)
+  try {
+    await verifyEntry(dir, target)
+    return current
+  } finally {
+    await dir.close()
+  }
+}
+
 /** A trusted formatter may replace the file atomically. Accept only the
  * same name in the approved directory, never a link or another destination. */
 export async function acceptFormatterReplacement(target: LocalPath) {

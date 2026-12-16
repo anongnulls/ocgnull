@@ -7,7 +7,7 @@ import type { AppProcess } from "@opencode/util/process"
 import type { FileAccess } from "../file-access.js"
 import { Failed } from "../environment/files.js"
 import { localBinding } from "../environment/local.js"
-import { checkedStat, readWorkspaceFile } from "../environment/secure-path.js"
+import { readWorkspaceFile, verifyFormatterTarget } from "../environment/secure-path.js"
 
 const limit = 8 * 1024 * 1024
 
@@ -134,11 +134,11 @@ export const formatProject = Effect.fn("Formatter.project")(function* (
   // is created exclusively by the original writer.
   const snapshot = () =>
     Effect.tryPromise({
-      try: () => checkedStat(local, true),
+      try: () => verifyFormatterTarget(local),
       catch: (cause) => new Failed({ path: target.absolute, cause }),
     })
   const before = local.file ? yield* snapshot() : undefined
-  const prepared = yield* stage(processes, finalName ?? local.canonical, tmp, command, content, environment)
+  const prepared = yield* stage(processes, finalName ?? target.absolute, tmp, command, content, environment)
   if (before) {
     const after = yield* snapshot()
     if (before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs || before.size !== after.size) {

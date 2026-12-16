@@ -8,7 +8,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
 import { Failed } from "./environment/files.js"
 import { localBinding } from "./environment/local.js"
-import { acceptFormatterReplacement } from "./environment/secure-path.js"
+import { acceptFormatterReplacement, verifyFormatterTarget } from "./environment/secure-path.js"
 import type { FileAccess } from "./file-access.js"
 import { Location } from "./location.js"
 import type { Info } from "./formatter/builtins.js"
@@ -75,8 +75,8 @@ const layer = Layer.effect(
       const local = localBinding(target.environment.files)
       if (!local || local.requested !== target.absolute || !FSUtil.contains(location.directory, target.absolute))
         return undefined
-      // Before a case-only rename, realpath can still spell the destination
-      // like the source. Keep the approved parent and use the final basename.
+      // Match the authorized spelling, including the destination of a case
+      // change. Use the canonical path only for containment and file access.
       if (
         destination &&
         (!destination.environment.local ||
@@ -85,8 +85,9 @@ const layer = Layer.effect(
           !FSUtil.contains(location.directory, destination.absolute))
       )
         return undefined
-      const finalName = destination
-        ? path.join(path.dirname(local.canonical), path.basename(destination.absolute))
+      const finalName = destination?.absolute ?? target.absolute
+      const finalPath = destination
+        ? path.join(path.dirname(local.canonical), path.basename(finalName))
         : local.canonical
       const extension = path.extname(finalName)
       const matching = state.get().formatters.filter((formatter) => formatter.extensions.includes(extension))
@@ -98,7 +99,7 @@ const layer = Layer.effect(
         if (!formatter.project) return undefined
         if (
           !FSUtil.contains(formatter.project.workspace, local.canonical) ||
-          !FSUtil.contains(formatter.project.workspace, finalName)
+          !FSUtil.contains(formatter.project.workspace, finalPath)
         )
           continue
         const prepared = yield* formatProject(
@@ -119,8 +120,9 @@ const layer = Layer.effect(
       // A formatter is the server's own child, acting on the server's own disk.
       if (!target.environment.local) return false
       const local = localBinding(target.environment.files)
-      const filepath = local?.canonical ?? target.absolute
-      const extension = path.extname(filepath)
+      if (!local || local.requested !== target.absolute) return false
+      const filepath = local.canonical
+      const extension = path.extname(target.absolute)
       const matching = state
         .get()
         .formatters.filter((formatter) => !formatter.project && formatter.extensions.includes(extension))
@@ -128,7 +130,11 @@ const layer = Layer.effect(
       for (const formatter of matching) {
         const enabled = yield* command(formatter)
         if (enabled === false) continue
-        const cmd = enabled.map((argument) => argument.replace("$FILE", filepath))
+        yield* Effect.tryPromise({
+          try: () => verifyFormatterTarget(local),
+          catch: (cause) => new Failed({ path: target.absolute, cause }),
+        })
+        const cmd = enabled.map((argument) => argument.replace("$FILE", () => filepath))
         yield* Effect.logInfo("formatting file", { file: filepath, command: cmd })
         const result = yield* processes
           .run(
@@ -152,7 +158,6 @@ const layer = Layer.effect(
           )
         if (!result) continue
         if (result.exitCode === 0) {
-          if (!local) return true
           yield* Effect.tryPromise({
             try: () => acceptFormatterReplacement(local),
             catch: (cause) => new Failed({ path: target.absolute, cause }),

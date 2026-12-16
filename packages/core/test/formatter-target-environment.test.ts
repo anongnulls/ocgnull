@@ -187,6 +187,29 @@ describe("formatter", () => {
     ),
   )
 
+  const symlinkTest = process.platform === "win32" ? it.live.skip : it.live
+  symlinkTest(
+    "matches the requested extension but passes the literal approved target to trusted Write and Patch formatters",
+    () =>
+      withTempDir((tmp) =>
+        Effect.gen(function* () {
+          const file = path.join(tmp.path, "body$&.txt")
+          const alias = path.join(tmp.path, "notes.md")
+          yield* Effect.promise(async () => {
+            await fs.writeFile(file, "before")
+            await fs.symlink(file, alias)
+          })
+          const host = Context.get(yield* Layer.build(hostEnvironmentLayer), Environment.Service)
+          expect(yield* run(elsewhere(tmp.path, host), true)).toMatchObject([
+            { args: expect.arrayContaining([file]) },
+            { args: expect.arrayContaining([file]) },
+          ])
+          expect(yield* Effect.promise(() => fs.readlink(alias))).toBe(file)
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("two\nformatted\nformatted\n")
+        }),
+      ),
+  )
+
   it.live("reads back the replacement from a trusted formatter that saves atomically", () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {

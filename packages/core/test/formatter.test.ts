@@ -262,10 +262,84 @@ describe("Formatter", () => {
     ),
   )
 
+  const symlinkTest = process.platform === "win32" ? it.live.skip : it.live
+  symlinkTest("rejects a changed alias before starting a trusted formatter", () =>
+    withFormatter({ trusted: { command: append("'trusted'"), extensions: [".alias"] } }, (formatter, directory) =>
+      Effect.gen(function* () {
+        const access = yield* FileAccess.Service
+        const original = path.join(directory, "original.alias")
+        const other = path.join(directory, "other.alias")
+        const alias = path.join(directory, "document.alias")
+        yield* Effect.promise(async () => {
+          await fs.writeFile(original, "original")
+          await fs.writeFile(other, "other")
+          await fs.symlink(original, alias)
+        })
+        const target = yield* access.resolve({ path: alias })
+        yield* Effect.promise(async () => {
+          await fs.unlink(alias)
+          await fs.symlink(other, alias)
+        })
+        expect(yield* formatter.file(target).pipe(Effect.result)).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "Environment.Failed", path: alias },
+        })
+        expect(yield* Effect.promise(() => fs.readFile(original, "utf8"))).toBe("original")
+        expect(yield* Effect.promise(() => fs.readFile(other, "utf8"))).toBe("other")
+      }),
+    ),
+  )
+
   if (
     process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1" &&
     (process.platform === "linux" || process.platform === "darwin")
   ) {
+    it.live("matches a project formatter by the approved alias and stages its extension", () =>
+      withFormatter({ referent: { command: append("'wrong'"), extensions: [".data"] } }, (formatter, directory) =>
+        Effect.gen(function* () {
+          const access = yield* FileAccess.Service
+          const writer = yield* FileWrite.Service
+          const real = path.join(directory, "body.data")
+          const alias = path.join(directory, "notes.view")
+          yield* formatter.transform((editor) =>
+            editor.set({
+              name: "sandbox",
+              project: { tmp: directory, workspace: directory },
+              extensions: [".view"],
+              enabled: Effect.succeed([
+                "/bin/sh",
+                "-c",
+                'test "$(basename "$1")" = input.view && printf formatted > "$1"',
+                "test",
+                "$FILE",
+              ]),
+            }),
+          )
+          yield* Effect.promise(async () => {
+            await fs.writeFile(real, "before")
+            await fs.symlink(real, alias)
+          })
+          const target = yield* access.resolve({ path: alias })
+          expect((yield* writer.commit(target, "draft")).formatted).toBe("formatted")
+          expect(yield* Effect.promise(() => fs.readlink(alias))).toBe(real)
+          expect(yield* Effect.promise(() => fs.readFile(real, "utf8"))).toBe("formatted")
+          // The referent's trusted rule cannot take over the post-save pass.
+          expect(yield* formatter.file(target)).toBe(false)
+          const other = path.join(directory, "other.data")
+          yield* Effect.promise(async () => {
+            await fs.writeFile(other, "unrelated")
+            await fs.unlink(alias)
+            await fs.symlink(other, alias)
+          })
+          expect(yield* formatter.prepare(target, "new draft").pipe(Effect.result)).toMatchObject({
+            _tag: "Failure",
+            failure: { _tag: "Environment.Failed", path: alias },
+          })
+          expect(yield* Effect.promise(() => fs.readFile(other, "utf8"))).toBe("unrelated")
+        }),
+      ),
+    )
+
     it.live("selects the final extension for an approved case change while guarding the source", () =>
       withFormatter({ trusted: { command: append("'trusted'"), extensions: [".CASE"] } }, (formatter, directory) =>
         Effect.gen(function* () {
