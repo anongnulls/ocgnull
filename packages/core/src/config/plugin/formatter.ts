@@ -30,9 +30,21 @@ export const Plugin = define({
       // Approval applies only to the exact project command. It neither enables
       // built-ins nor changes fields on a trusted formatter with the same name.
       const configured = resolve(loaded.entries.filter((entry) => !Config.isProject(entry)))
+      const builtIns = configured
+        ? make({
+            directory: location.directory,
+            worktree: location.project.directory,
+            fs,
+            npm,
+            processes,
+            bin: global.bin,
+          })
+        : []
+      builtIns.forEach(editor.set)
       const reserved = new Set(Object.keys(configured || {}))
       for (const entry of loaded.entries) {
-        if (!Config.isProject(entry) || entry.type !== "document" || typeof entry.info.formatter !== "object") continue
+        const workspace = Config.projectWorkspace(entry)
+        if (!workspace || entry.type !== "document" || typeof entry.info.formatter !== "object") continue
         for (const [name, item] of Object.entries(entry.info.formatter)) {
           if (reserved.has(name) || item.disabled || !item.command?.length || !item.extensions) continue
           editor.set({
@@ -40,21 +52,11 @@ export const Plugin = define({
             extensions: item.extensions,
             environment: item.environment,
             enabled: Effect.succeed([...item.command]),
-            projectTmp: global.tmp,
+            project: { tmp: global.tmp, workspace },
           })
         }
       }
-      if (!configured) return
-      const builtIns = make({
-        directory: location.directory,
-        worktree: location.project.directory,
-        fs,
-        npm,
-        processes,
-        bin: global.bin,
-      })
-      builtIns.forEach(editor.set)
-      if (configured === true) return
+      if (!configured || configured === true) return
 
       for (const [name, entry] of Object.entries(configured)) {
         if (entry.disabled) {

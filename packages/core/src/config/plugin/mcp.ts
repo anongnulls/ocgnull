@@ -51,11 +51,15 @@ export const register = Effect.fn("ConfigMCPPlugin.register")(function* (
       }
     }
     // Workspace entries never shadow trusted names or inherit trusted defaults.
+    const projectServers = new Map<string, ServerConfig>()
     for (const document of documents.filter(Config.isProject)) {
       for (const [name, server] of Object.entries(document.info.mcp?.servers ?? {})) {
-        if (servers.has(name) || editor.get(name)) continue
-        editor.set(name, server)
+        projectServers.set(name, server)
       }
+    }
+    for (const [name, server] of projectServers) {
+      if (servers.has(name) || editor.get(name)) continue
+      editor.set(name, server)
     }
     for (const [name, server] of servers) {
       if (editor.get(name)) continue

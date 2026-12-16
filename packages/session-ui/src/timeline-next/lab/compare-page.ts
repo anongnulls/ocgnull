@@ -14,3 +14,14 @@ export function comparePage(requested: string | null, configured: string | undef
   if (!peer || comparePeer(requested ?? undefined)?.href !== peer.href) return
   return peer
 }
+
+// A build with a peer still embeds its own renderer in the local pane. The
+// browser exposes that parent's origin directly, even under no-referrer.
+export function compareParentOrigin(configured: string | undefined, local: string, parent: Pick<Window, "origin">) {
+  try {
+    if (parent.origin === local) return local
+  } catch {
+    // Cross-origin parents are opaque. Only the configured peer can receive the handshake.
+  }
+  return comparePeer(configured)?.origin ?? local
+}

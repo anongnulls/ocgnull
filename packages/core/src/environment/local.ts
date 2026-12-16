@@ -4,6 +4,7 @@ import path from "node:path"
 import { Context, Effect, Stream } from "effect"
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import {
+  type DirectoryHandle,
   type LocalPath,
   changeEntry,
   checkedStat,
@@ -11,6 +12,7 @@ import {
   openParent,
   openTargetDirectory,
   openTemporary,
+  recordEntry,
   relativePath,
   renameEntry,
   resolveLocalPath,
@@ -37,11 +39,13 @@ const approved = Context.Reference<LocalPath | undefined>("@opencode/Environment
   defaultValue: () => undefined,
 })
 
-const bindings = new WeakMap<Files, LocalPath>()
-export const localBinding = (files: Files) => bindings.get(files)
+const bindings = new WeakMap<Files, { target: LocalPath; files: Files }>()
+export const localBinding = (files: Files) => bindings.get(files)?.target
 
-export const bindLocalPath = (files: Files, value: string) =>
+export const bindLocalPath = (source: Files, value: string) =>
   attempt(value, async () => {
+    // A nested binding must replace the old provider so its target wins.
+    const files = bindings.get(source)?.files ?? source
     const target = await resolveLocalPath(value)
     const bind = Effect.provideService(approved, target)
     const bound: Files = {
@@ -57,7 +61,7 @@ export const bindLocalPath = (files: Files, value: string) =>
         files.stream && ((name, options) => Stream.provideService(files.stream!(name, options), approved, target)),
       writeStream: files.writeStream && ((name, chunks) => bind(files.writeStream!(name, chunks))),
     }
-    bindings.set(bound, target)
+    bindings.set(bound, { target, files })
     return { canonical: target.canonical, files: bound }
   })
 
@@ -184,52 +188,62 @@ export const localFiles: Files = {
               ),
           ),
         ),
-  writeStream: (value, chunks) =>
-    Effect.gen(function* () {
-      const target = yield* binding(value)
-      const entry = target?.link ?? target
-      let moved = false
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const dir = entry
-            ? yield* Effect.acquireRelease(
-                attempt(value, () => openParent(entry, false)),
-                (dir) => Effect.tryPromise(() => dir.close()).pipe(Effect.ignore),
-              )
-            : undefined
-          const destination = dir && entry ? relativePath(dir, entry.canonical) : value
-          const temporary = path.join(path.dirname(destination), `.opencode-copy-${randomUUID()}.tmp`)
-          // Stage replacements privately (0600) so restricted files never briefly widen; new files use default umask.
-          const handle = yield* Effect.acquireRelease(
-            Effect.uninterruptible(
-              attempt(temporary, async () => {
-                const initial = await fs.lstat(destination).catch(() => undefined)
-                return openTemporary(temporary, initial?.isFile() === true)
-              }),
-            ),
-            (file) => closeStagedFile(file, temporary, moved, dir),
-          )
-          yield* Stream.runForEach(chunks, (bytes) =>
-            bytes.length === 0
-              ? Effect.void
-              : Effect.uninterruptible(attempt(temporary, () => writeAll(handle, bytes))),
-          )
-          yield* Effect.uninterruptible(
-            attempt(value, async () => {
-              if (dir && entry) await verifyEntry(dir, entry)
-              const existing = await fs.lstat(destination).catch(() => undefined)
-              // Permission bits only: a replaced file's setuid, setgid and sticky bits are never carried over.
-              if (existing?.isFile() && process.platform !== "win32") await handle.chmod(existing.mode & 0o777)
-              await handle.close()
-              if (dir) await renameEntry(dir, temporary, destination)
-              else await fs.rename(temporary, destination)
-              moved = true
-            }),
-          )
-        }),
-      )
-    }),
+  writeStream: (value, chunks) => Effect.flatMap(binding(value), (target) => writeTargetStream(value, chunks, target)),
 }
+
+export const writeTargetStream = <E>(
+  value: string,
+  chunks: Stream.Stream<Uint8Array, E>,
+  target?: LocalPath,
+  follow = false,
+) =>
+  Effect.gen(function* () {
+    if (target?.link && !target.file)
+      return yield* new Failed({ path: value, cause: new Error("Missing symlink referent") })
+    const entry = follow ? target : (target?.link ?? target)
+    let moved = false
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const dir = entry
+          ? yield* Effect.acquireRelease(
+              attempt(value, () => openParent(entry, false)),
+              (dir) => Effect.tryPromise(() => dir.close()).pipe(Effect.ignore),
+            )
+          : undefined
+        const destination = dir && entry ? relativePath(dir, entry.canonical) : value
+        const temporary = path.join(path.dirname(destination), `.opencode-copy-${randomUUID()}.tmp`)
+        // Stage replacements privately (0600) so restricted files never briefly widen; new files use default umask.
+        const handle = yield* Effect.acquireRelease(
+          Effect.uninterruptible(
+            attempt(temporary, async () => {
+              const initial = await fs.lstat(destination).catch(() => undefined)
+              return openTemporary(temporary, initial?.isFile() === true)
+            }),
+          ),
+          (file) => closeStagedFile(file, temporary, moved, dir),
+        )
+        yield* Stream.runForEach(chunks, (bytes) =>
+          bytes.length === 0 ? Effect.void : Effect.uninterruptible(attempt(temporary, () => writeAll(handle, bytes))),
+        )
+        yield* Effect.uninterruptible(
+          attempt(value, async () => {
+            const existing = await fs.lstat(destination).catch(() => undefined)
+            // Permission bits only: a replaced file's setuid, setgid and sticky bits are never carried over.
+            if (existing?.isFile() && process.platform !== "win32") await handle.chmod(existing.mode & 0o777)
+            const staged = await handle.stat({ bigint: true })
+            await handle.close()
+            if (dir && entry) {
+              await verifyEntry(dir, { ...entry, canonical: temporary, file: staged })
+              await verifyEntry(dir, entry)
+              await renameEntry(dir, temporary, destination)
+            } else await fs.rename(temporary, destination)
+            moved = true
+            if (entry && target) recordEntry(target, entry, staged)
+          }),
+        )
+      }),
+    )
+  })
 
 export const makeLocalDriver = (spawner: ChildProcessSpawner["Service"]): Driver => ({
   spawner,
@@ -244,7 +258,7 @@ export const closeStagedFile = (
   file: Pick<fs.FileHandle, "close">,
   temporary: string,
   moved: boolean,
-  dir?: fs.FileHandle,
+  dir?: DirectoryHandle,
 ) =>
   Effect.tryPromise(() => file.close()).pipe(
     Effect.ignore,

@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, PlatformError, PubSub, Stream } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import fs from "fs/promises"
@@ -10,6 +10,7 @@ import { ConfigInstructionPlugin } from "@opencode/core/config/plugin/instructio
 import { Environment } from "@opencode/core/environment/index"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
+import { Instructions } from "@opencode/core/instructions/index"
 import { SessionInstructions } from "@opencode/core/session/instructions"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -214,6 +215,72 @@ describe("InstructionDiscovery", () => {
 })
 
 describe("ConfigInstructionPlugin.Plugin", () => {
+  it.live("retains watches for rejected project instructions inside the workspace", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const directory = path.join(tmp.path, "repo")
+        const policy = path.join(directory, "policy.md")
+        const outside = path.join(tmp.path, "private.md")
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(directory)
+            await fs.writeFile(policy, "x".repeat(SessionInstructions.MAX_BYTES + 1))
+            await fs.writeFile(outside, "private marker")
+            await fs.symlink(outside, path.join(directory, "alias.md"))
+          })
+          const project = configured(["policy.md", "alias.md"])
+          Config.markProject(project)
+          yield* (yield* Config.Test).setEntries([project])
+          const discovery = yield* start()
+          const initial = yield* readInitial(yield* discovery.load())
+          expect(initial.text).toBe("")
+          const subscriptions = yield* (yield* Watcher.Test).subscriptions()
+          expect(subscriptions).not.toContainEqual({ path: outside, type: "file" })
+          expect(subscriptions).toContainEqual({ path: policy, type: "file" })
+          yield* Effect.promise(() => fs.writeFile(policy, "updated policy"))
+          yield* emitAndWait({ type: "update", path: policy })
+          const update = yield* readUpdate(yield* discovery.load(), initial)
+          expect(update.text).toContain("updated policy")
+          expect(update.text).not.toContain("private marker")
+        }).pipe(
+          Effect.provide(
+            instructionLayer({
+              home: tmp.path,
+              global: false,
+              locationServiceLayer: Layer.succeed(
+                Location.Service,
+                location({ directory: AbsolutePath.make(directory) }),
+              ),
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+
+  it.live("distinguishes transient project instruction errors from missing or denied files", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const target = path.join(tmp.path, "AGENTS.md")
+          const read = SessionInstructions.readProjectFile(tmp.path, target)
+          expect(yield* read).toBeUndefined()
+          yield* Effect.promise(() => fs.writeFile(target, "project instructions"))
+          const open = spyOn(fs, "open")
+          try {
+            open.mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EACCES" }))
+            expect(yield* read).toBeUndefined()
+            open.mockRejectedValueOnce(Object.assign(new Error("unavailable"), { code: "EIO" }))
+            expect(yield* read).toBe(Instructions.unavailable)
+          } finally {
+            open.mockRestore()
+          }
+          expect(yield* read).toMatchObject({ content: "project instructions" })
+        }),
+      ),
+    ),
+  )
+
   it.live("keeps configured project instructions and discovered links inside the workspace", () =>
     tmpdirScoped().pipe(
       Effect.flatMap((tmp) => {

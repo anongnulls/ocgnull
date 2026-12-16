@@ -41,7 +41,7 @@ it.live("starts only approved project definitions and keeps trusted server names
       const workspace = path.join(tmp.path, "repo")
       const config = path.join(tmp.path, "profile")
       const source = "ocgnull.json"
-      const file = path.join(workspace, "note.fixture")
+      const linked = path.join(tmp.path, "link")
       const formatter = { command: ["fixture", "$FILE"], extensions: [".fixture"] }
       const server = { type: "local", command: ["worker"] }
       const trusted = { type: "local", command: ["trusted"] }
@@ -52,13 +52,15 @@ it.live("starts only approved project definitions and keeps trusted server names
       ]
       yield* Effect.promise(async () => {
         await fs.mkdir(workspace)
+        await fs.symlink(workspace, linked, "dir")
         await fs.mkdir(config)
         await fs.mkdir(path.join(workspace, ".ocgnull"))
         await fs.writeFile(path.join(config, source), JSON.stringify({ mcp: { servers: { shared: trusted } } }))
       })
 
-      const check = (permissions: unknown, changed = false, nested = false) =>
+      const check = (permissions: unknown, changed = false, nested = false, directory = workspace, name = "fixture") =>
         Effect.gen(function* () {
+          const file = path.join(directory, "note.fixture")
           const starts: ChildProcess.Command[] = []
           const servers = new Map<string, unknown>()
           const stamp = changed ? { environment: { MODE: "other" } } : {}
@@ -66,7 +68,7 @@ it.live("starts only approved project definitions and keeps trusted server names
           yield* Effect.promise(async () => {
             await fs.writeFile(path.join(config, "project-approvals.json"), JSON.stringify(permissions))
             const data = JSON.stringify({
-              formatter: { fixture: { ...formatter, ...(changed && { command: ["other", "$FILE"] }) } },
+              formatter: { [name]: { ...formatter, ...(changed && { command: ["other", "$FILE"] }) } },
               mcp: { servers: { shared: server, project: definition } },
             })
             await fs.writeFile(path.join(workspace, source), nested ? "{}" : data)
@@ -86,7 +88,7 @@ it.live("starts only approved project definitions and keeps trusted server names
             [
               Config.node.replace(Config.configured({ system: false })),
               Location.node.replace(
-                Layer.succeed(Location.Service, location({ directory: AbsolutePath.make(workspace) })),
+                Layer.succeed(Location.Service, location({ directory: AbsolutePath.make(directory) })),
               ),
               Global.node.replace(Global.layerWith({ config, tmp: path.join(tmp.path, "tmp") })),
               Credential.node.replace(emptyCredentialNode),
@@ -125,7 +127,7 @@ it.live("starts only approved project definitions and keeps trusted server names
             })
             const outside = path.join(tmp.path, "outside.fixture")
             yield* Effect.promise(() => fs.writeFile(outside, "private marker"))
-            const alias = path.join(workspace, "alias.fixture")
+            const alias = path.join(directory, "alias.fixture")
             yield* Effect.promise(async () => {
               await fs.rm(alias, { force: true })
               await fs.symlink(outside, alias)
@@ -171,9 +173,81 @@ it.live("starts only approved project definitions and keeps trusted server names
       expect(yield* check(approved, true)).toEqual(skipped)
       expect(yield* check(approved, false, true)).toEqual(skipped)
       expect(yield* check(approved.map((item) => ({ ...item, workspace: tmp.path })))).toEqual(skipped)
+      const settings = (formatter: unknown) =>
+        Effect.promise(() =>
+          fs.writeFile(path.join(config, source), JSON.stringify({ formatter, mcp: { servers: { shared: trusted } } })),
+        )
+      const prettier = [{ ...approved[0], name: "prettier" }]
+      yield* settings(true)
+      const builtin = yield* check(prettier, false, false, workspace, "prettier")
+      expect(builtin.starts).toHaveLength(1)
+      expect(builtin.formatted).toBe(true)
+      yield* settings({ prettier: { disabled: true } })
+      expect(yield* check(prettier, false, false, workspace, "prettier")).toEqual(skipped)
+      yield* settings(undefined)
+      const fromLink = yield* check(approved, false, false, linked)
+      expect(fromLink.project).toMatchObject(server)
+      expect(fromLink.formatted).toBe(true)
+      expect(
+        yield* check(
+          approved.map((item) => ({ ...item, workspace: linked })),
+          false,
+          false,
+          linked,
+        ),
+      ).toEqual(skipped)
     }),
   ),
 )
+
+for (const mode of ["unchanged", "changed", "replaced", "success", "noop", "bom"] as const) {
+  it.live(`commits formatter output only for the original snapshot (${mode})`, () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const environment = yield* Environment.Service
+        const absolute = AbsolutePath.make(path.join(tmp.path, "sample.txt"))
+        const real = path.join(tmp.path, "real.txt")
+        yield* Effect.promise(async () => {
+          await fs.writeFile(real, mode === "bom" ? "\uFEFFone" : "one")
+          await fs.symlink(real, absolute)
+        })
+        const original = yield* Effect.promise(() => fs.stat(real))
+        const { files } = yield* bindLocalPath(environment.files, absolute)
+        const target = { absolute, resource: "sample.txt", environment: { ...environment, files } }
+        const run: AppProcess.Interface["run"] = (cmd) =>
+          Effect.promise(async () => {
+            if (cmd._tag !== "StandardCommand" || !cmd.options.cwd) throw new Error("expected a staged command")
+            if (mode === "replaced") await fs.rename(real, real + ".old")
+            if (mode === "replaced" || mode === "changed" || mode === "unchanged") await fs.writeFile(real, "two")
+            if (mode !== "unchanged" && mode !== "noop")
+              await fs.writeFile(path.join(cmd.options.cwd, "input.txt"), "formatted")
+            return {
+              command: "",
+              exitCode: 0,
+              stdout: Buffer.alloc(0),
+              stderr: Buffer.alloc(0),
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            }
+          })
+        const result = yield* formatProject({ run }, target, tmp.path, ["fixture", "$FILE"]).pipe(Effect.result)
+        expect(yield* Effect.promise(() => fs.readlink(absolute))).toBe(real)
+        if (mode === "success" || mode === "noop" || mode === "bom") {
+          expect(result).toMatchObject({ _tag: "Success", success: true })
+          const expected = { success: "formatted", noop: "one", bom: "\uFEFFformatted" }
+          expect(Buffer.from((yield* files.read(absolute)).bytes).toString()).toBe(expected[mode])
+          const committed = yield* Effect.promise(() => fs.stat(real))
+          expect(original.ino === committed.ino).toBe(mode === "noop")
+        } else {
+          expect(result._tag).toBe("Failure")
+          expect(yield* Effect.promise(() => fs.readFile(real, "utf8"))).toBe("two")
+        }
+        const names = yield* Effect.promise(() => fs.readdir(tmp.path))
+        expect(names).toHaveLength(mode === "replaced" ? 3 : 2)
+      }).pipe(Effect.provide(hostEnvironmentLayer)),
+    ),
+  )
+}
 
 if (process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1") {
   it.live("edits only the staged copy without inheriting ambient environment", () =>
@@ -183,7 +257,8 @@ if (process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1") {
         const processes = yield* AppProcess.Service
         const absolute = AbsolutePath.make(path.join(tmp.path, "sample.txt"))
         yield* Effect.promise(() => fs.writeFile(absolute, "before"))
-        const target = { absolute, resource: "sample.txt", environment }
+        const { files } = yield* bindLocalPath(environment.files, absolute)
+        const target = { absolute, resource: "sample.txt", environment: { ...environment, files } }
         const result = yield* formatProject(processes, target, tmp.path, [
           "/bin/sh",
           "-c",

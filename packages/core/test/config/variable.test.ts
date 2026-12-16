@@ -13,6 +13,32 @@ const runSubstitute = (input: Parameters<typeof ConfigVariable.substitute>[0]) =
   )
 
 describe("ConfigVariable file containment", () => {
+  test("tracks empty project references without tracking rejected paths", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "variable-"))
+    try {
+      const workspace = path.join(tmp, "workspace")
+      fs.mkdirSync(workspace)
+      const prompt = path.join(workspace, "prompt.txt")
+      fs.writeFileSync(prompt, "")
+      fs.writeFileSync(path.join(tmp, "external.txt"), "outside")
+      const references = new Set<string>()
+      const substitute = () =>
+        runSubstitute({
+          type: "path",
+          path: path.join(workspace, "ocgnull.json"),
+          workspace,
+          text: "prefix {file:prompt.txt}{file:../external.txt}{file:missing.txt}",
+          references,
+        })
+      expect(await substitute()).toBe("prefix ")
+      expect([...references]).toEqual([prompt])
+      fs.writeFileSync(prompt, "updated")
+      expect(await substitute()).toBe("prefix updated")
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   test("blocks symlinks escaping configDir and OCGNULL_HOME while allowing contained symlinks", async () => {
     const prevAllow = process.env.OCGNULL_ALLOW_AMBIENT_AUTH
     const prevHome = process.env.OCGNULL_HOME

@@ -153,12 +153,15 @@ export const Plugin = define({
           const items =
             fromProject && !path.isAbsolute(source) ? yield* fs.globUp(source, start, stop) : yield* match(source)
           for (const item of items.toSorted()) {
-            const resolved = yield* fs.resolve(item)
-            if (watched.has(resolved)) continue
+            // Watch contained files even if their current contents exceed the size limit.
+            // A project watch requires positive containment, without a lexical fallback.
+            const resolved = fromProject
+              ? yield* fs.realPath(item).pipe(Effect.catchIf(isMissingOrDenied, () => Effect.undefined))
+              : yield* fs.resolve(item)
+            if (!resolved || (fromProject && !containsDirectory(stop, resolved)) || watched.has(resolved)) continue
             const found = fromProject
               ? yield* SessionInstructions.readProjectFile(stop, item)
               : yield* readHost(resolved)
-            if (fromProject && !found) continue
             watched.add(resolved)
             if (found === Instructions.unavailable) {
               unavailable = true

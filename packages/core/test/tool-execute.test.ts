@@ -350,6 +350,21 @@ describe("Bun", () => {
     expect(without.output.output).toContain('Cannot import "bun"')
   })
 
+  test("Bun.write can recreate a file through a BunFile that just deleted it", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "notes.txt")
+    await Bun.write(file, "old")
+    expect(
+      await run(
+        tmp.path,
+        `const notes = Bun.file("notes.txt")
+        await notes.delete()
+        return [await notes.exists(), await Bun.write(notes, "new"), await notes.text()]`,
+      ),
+    ).toEqual([false, 3, "new"])
+    expect(await fs.readFile(file, "utf8")).toBe("new")
+  })
+
   test("Bun.file reads a file, a slice of it, and fails on a missing one with a Node-shaped error", async () => {
     await using tmp = await tmpdir()
     await Bun.write(path.join(tmp.path, "notes.txt"), "hello world")

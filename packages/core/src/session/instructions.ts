@@ -81,7 +81,13 @@ export const readFile = (
 export const readProjectFile = (workspace: string, target: string, displayPath = target) =>
   Effect.tryPromise(() => readWorkspaceFile(workspace, target, MAX_BYTES)).pipe(
     Effect.map((content) => new InstructionDiscovery.File({ path: displayPath, content })),
-    Effect.orElseSucceed(() => undefined),
+    Effect.orElseSucceed(({ cause }) => {
+      // Workspace policy rejections have no OS code. Only unexpected I/O
+      // errors should preserve the last successfully loaded instruction set.
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code
+      if (!code || isAccessDenied(cause) || ["ENOENT", "EISDIR", "ENOTDIR", "ELOOP"].includes(code)) return undefined
+      return Instructions.unavailable
+    }),
   )
 
 /** Reads candidate paths in priority order; returns the first found file, `unavailable`, or `undefined`. */

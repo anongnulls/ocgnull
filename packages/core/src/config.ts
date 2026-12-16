@@ -31,7 +31,7 @@ import { restrictProjectProviders } from "./config/project-provider.js"
 import { readWorkspaceFile } from "./environment/secure-path.js"
 import { ConfigHost } from "#config-host"
 
-export { isProject, markProject } from "./config/project-trust.js"
+export { isProject, markProject, projectWorkspace } from "./config/project-trust.js"
 
 const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
@@ -200,11 +200,11 @@ export const layer = (options?: Options) =>
         })
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>, project = false) {
+      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>, project?: string) {
         const text = project
-          ? yield* Effect.tryPromise(() => readWorkspaceFile(location.directory, filepath)).pipe(
-              Effect.orElseSucceed(() => undefined),
-            )
+          ? yield* Effect.tryPromise(() =>
+              readWorkspaceFile(project, path.relative(location.directory, filepath)),
+            ).pipe(Effect.orElseSucceed(() => undefined))
           : yield* fs.readFileStringSafe(filepath)
         if (text === undefined) return
         references.add(filepath)
@@ -340,7 +340,7 @@ export const layer = (options?: Options) =>
       const loadDirectory = Effect.fnUntraced(function* (
         directory: AbsolutePath,
         references: Set<string>,
-        project = false,
+        project?: string,
       ) {
         return [
           ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
@@ -352,7 +352,16 @@ export const layer = (options?: Options) =>
 
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
         const references = new Set<string>()
-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references, true)).pipe(
+        // Read launch definitions through the same workspace identity used for approval,
+        // even when a workspace alias changes during discovery.
+        const workspace =
+          location.workspaceID === undefined
+            ? yield* fs.realPath(location.directory).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined
+        const projectRoot = workspace ?? location.directory
+        const direct = yield* Effect.forEach(sources.direct, (filepath) =>
+          loadFile(filepath, references, projectRoot),
+        ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
         )
@@ -413,7 +422,7 @@ export const layer = (options?: Options) =>
           : []
         const projectSupplementary = yield* Effect.forEach(
           sources.project.filter((root) => root.present),
-          (root) => loadDirectory(root.path, references, true),
+          (root) => loadDirectory(root.path, references, projectRoot),
         ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.flat()),
@@ -439,10 +448,6 @@ export const layer = (options?: Options) =>
             ),
           ),
         )
-        const workspace =
-          location.workspaceID === undefined
-            ? yield* fs.realPath(location.directory).pipe(Effect.orElseSucceed(() => undefined))
-            : undefined
         const profile = sources.global
         const approvalFile = profile && path.join(profile, "project-approvals.json")
         if (approvalFile) references.add(approvalFile)
@@ -455,8 +460,8 @@ export const layer = (options?: Options) =>
             : undefined,
         )
         const projectEntry = (entry: Entry) => {
-          const restricted = restrictLaunches(restrictProjectProviders(entry), workspace, approved)
-          markProject(restricted)
+          const restricted = restrictLaunches(restrictProjectProviders(entry), workspace, approved, location.directory)
+          markProject(restricted, workspace)
           return restricted
         }
         const below = [

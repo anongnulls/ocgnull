@@ -240,6 +240,29 @@ describe("PatchTool", () => {
     }),
   )
 
+  for (const action of ["Delete", "Move"]) {
+    it.live(`recreates a path vacated by an earlier ${action} hunk`, () =>
+      withTempTool((directory, registry) =>
+        Effect.gen(function* () {
+          const file = path.join(directory, "a.txt")
+          yield* Effect.promise(() => fs.writeFile(file, "old\n"))
+          const first =
+            action === "Delete"
+              ? "*** Delete File: a.txt"
+              : "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+moved"
+          const result = yield* executeTool(
+            registry,
+            call(`*** Begin Patch\n${first}\n*** Add File: a.txt\n+new\n*** End Patch`),
+          )
+          expect(result).toMatchObject({ status: "completed" })
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("new\n")
+          if (action === "Move")
+            expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "b.txt"), "utf8"))).toBe("moved\n")
+        }),
+      ),
+    )
+  }
+
   it.live("replaces a file with a directory containing an added file", () =>
     withTempTool((directory, registry) =>
       Effect.gen(function* () {

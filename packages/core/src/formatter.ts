@@ -6,6 +6,7 @@ import path from "path"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
+import type { Failed } from "./environment/files.js"
 import { localBinding } from "./environment/local.js"
 import { acceptFormatterReplacement } from "./environment/secure-path.js"
 import type { FileAccess } from "./file-access.js"
@@ -24,7 +25,7 @@ export type Editor = {
 }
 
 export interface Interface extends State.Transformable<Editor> {
-  readonly file: (target: FileAccess.Target) => Effect.Effect<boolean>
+  readonly file: (target: FileAccess.Target) => Effect.Effect<boolean, Failed>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/Formatter") {}
@@ -69,15 +70,16 @@ const layer = Layer.effect(
       for (const formatter of matching) {
         const enabled = yield* command(formatter)
         if (enabled === false) continue
-        if (formatter.projectTmp !== undefined) {
+        if (formatter.project) {
           if (
             !local ||
             local.requested !== target.absolute ||
             !FSUtil.contains(location.directory, target.absolute) ||
-            !FSUtil.contains(location.directory, filepath)
+            !FSUtil.contains(formatter.project.workspace, filepath)
           )
             continue
-          if (yield* formatProject(processes, target, formatter.projectTmp, enabled, formatter.environment)) return true
+          if (yield* formatProject(processes, target, formatter.project.tmp, enabled, formatter.environment))
+            return true
           continue
         }
         const cmd = enabled.map((argument) => argument.replace("$FILE", filepath))

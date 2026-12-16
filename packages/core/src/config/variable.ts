@@ -108,10 +108,12 @@ const substituteFiles = Effect.fnUntraced(function* (input: SubstituteInput, tex
     const workspace = input.workspace
     if (workspace) {
       const content = yield* Effect.tryPromise(() => readWorkspaceFile(workspace, resolvedPath)).pipe(
-        Effect.orElseSucceed(() => ""),
+        Effect.orElseSucceed(() => undefined),
       )
-      if (content) input.references?.add(resolvedPath)
-      out += JSON.stringify(content.trim()).slice(1, -1)
+      if (content !== undefined) {
+        input.references?.add(resolvedPath)
+        out += JSON.stringify(content.trim()).slice(1, -1)
+      }
       cursor = index + token.length
       continue
     }

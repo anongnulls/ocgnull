@@ -7,7 +7,7 @@ import { AppProcess } from "@opencode/util/process"
 import { which } from "../util/which.js"
 
 export interface Info {
-  readonly projectTmp?: string
+  readonly project?: { readonly tmp: string; readonly workspace: string }
   readonly name: string
   readonly environment?: Record<string, string>
   readonly extensions: readonly string[]

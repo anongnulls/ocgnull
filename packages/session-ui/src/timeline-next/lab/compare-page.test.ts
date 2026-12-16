@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { comparePage } from "./compare-page"
+import { comparePage, compareParentOrigin } from "./compare-page"
 
 const configured = "http://127.0.0.1:6100/lab/"
 
@@ -25,4 +25,17 @@ test("invalid or active schemes are rejected even in configuration", () => {
   for (const address of ["", "invalid", "javascript:void(0)", "data:text/plain,test", "file:///test"]) {
     expect(comparePage(address, address)).toBeUndefined()
   }
+})
+
+test("renderer handshakes use the local parent or the configured peer without a referrer", () => {
+  const local = "http://127.0.0.1:6200"
+  const remote = {
+    get origin(): string {
+      throw new DOMException("Cross-origin parent", "SecurityError")
+    },
+  }
+  expect(compareParentOrigin(configured, local, { origin: local })).toBe(local)
+  expect(compareParentOrigin(configured, local, remote)).toBe("http://127.0.0.1:6100")
+  expect(compareParentOrigin(undefined, local, remote)).toBe(local)
+  expect(compareParentOrigin("javascript:void(0)", local, remote)).toBe(local)
 })

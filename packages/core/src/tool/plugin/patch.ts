@@ -103,9 +103,10 @@ export const Plugin = {
               const resolveTarget = Effect.fnUntraced(function* (value: string) {
                 const target = yield* access.resolve({ path: value, kind: "file" })
                 // Repeated hunks must share the same approved file identity, including a file
-                // created by an earlier hunk of this patch.
+                // created or removed by an earlier hunk of this patch. A successful
+                // removal transitions its original binding to exclusive creation.
                 const previous = updates.get(FileAccess.key(target))
-                if (previous && previous.content !== null) return previous.target
+                if (previous) return previous.target
                 if (!target.externalDirectory) return target
                 yield* access.authorizeExternal([target], context, {
                   filepath: target.absolute,
@@ -272,7 +273,9 @@ export const Plugin = {
                     )
                     formatted.set(
                       FileAccess.key(target),
-                      (yield* formatter.file(target))
+                      (yield* formatter
+                        .file(target)
+                        .pipe(Effect.mapError((error) => fail(`Failed to format ${target.resource}`, error))))
                         ? yield* FileMutation.syncTextBom(target.environment.files, target.absolute, current.bom).pipe(
                             Effect.mapError((error) => fail(`Failed to sync ${target.absolute}`, error)),
                           )

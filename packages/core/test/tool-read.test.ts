@@ -880,6 +880,19 @@ describe("ReadTool", () => {
     }),
   )
 
+  live.live("recovers a matching filename when the requested path is a dangling symlink", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        yield* Effect.promise(async () => {
+          await fs.symlink("missing.txt", path.join(tmp.path, "report final.txt"))
+          await fs.writeFile(path.join(tmp.path, "report\u202ffinal.txt"), "fixture")
+        })
+        expect(yield* readReal(tmp.path, "report final.txt")).toMatchObject({ status: "completed" })
+      }),
+    ),
+  )
+
   live.live("suggests close names from the same folder", () =>
     withTempDir((tmp) =>
       Effect.gen(function* () {

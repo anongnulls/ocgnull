@@ -29,7 +29,7 @@ export type MediaRequest = BaseRequest<{
 }>
 
 /** What every HTTP exchange of one generation shares. */
-type Exchange = Pick<MediaRequest, "http">
+type Exchange = Pick<MediaRequest, "http"> & { readonly submitOrigin?: string }
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -301,12 +301,17 @@ const makeTransport = <Request extends MediaRequest>(
   const authorize = Auth.toEffect(input.auth)
   // The base URL is read when a request is sent, so settings errors and the environment surface then.
   const endpoint = Endpoint.resolve(input.endpoint)
-  const baseURL = (path: string) =>
-    endpoint.pipe(
-      Effect.flatMap(({ baseURL = "" }) =>
-        Endpoint.parse(/^https?:\/\//.test(path) ? path : `${Endpoint.trimBaseUrl(baseURL)}${path}`, baseURL),
-      ),
-    )
+  const baseURL = Effect.fnUntraced(function* (path: string, submitOrigin?: string) {
+    const resolved = yield* endpoint
+    // Attached jobs have no request body to re-render a dynamic endpoint. Only a
+    // configured base or a fixed absolute submit URL can establish their origin.
+    const base =
+      resolved.baseURL ??
+      submitOrigin ??
+      (yield* Endpoint.parse(typeof resolved.path === "string" ? resolved.path : "")).origin
+    const url = /^https?:\/\//i.test(path) ? path : `${Endpoint.trimBaseUrl(base)}${path}`
+    return yield* Endpoint.parse(url, submitOrigin ?? base)
+  })
   const send = Effect.fn("MediaRoute.send")(function* (
     call: {
       readonly method: AuthInput["method"]
@@ -358,7 +363,6 @@ const makeTransport = <Request extends MediaRequest>(
         request,
       ).http
       const timeout = http?.timeout
-      const exchange = { http: { ...http, fetch: request.http?.fetch } }
       const native = mergeNativeOptions(request.model.options?.native, request.native)
       const headers = Headers.fromInput(http?.headers)
       const prepared =
@@ -394,6 +398,7 @@ const makeTransport = <Request extends MediaRequest>(
         request.http?.fetch,
         execute,
       )
+      const exchange = { http: { ...http, fetch: request.http?.fetch }, submitOrigin: url.origin }
       return { response: sent.response, context: { request: resolved, body }, exchange }
     }),
     /**
@@ -401,7 +406,7 @@ const makeTransport = <Request extends MediaRequest>(
      * on another origin than the route's base URL gets undefined, so credentials never leave the provider's host.
      */
     headers: (url: string, exchange: Exchange) =>
-      baseURL("").pipe(
+      baseURL("", exchange.submitOrigin).pipe(
         Effect.flatMap((base) =>
           URL.canParse(url) && new URL(url).origin === base.origin
             ? authorize({
@@ -417,7 +422,7 @@ const makeTransport = <Request extends MediaRequest>(
     /** Bodiless follow-up call (status, result, cancel) with the same auth and headers as `submit`. */
     call: (method: AuthInput["method"], path: string, exchange: Exchange, execute: Execute) =>
       // An absolute job URL must stay on the same origin as the original request.
-      baseURL(path).pipe(
+      baseURL(path, exchange.submitOrigin).pipe(
         Effect.flatMap((base) => {
           const url = withQuery(base, exchange.http?.query)
           for (const [key, value] of Object.entries(input.endpoint.query ?? {})) url.searchParams.set(key, value)

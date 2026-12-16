@@ -1,7 +1,12 @@
+import { ChildProcess, ChildProcessSpawner } from "effect/process"
+import { ExitCode, makeHandle, ProcessId } from "effect/process/ChildProcessSpawner"
+import { Workspace } from "@opencode/schema/workspace"
+import { AbsolutePath, RelativePath } from "@opencode/core/schema"
+import { ToolSearch } from "@opencode/core/tool/search"
 import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Sink, Stream } from "effect"
 import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -54,7 +59,7 @@ const tools = makeLocationNode({
 })
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Tool.node, tools, Location.node]), [
+  AppNodeBuilder.build(LayerNode.group([Tool.node, tools, Location.node, Permission.node, Ripgrep.node]), [
     Config.node.replace(Config.testLayer()),
     Location.node.replace(tempLocationLayer),
     Permission.node.replace(
@@ -119,3 +124,83 @@ for (const name of ["explore", "build"]) {
     }),
   )
 }
+
+const explore = {
+  ...toolIdentity,
+  agent: Agent.ID.make("explore"),
+  id: Tool.CallID.make("search"),
+  sessionID: Session.ID.make("ses_search"),
+}
+
+it.live("Explore searches in the connected workspace and checks read permission before limiting results", () =>
+  Effect.gen(function* () {
+    const commands: ChildProcess.Command[] = []
+    const remote = Environment.workspace(Workspace.ID.make("wrk_explore"), {
+      options: { rg: Effect.succeed("/workspace/bin/rg") },
+      spawner: ChildProcessSpawner.make((command) =>
+        Effect.sync(() => {
+          commands.push(command)
+          const paths = commands.length === 3 ? ["notes.txt"] : [".env", "private/hidden.txt", "notes.txt"]
+          const rows =
+            commands.length === 1
+              ? paths
+              : paths.map((name) =>
+                  JSON.stringify({
+                    type: "match",
+                    data: {
+                      path: { text: name },
+                      lines: { text: "needle\n" },
+                      line_number: 1,
+                      absolute_offset: 0,
+                      submatches: [],
+                    },
+                  }),
+                )
+          return makeHandle({
+            pid: ProcessId(1),
+            exitCode: Effect.succeed(ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            stdin: Sink.drain,
+            stdout: Stream.make(Buffer.from(rows.join("\n") + "\n")),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            unref: Effect.succeed(Effect.void),
+          })
+        }),
+      ),
+    })
+    const cwd = "/workspace"
+    const target = { absolute: AbsolutePath.make(cwd), environment: remote, resource: "." }
+    const permission = yield* Permission.Service
+    const scope = ToolSearch.scope(target, explore, permission)
+    const input = { ...scope, environment: remote, cwd, limit: 1 }
+    const rg = yield* Ripgrep.Service
+    expect((yield* rg.glob({ ...input, pattern: "**/*" })).map((entry) => entry.path)).toEqual([
+      RelativePath.make("notes.txt"),
+    ])
+    expect((yield* rg.grep({ ...input, pattern: "needle" })).map((match) => match.entry.path)).toEqual([
+      RelativePath.make("notes.txt"),
+    ])
+    const file = { ...target, absolute: AbsolutePath.make(cwd + "/notes.txt"), resource: "notes.txt" }
+    const single = yield* rg.grep({
+      ...input,
+      ...ToolSearch.scope(file, explore, permission, true),
+      file: "notes.txt",
+      pattern: "needle",
+    })
+    expect(single[0]?.entry.path).toBe(RelativePath.make("notes.txt"))
+    expect(commands).toHaveLength(3)
+    for (const command of commands) {
+      if (!ChildProcess.isStandardCommand(command)) throw new Error("unexpected pipeline")
+      expect(command.command).toBe("/workspace/bin/rg")
+      expect(command.options).toMatchObject({ cwd, env: {}, extendEnv: false, stdin: "ignore" })
+      expect(command.args).toContain("--no-config")
+      expect(command.args).not.toContain("--follow")
+    }
+    const last = commands[2]
+    expect(ChildProcess.isStandardCommand(last) && last.args.at(-1)).toBe("notes.txt")
+  }),
+)

@@ -2,11 +2,13 @@ export * as Ripgrep from "./ripgrep.js"
 
 import { Context, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { ChildProcess } from "effect/process"
+import { Workspace } from "@opencode/schema/workspace"
 import { Entry, Match } from "@opencode/schema/filesystem"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { collectStream, waitForAbort } from "@opencode/util/process"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import type { FileAccess } from "./file-access.js"
+import { windowsGlob, windowsGrep, PatternError } from "./ripgrep/windows.js"
 import { restrictedSearch } from "./ripgrep/restricted.js"
 import type { Environment } from "./environment/index.js"
 import { NonNegativeInt, PositiveInt, RelativePath } from "./schema.js"
@@ -139,6 +141,13 @@ const normalizePath = (value: string) =>
     .replace(/^[\\/]+/u, "")
     .replaceAll("\\", "/")
 
+const workspace = Schema.is(Workspace.ID)
+
+// Workspace providers own the sandbox. Never send a host binary to them or
+// treat an arbitrary paired machine as an isolated workspace.
+const sandboxedWorkspace = (target: FileAccess.Target | undefined) =>
+  target !== undefined && !target.environment.local && workspace(target.environment.id)
+
 const isInvalidPattern = (stderr: string) =>
   stderr.includes("regex parse error") || stderr.includes("error parsing regex")
 
@@ -169,11 +178,19 @@ const layer = Layer.effect(
               : yield* input.environment.rg.pipe(
                   Effect.mapError((cause) => failure(`Unable to resolve ripgrep on ${input.environment.id}`, cause)),
                 )
-          const handle = input.restricted
-            ? yield* restrictedSearch(input.restricted, command, input.args, input.file !== undefined)
-            : yield* input.environment.spawner.spawn(
-                ChildProcess.make(command, input.args, { cwd: input.cwd, extendEnv: true, stdin: "ignore" }),
-              )
+          const remote = sandboxedWorkspace(input.restricted)
+          if (input.restricted && input.restricted.environment !== input.environment)
+            return yield* failure("Search target does not belong to this environment.")
+          const handle =
+            input.restricted && !remote
+              ? yield* restrictedSearch(input.restricted, command, input.args, input.file !== undefined)
+              : yield* input.environment.spawner.spawn(
+                  ChildProcess.make(command, input.args, {
+                    cwd: input.cwd,
+                    ...(remote ? { env: {}, extendEnv: false } : { extendEnv: true }),
+                    stdin: "ignore",
+                  }),
+                )
           const stderrFiber = yield* collectStream(handle.stderr, ERROR_BYTES).pipe(
             Effect.map((output) => output.buffer.toString("utf8")),
             Effect.forkScoped,
@@ -224,8 +241,12 @@ const layer = Layer.effect(
     }
 
     return Service.of({
-      glob: (input) =>
-        run<string>({
+      glob: (input) => {
+        if (input.restricted?.environment.local && process.platform === "win32")
+          return windowsGlob(input, input.restricted).pipe(
+            Effect.mapError((cause) => failure("Unable to search the approved directory.", cause)),
+          )
+        return run<string>({
           restricted: input.restricted,
           includeResult: input.readable,
           environment: input.environment,
@@ -234,6 +255,7 @@ const layer = Layer.effect(
           signal: input.signal,
           args: [
             "--no-config",
+            ...(sandboxedWorkspace(input.restricted) ? ["--no-ignore-parent", "--no-ignore-global"] : []),
             "--files",
             ...(input.hidden ? ["--hidden"] : []),
             ...(input.follow && !input.restricted ? ["--follow"] : []),
@@ -254,7 +276,8 @@ const layer = Layer.effect(
             ),
           ),
           Effect.catchTag("Ripgrep.InvalidPatternError", (cause) => Effect.fail(failure(cause.message, cause))),
-        ),
+        )
+      },
       find: (input) =>
         run<Entry>({
           environment: input.environment,
@@ -282,11 +305,20 @@ const layer = Layer.effect(
           },
           onItem: input.onEntry,
         }).pipe(Effect.catchTag("Ripgrep.InvalidPatternError", (cause) => Effect.fail(failure(cause.message, cause)))),
-      grep: (input) =>
-        run({
+      grep: (input) => {
+        if (input.restricted?.environment.local && process.platform === "win32")
+          return windowsGrep(input, input.restricted, preview, MAX_SUBMATCHES).pipe(
+            Effect.mapError((cause) =>
+              cause instanceof PatternError
+                ? new InvalidPatternError({ pattern: input.pattern, message: cause.message })
+                : failure("Unable to search the approved files.", cause),
+            ),
+          )
+        return run({
           ...input,
           args: [
             "--no-config",
+            ...(sandboxedWorkspace(input.restricted) ? ["--no-ignore-parent", "--no-ignore-global"] : []),
             "--json",
             "--hidden",
             "--no-messages",
@@ -296,7 +328,7 @@ const layer = Layer.effect(
             "--glob=!**/.git/**",
             "--",
             input.pattern,
-            input.restricted && input.file ? "-" : (input.file ?? "."),
+            input.restricted?.environment.local && input.file ? "-" : (input.file ?? "."),
           ],
           parse: (line) =>
             decodeJsonRecord(line).pipe(
@@ -344,7 +376,8 @@ const layer = Layer.effect(
               }),
             ),
           ),
-        ),
+        )
+      },
     })
   }),
 )

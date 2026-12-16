@@ -2,11 +2,15 @@ import { createHash } from "node:crypto"
 import path from "node:path"
 import { Document, Info, type Entry } from "@opencode/schema/config"
 
-const projects = new WeakSet<Entry>()
+const projects = new WeakMap<Entry, string | undefined>()
 
 // Provenance comes from discovery. Never accept a trust flag from the document.
-export function markProject(entry: Entry) {
-  projects.add(entry)
+export function markProject(entry: Entry, workspace?: string) {
+  projects.set(entry, workspace)
+}
+
+export function projectWorkspace(entry: Entry) {
+  return projects.get(entry)
 }
 
 export function isProject(entry: Entry) {
@@ -38,12 +42,19 @@ export function approvals(json: string | undefined) {
 
 // Match complete, independent definitions. In particular a partial project entry
 // cannot inherit a trusted command, environment, enabled state or defaults.
-export function restrictLaunches(entry: Entry, workspace: string | undefined, approved: ReadonlySet<string>): Entry {
+export function restrictLaunches(
+  entry: Entry,
+  workspace: string | undefined,
+  approved: ReadonlySet<string>,
+  directory = workspace,
+): Entry {
   if (entry.type !== "document") return entry
   const { formatter, mcp } = entry.info
   const allowed = (kind: string, name: string, definition: unknown) => {
-    if (!workspace || !entry.path || !approved.size) return false
-    const source = path.relative(workspace, entry.path)
+    if (!workspace || !directory || !entry.path || !approved.size) return false
+    // Discovery retains the opened path for watching. Approval binds the
+    // canonical workspace and the source name relative to the opened path.
+    const source = path.relative(directory, entry.path)
     if (source.startsWith("..") || path.isAbsolute(source)) return false
     return approved.has(digest({ workspace, source, kind, name, definition }))
   }

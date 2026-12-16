@@ -1,6 +1,7 @@
 import { constants as C, type BigIntStats } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
+import { openWindowsDirectory } from "./secure-path.windows.js"
 import { FSUtil } from "@opencode/util/fs-util"
 
 const missing = (cause: unknown) => (cause as NodeJS.ErrnoException)?.code === "ENOENT"
@@ -12,9 +13,13 @@ const inspect = (name: string) => fs.lstat(name, { bigint: true })
 // walks from an open directory, never following an untrusted component.
 const darwin = process.platform === "darwin"
 const noFollow = darwin ? 0x20000000 /* O_NOFOLLOW_ANY */ : C.O_NOFOLLOW
-const directoryFlags = C.O_DIRECTORY | C.O_RDONLY | noFollow
-const child = (dir: fs.FileHandle, parent: string, name: string) =>
-  path.join(darwin ? parent : `/proc/self/fd/${dir.fd}`, name)
+const directoryFlags = C.O_DIRECTORY | noFollow
+// Linux O_PATH lets us traverse a known name with search permission alone.
+// Opening the directory for enumeration still requires read permission.
+const traversalFlags = directoryFlags | (process.platform === "linux" ? 0x200000 : C.O_RDONLY)
+export type DirectoryHandle = fs.FileHandle | Awaited<ReturnType<typeof openWindowsDirectory>>
+const child = (dir: DirectoryHandle, parent: string, name: string) =>
+  "child" in dir ? dir.child(name) : path.join(darwin ? parent : `/proc/self/fd/${dir.fd}`, name)
 
 // mkdir, unlink and rename have no no-follow flag. Use the directory
 // descriptor directly for these operations on Darwin.
@@ -28,7 +33,7 @@ async function darwinAt() {
 }
 const nameOf = (value: string) => Buffer.from(path.basename(value) + "\0")
 
-async function mkdir(dir: fs.FileHandle, parent: string, name: string) {
+async function mkdir(dir: DirectoryHandle, parent: string, name: string) {
   if (!darwin) return fs.mkdir(child(dir, parent, name))
   const libc = await darwinAt()
   try {
@@ -38,7 +43,7 @@ async function mkdir(dir: fs.FileHandle, parent: string, name: string) {
   }
 }
 
-export async function renameEntry(dir: fs.FileHandle, from: string, to: string) {
+export async function renameEntry(dir: DirectoryHandle, from: string, to: string) {
   if (!darwin) return fs.rename(relativePath(dir, from), relativePath(dir, to))
   const libc = await darwinAt()
   try {
@@ -48,7 +53,7 @@ export async function renameEntry(dir: fs.FileHandle, from: string, to: string) 
   }
 }
 
-export async function unlinkEntry(dir: fs.FileHandle, value: string) {
+export async function unlinkEntry(dir: DirectoryHandle, value: string) {
   if (!darwin) return fs.unlink(relativePath(dir, value))
   const libc = await darwinAt()
   try {
@@ -87,7 +92,19 @@ export async function resolveLocalPath(requested: string): Promise<LocalPath> {
     suffix.unshift(path.basename(current))
     current = parent
   }
-  const real = await fs.realpath(current)
+  const real = await fs.realpath(current).catch((error) => {
+    if (!original?.isSymbolicLink() || !missing(error)) throw error
+    // Keep an lstat-able entry for filename recovery, never a creation
+    // capability for the missing referent.
+    return undefined
+  })
+  if (!real) {
+    const anchor = await fs.realpath(path.dirname(requested))
+    const parent = await inspect(anchor)
+    if (!parent.isDirectory()) throw changed()
+    const canonical = path.join(anchor, path.basename(requested))
+    return { requested, canonical, anchor, parent, link: { requested, canonical, anchor, parent, file: original } }
+  }
   const canonical = path.join(real, ...suffix)
   const anchor = suffix.length ? real : path.dirname(real)
   const parent = await inspect(anchor)
@@ -115,11 +132,20 @@ export async function checkedStat(target: LocalPath, follow: boolean) {
   return info
 }
 
-export async function verifyEntry(dir: fs.FileHandle, target: LocalPath) {
+export async function verifyEntry(dir: DirectoryHandle, target: LocalPath) {
   const entry = await inspect(relativePath(dir, target.canonical)).catch((error) => {
     if (!missing(error)) throw error
   })
   if (target.file ? !entry || !same(target.file, entry) : entry) throw changed()
+}
+
+/** Update the binding only after the directory mutation succeeds. A replaced
+ * link now names its own file, not its former referent. */
+export function recordEntry(target: LocalPath, entry: LocalPath, file?: BigIntStats) {
+  if (target !== entry) {
+    Object.assign(target, entry, { link: undefined, directory: entry.directory })
+  }
+  target.file = file
 }
 
 export async function changeEntry(target: LocalPath, to?: string) {
@@ -133,6 +159,7 @@ export async function changeEntry(target: LocalPath, to?: string) {
       await renameEntry(dir, entry.canonical, to)
     } else {
       await unlinkEntry(dir, entry.canonical)
+      recordEntry(target, entry)
     }
   } finally {
     await dir.close()
@@ -143,14 +170,17 @@ export function openTemporary(file: string, existing: boolean) {
   return fs.open(file, noFollow | C.O_WRONLY | C.O_CREAT | C.O_EXCL, existing ? 0o600 : 0o666)
 }
 
-async function openDirectory(value: string) {
+async function openDirectory(value: string, listing = false): Promise<DirectoryHandle> {
+  if (process.platform === "win32") return openWindowsDirectory(value)
   if (darwin) return fs.open(value, directoryFlags)
   if (process.platform !== "linux") throw new Error("Secure directory access unavailable on this platform")
-  let handle = await fs.open("/", directoryFlags)
+  const components = value.split("/").filter(Boolean)
+  const flags = (last: boolean) => (listing && last ? directoryFlags | C.O_RDONLY : traversalFlags)
+  let handle = await fs.open("/", flags(components.length === 0))
   try {
-    for (const component of value.split("/").filter(Boolean)) {
+    for (const [index, component] of components.entries()) {
       const previous = handle
-      handle = await fs.open(child(previous, "", component), directoryFlags)
+      handle = await fs.open(child(previous, "", component), flags(index === components.length - 1))
       await previous.close()
     }
     return handle
@@ -162,7 +192,7 @@ async function openDirectory(value: string) {
 
 export async function openTargetDirectory(target: LocalPath) {
   if (!target.file?.isDirectory()) return openParent(target, false)
-  const handle = await openDirectory(target.canonical)
+  const handle = await openDirectory(target.canonical, true)
   try {
     if (!same(await handle.stat({ bigint: true }), target.file)) throw changed()
     return handle
@@ -181,10 +211,11 @@ export async function openParent(target: LocalPath, create: boolean) {
     for (const component of relative.split(path.sep).filter(Boolean)) {
       const previous = dir
       const next = child(previous, parent, component)
-      dir = await fs.open(next, directoryFlags).catch(async (error) => {
+      const descend = () => (process.platform === "win32" ? openWindowsDirectory(next) : fs.open(next, traversalFlags))
+      dir = await descend().catch(async (error) => {
         if (!create || !missing(error)) throw error
         await mkdir(previous, parent, component)
-        return fs.open(next, directoryFlags)
+        return descend()
       })
       await previous.close()
       parent = path.join(parent, component)
@@ -202,11 +233,15 @@ export async function openParent(target: LocalPath, create: boolean) {
   }
 }
 
-export function relativePath(dir: fs.FileHandle, value: string) {
+export function relativePath(dir: DirectoryHandle, value: string) {
   return child(dir, path.dirname(value), path.basename(value))
 }
 
 export async function openFile(target: LocalPath, mode: "read" | "write" | "append") {
+  if (target.link && !target.file) {
+    if (mode === "read") throw Object.assign(new Error("Missing symlink referent"), { code: "ENOENT" })
+    throw changed()
+  }
   const dir = await openParent(target, mode === "write")
   try {
     const writing = mode !== "read"
@@ -216,6 +251,9 @@ export async function openFile(target: LocalPath, mode: "read" | "write" | "appe
       (writing ? C.O_WRONLY : C.O_RDONLY) |
       (mode === "append" ? C.O_APPEND : 0) |
       (writing && !target.file ? C.O_CREAT | C.O_EXCL : 0)
+    // Create missing files exclusively. For an existing Windows file, also
+    // hold the leaf without following a reparse point until fstat succeeds.
+    if (target.file && "pinFile" in dir) dir.pinFile(path.basename(target.canonical), writing)
     const handle = await fs.open(relativePath(dir, target.canonical), flags)
     try {
       const info = await handle.stat({ bigint: true })

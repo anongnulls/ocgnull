@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test"
+import { Effect, Stream } from "effect"
+import { bindLocalPath, localFiles, writeTargetStream } from "@opencode/core/environment/local"
 import fs from "node:fs/promises"
 import path from "node:path"
 import {
@@ -55,4 +57,118 @@ test("a replacement from a formatter must not redirect subsequent reads to a lin
   await fs.writeFile(other, "protected")
   await fs.link(other, file)
   await expect(acceptFormatterReplacement(target)).rejects.toThrow("changed")
+})
+
+test("dangling symlinks keep entry metadata but cannot create or modify their missing referent", async () => {
+  if (process.platform === "win32") return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "alias")
+  const missing = path.join(workspace.path, "missing")
+  await fs.symlink(missing, file)
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  expect(await Effect.runPromise(files.stat(file))).toMatchObject({ type: "symlink" })
+  expect(await Effect.runPromise(Effect.flip(files.read(file)))).toMatchObject({ _tag: "Environment.NotFound" })
+  expect(await Effect.runPromise(Effect.isFailure(files.write(file, Buffer.from("data"))))).toBe(true)
+  expect(await fs.readdir(workspace.path)).toEqual(["alias"])
+})
+
+for (const link of [false, true]) {
+  test(`a bound stream replacement refreshes the ${link ? "link entry" : "regular file"} identity`, async () => {
+    if (link && process.platform === "win32") return
+    await using workspace = await tmpdir()
+    const file = path.join(workspace.path, "destination")
+    const original = link ? path.join(workspace.path, "original") : file
+    await fs.writeFile(original, "old")
+    if (link) await fs.symlink(original, file)
+    const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+    await Effect.runPromise(files.writeStream!(file, Stream.make(Buffer.from("new"))))
+    expect(await Effect.runPromise(files.stat(file))).toMatchObject({ type: "file" })
+    expect(Buffer.from((await Effect.runPromise(files.read(file))).bytes).toString()).toBe("new")
+    if (link) expect(await fs.readFile(original, "utf8")).toBe("old")
+  })
+}
+
+test("a bound removal allows exclusive re-creation but refuses an intervening file", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "file")
+  await fs.writeFile(file, "old")
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  await Effect.runPromise(files.remove(file))
+  await Effect.runPromise(files.write(file, Buffer.from("new")))
+  expect(await fs.readFile(file, "utf8")).toBe("new")
+  await Effect.runPromise(files.remove(file))
+  await fs.writeFile(file, "intervening")
+  expect(await Effect.runPromise(Effect.isFailure(files.write(file, Buffer.from("blocked"))))).toBe(true)
+  expect(await fs.readFile(file, "utf8")).toBe("intervening")
+})
+
+test("known file traversal through a search-only directory does not permit listing", async () => {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "file")
+  await fs.writeFile(file, "fixture")
+  await fs.chmod(workspace.path, 0o100)
+  try {
+    expect(await readWorkspaceFile(workspace.path, file)).toBe("fixture")
+    const { files } = await Effect.runPromise(bindLocalPath(localFiles, workspace.path))
+    expect(await Effect.runPromise(Effect.isFailure(files.list(workspace.path)))).toBe(true)
+  } finally {
+    await fs.chmod(workspace.path, 0o700)
+  }
+})
+
+test("binding a child of an already bound directory retains the child identity", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "child")
+  await fs.writeFile(file, "first")
+  const root = await Effect.runPromise(bindLocalPath(localFiles, workspace.path))
+  const child = await Effect.runPromise(bindLocalPath(root.files, file))
+  await fs.rename(file, file + "-old")
+  await fs.writeFile(file, "replacement")
+  expect(await Effect.runPromise(Effect.isFailure(child.files.read(file)))).toBe(true)
+})
+
+test("a streamed formatter replacement preserves the symlink and refreshes the referent", async () => {
+  if (process.platform === "win32") return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "alias")
+  const original = path.join(workspace.path, "original")
+  await fs.writeFile(original, "old")
+  await fs.symlink(original, file)
+  const target = await resolveLocalPath(file)
+  await Effect.runPromise(writeTargetStream(file, Stream.make(Buffer.from("new")), target, true))
+  const reader = await openFile(target, "read")
+  try {
+    expect(await reader.readFile("utf8")).toBe("new")
+    expect(await fs.readlink(file)).toBe(original)
+  } finally {
+    await reader.close()
+  }
+})
+
+test("failed staging leaves the original binding and file intact", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "original")
+  await fs.writeFile(file, "old")
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  const chunks = Stream.concat(Stream.make(Buffer.from("partial")), Stream.fail("aborted"))
+  expect(await Effect.runPromise(Effect.flip(files.writeStream!(file, chunks)))).toBe("aborted")
+  expect(Buffer.from((await Effect.runPromise(files.read(file))).bytes).toString()).toBe("old")
+  expect(await fs.readdir(workspace.path)).toEqual(["original"])
+})
+
+test("removing a symlink allows a new entry at the link and leaves its referent untouched", async () => {
+  if (process.platform === "win32") return
+  await using workspace = await tmpdir()
+  await using outside = await tmpdir()
+  const file = path.join(workspace.path, "link")
+  const original = path.join(outside.path, "original")
+  await fs.writeFile(original, "untouched")
+  await fs.symlink(original, file)
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  await Effect.runPromise(files.remove(file))
+  await Effect.runPromise(files.write(file, Buffer.from("new")))
+  expect((await fs.lstat(file)).isFile()).toBe(true)
+  expect(await fs.readFile(file, "utf8")).toBe("new")
+  expect(await fs.readFile(original, "utf8")).toBe("untouched")
 })
