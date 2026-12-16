@@ -41,7 +41,9 @@ export const layer = Layer.effect(
       if (!credential || credential.type === "external") return undefined
       const workspaceID = credential.metadata?.orgID
       if (typeof workspaceID !== "string") return undefined
-      const server = ConsoleAccess.server(credential)
+      const server = yield* ConsoleAccess.validatedServer(credential).pipe(
+        Effect.mapError((error) => new UnavailableError({ message: error.message })),
+      )
       const [budgets, go] = yield* Effect.all(
         [readBudgets(http, server, credential), readGo(http, server, credential, workspaceID)],
         { concurrency: 2 },

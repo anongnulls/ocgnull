@@ -1,7 +1,12 @@
+import fs from "node:fs"
+import path from "node:path"
 import { Clock, Duration, Effect, Equal, FiberHandle, Option, Random, Schema, Scope, Semaphore, Stream } from "effect"
 import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionHttpResponse } from "@opencode/plugin/effect/session"
+import { Global } from "@opencode/util/global"
+import { Hash } from "@opencode/util/hash"
+import { isLoopbackHost } from "@opencode/util/security/egress-firewall"
 import {
   FetchHttpClient,
   HttpBody,
@@ -105,7 +110,7 @@ class SignedOutError extends Schema.TaggedError<SignedOutError>()("OpencodeConso
   }
 }
 
-function oauth(http: HttpClient.HttpClient) {
+function oauth(http: HttpClient.HttpClient, onOrgChanged?: () => Effect.Effect<void>) {
   return {
     integrationID: Integration.ID.make("opencode"),
     method: {
@@ -124,7 +129,7 @@ function oauth(http: HttpClient.HttpClient) {
     },
     authorize: (answer) =>
       Effect.gen(function* () {
-        const server = yield* normalizeServer(answer.server ?? ConsoleAccess.defaultServer)
+        const server = yield* ConsoleAccess.normalizeServer(answer.server ?? ConsoleAccess.defaultServer)
         const activeClientID = clientID()
         const device = yield* post(
           http,
@@ -135,22 +140,27 @@ function oauth(http: HttpClient.HttpClient) {
         const verification = yield* Effect.try({
           try: () => {
             const url = new URL(device.verification_uri_complete, `${server}/`)
-            if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("expected HTTP(S)")
-            return url
+            if (url.protocol === "https:") return url
+            if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return url
+            throw new Error("expected HTTPS (HTTP is only permitted for loopback)")
           },
           catch: (cause) =>
             new Error(`Invalid device verification URL: ${cause instanceof Error ? cause.message : String(cause)}`),
         })
+        const now = yield* Clock.currentTimeMillis
+        const expiresAt = now + Math.max(0, device.expires_in) * 1000
         return {
           mode: "auto" as const,
           url: verification.href,
           instructions: `Enter code: ${device.user_code}`,
-          callback: poll(http, server, device.device_code, activeClientID, Duration.seconds(device.interval)),
+          expiresAt,
+          callback: poll(http, server, device.device_code, activeClientID, Duration.seconds(device.interval), expiresAt),
         }
       }),
     refresh: (credential) =>
       Effect.gen(function* () {
-        const response = yield* send(http, `${ConsoleAccess.server(credential)}/auth/device/token`, {
+        const server = yield* ConsoleAccess.validatedServer(credential)
+        const response = yield* send(http, `${server}/auth/device/token`, {
           grant_type: "refresh_token",
           refresh_token: credential.refresh,
           client_id: clientID(),
@@ -162,8 +172,10 @@ function oauth(http: HttpClient.HttpClient) {
         const token = yield* HttpClientResponse.filterStatusOk(response).pipe(
           Effect.flatMap(HttpClientResponse.schemaBodyJson(Token)),
         )
+        const prevOrgID = typeof credential.metadata?.orgID === "string" ? credential.metadata.orgID : undefined
+        const orgChanged = token.org_id != null && token.org_id !== prevOrgID
         // Persist rotated tokens without depending on discovery requests.
-        return {
+        const rotated = {
           ...credential,
           access: token.access_token,
           refresh: token.refresh_token,
@@ -180,6 +192,10 @@ function oauth(http: HttpClient.HttpClient) {
                       : token.org_id,
                 },
         }
+        if (orgChanged && onOrgChanged) {
+          yield* onOrgChanged()
+        }
+        return rotated
       }),
     label: (credential) => (typeof credential.metadata?.orgName === "string" ? credential.metadata.orgName : undefined),
   } satisfies IntegrationOAuthMethodRegistration
@@ -221,10 +237,11 @@ export const OpencodePlugin = define<
       remote: ConsoleConfig | undefined
       connection: ActiveConnection
       organization: string | undefined
+      workspace: string | undefined
       // Live v2 model definitions fetched from authenticated opencode.ai/inference/{go/,}openai/v1/models
       // so newly released OpenCode & OpenCode Go models appear without querying models.dev.
       catalog: DiscoveredCatalog
-    } = { remote: undefined, connection: undefined, organization: undefined, catalog: {} }
+    } = { remote: undefined, connection: undefined, organization: undefined, workspace: undefined, catalog: {} }
     let instructions: InstructionDiscovery.File[] = []
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
     let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
@@ -232,11 +249,14 @@ export const OpencodePlugin = define<
       `${IntegrationConnection.key(from.connection) ?? ""}:${from.organization ?? ""}`
     // A newer config's skill download replaces one still in flight.
     const skillDownload = yield* FiberHandle.make<void, never>()
-    // Status last reported for the active connection, so inference failures can name the fix.
-    let reported: IntegrationConnection.Status | undefined
+    // Status last reported, scoped to its connection key so switching connections never leaks a prior SSO error.
+    let reported: { readonly key: string; readonly status: IntegrationConnection.Status } | undefined
     // When the last Go-active refusal forced a config refresh; later refusals inside the window reuse its answer.
     let goActiveCheck: number | undefined
     let explainers: Effect.Success<ReturnType<typeof ctx.session.hook>>[] = []
+    // Deferred org-change refresh triggered when OAuth token rotation moves the credential to a different org.
+    const orgRefresh = yield* FiberHandle.make<void, never>()
+    let scheduleOrgRefresh: () => Effect.Effect<void> = () => Effect.void
 
     const loadDirectGoCatalog = Effect.fnUntraced(function* (
       maxAge: Duration.Input,
@@ -265,6 +285,7 @@ export const OpencodePlugin = define<
     const load = Effect.fn("OpencodePlugin.load")(function* (maxAge: Duration.Input = pollInterval, force = false) {
       const connection = yield* ctx.integration.connection.active("opencode")
       if (!connection) {
+        if (snapshot.workspace) clearPersistedRemote(snapshot.workspace)
         reported = undefined
         const directGo = yield* loadDirectGoCatalog(maxAge, force)
         const catalog: DiscoveredCatalog = directGo ? { "opencode-go": directGo } : {}
@@ -272,19 +293,31 @@ export const OpencodePlugin = define<
           remote: undefined,
           connection,
           organization: undefined,
+          workspace: undefined,
           catalog,
         }
       }
+      const connKey = IntegrationConnection.key(connection) ?? ""
       const status = (status: IntegrationConnection.Status | undefined) => {
-        reported = status
+        reported = status ? { key: connKey, status } : undefined
         return ctx.integration.connection.status({ integrationID: "opencode", connection, status })
       }
       const allowRemoteLists = process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1"
+      let resolvedWorkspace: string | undefined
+      let resolvedOrg: string | undefined
       return yield* ctx.integration.connection.resolve(connection).pipe(
         Effect.flatMap((credential) => {
           if (!credential || credential.type === "external")
-            return Effect.succeed({ remote: undefined, connection, organization: undefined, catalog: {} })
+            return Effect.succeed({
+              remote: undefined,
+              connection,
+              organization: undefined,
+              workspace: undefined,
+              catalog: {},
+            })
           const workspace = workspaceKey(connection, credential)
+          resolvedWorkspace = workspace
+          resolvedOrg = organizationName(credential)
           // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
           // holds back the config and its policies. `SharedCache` already logs the failure.
           const list = <A>(name: string, load: Effect.Effect<ReadonlyArray<A>, unknown>) =>
@@ -308,6 +341,12 @@ export const OpencodePlugin = define<
             .pipe(
               Effect.flatMap((result) =>
                 "failed" in result ? Effect.fail(result.failed) : Effect.succeed(result.remote),
+              ),
+              Effect.tap((remote) =>
+                Effect.sync(() => {
+                  if (remote) persistRemote(workspace, remote)
+                  else clearPersistedRemote(workspace)
+                }),
               ),
               Effect.flatMap((remote) =>
                 remote?.lists && allowRemoteLists
@@ -366,6 +405,7 @@ export const OpencodePlugin = define<
                     remote,
                     connection,
                     organization: organizationName(credential),
+                    workspace,
                     catalog,
                   }
                 }),
@@ -378,17 +418,45 @@ export const OpencodePlugin = define<
             // Only well-formed Console errors change the connection status; anything else may be transient.
             const next = connectionStatus(cause)
             if (next) yield* status(next)
+            if (cause instanceof SignedOutError && resolvedWorkspace) {
+              clearPersistedRemote(resolvedWorkspace)
+            }
             yield* Effect.logWarning("failed to load OpenCode provider config", { cause })
-            // A load that fails for the connection already in place keeps its last config: dropping it
-            // would lift organization policy while personal credentials keep working.
-            return IntegrationConnection.key(connection) === IntegrationConnection.key(snapshot.connection)
-              ? {
-                  remote: snapshot.remote,
+            // A load that fails for the exact same workspace keeps its last config (in memory or persisted across
+            // restarts) so an outage cannot silently drop organization policies. Never reuse a different workspace's
+            // Console document after an account or org switch.
+            const sameWorkspace =
+              IntegrationConnection.key(connection) === IntegrationConnection.key(snapshot.connection) &&
+              resolvedWorkspace !== undefined &&
+              resolvedWorkspace === snapshot.workspace
+            if (sameWorkspace) {
+              return {
+                remote: snapshot.remote,
+                connection,
+                organization: snapshot.organization,
+                workspace: snapshot.workspace,
+                catalog: snapshot.catalog,
+              }
+            }
+            if (resolvedWorkspace && !(cause instanceof SignedOutError)) {
+              const persisted = yield* loadPersistedRemote(resolvedWorkspace)
+              if (persisted) {
+                return {
+                  remote: persisted,
                   connection,
-                  organization: snapshot.organization,
-                  catalog: snapshot.catalog,
+                  organization: resolvedOrg,
+                  workspace: resolvedWorkspace,
+                  catalog: {},
                 }
-              : { remote: undefined, connection, organization: undefined, catalog: {} }
+              }
+            }
+            return {
+              remote: undefined,
+              connection,
+              organization: undefined,
+              workspace: resolvedWorkspace,
+              catalog: {},
+            }
           }),
         ),
       )
@@ -451,7 +519,7 @@ export const OpencodePlugin = define<
         if (listed.length === 0 || !connection) return []
         const credential = yield* ctx.integration.connection.resolve(connection)
         if (!credential || credential.type === "external") return []
-        const server = yield* normalizeServer(ConsoleAccess.server(credential))
+        const server = yield* ConsoleAccess.validatedServer(credential)
         const workspace = workspaceKey(connection, credential)
         const loaded = yield* Effect.forEach(
           listed,
@@ -487,7 +555,7 @@ export const OpencodePlugin = define<
       editor.update("opencode", (integration) => {
         integration.name = "OpenCode"
       })
-      editor.method.update(oauth(http))
+      editor.method.update(oauth(http, () => scheduleOrgRefresh()))
       editor.method.update({ integrationID: "opencode", method: { type: "key", label: "API key (service account)" } })
     })
 
@@ -524,6 +592,10 @@ export const OpencodePlugin = define<
     })
 
     const apply = Effect.fn("OpencodePlugin.apply")(function* (next: typeof snapshot) {
+      // Re-verify the active connection before publishing so a completed load for a previous
+      // account can never overwrite policies or providers after an account switch.
+      const currentActive = yield* ctx.integration.connection.active("opencode")
+      if (IntegrationConnection.key(currentActive) !== IntegrationConnection.key(next.connection)) return
       snapshot = next
       yield* publish(next)
       yield* guard(next)
@@ -574,7 +646,8 @@ export const OpencodePlugin = define<
       }
       if (event.response.status !== 401 && event.response.status !== 403) return
       yield* check(Duration.seconds(30))
-      const status = reported
+      const activeKey = IntegrationConnection.key(snapshot.connection) ?? ""
+      const status = reported && reported.key === activeKey ? reported.status : undefined
       if (!status) return
       void event.response.body?.cancel()
       event.response = Response.json(
@@ -613,6 +686,11 @@ export const OpencodePlugin = define<
         { onlyIfMissing: true },
       )
     })
+    scheduleOrgRefresh = () =>
+      FiberHandle.run(
+        orgRefresh,
+        Effect.yieldNow.pipe(Effect.andThen(refresh()), Effect.andThen(poll())),
+      ).pipe(Effect.asVoid)
     yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
     yield* ProviderRefresh.onSwitch("opencode-go", refresh().pipe(Effect.andThen(poll())))
     yield* poll()
@@ -622,8 +700,10 @@ export const OpencodePlugin = define<
 function inferenceOrigin(server: string): string | undefined {
   try {
     const parsed = new URL(server)
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined
-    return parsed.origin
+    if (parsed.username !== "" || parsed.password !== "") return undefined
+    if (parsed.protocol === "https:") return parsed.origin
+    if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) return parsed.origin
+    return undefined
   } catch {
     return undefined
   }
@@ -672,32 +752,36 @@ function fetchLiveModels(
 }
 
 function fetchConfig(http: HttpClient.HttpClient, value: Credential.Key | Credential.OAuth) {
-  return ConsoleAccess.request(http, {
-    url: `${ConsoleAccess.server(value)}/api/v2/config`,
-    headers: ConsoleAccess.headers(value),
-  }).pipe(
-    Effect.flatMap((response) =>
-      Effect.gen(function* () {
-        if (response.status === 404) return undefined
-        if (response.status === 401) {
-          const body = yield* HttpClientResponse.schemaBodyJson(Unauthorized)(response).pipe(Effect.option)
-          if (Option.isSome(body)) return yield* new SignedOutError()
-        }
-        if (response.status === 403) {
-          const body = yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option)
-          if (Option.isSome(body))
-            return yield* new SsoRequiredError({
-              organization: organizationName(value),
-              url: yield* ssoUrl(ConsoleAccess.server(value), body.value.connectionId),
-            })
-        }
-        const lists = response.headers[listsHeader] !== undefined
-        const body = yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap((ok) => ok.json))
-        return { ...(yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)), lists }
-      }),
+  return ConsoleAccess.validatedServer(value).pipe(
+    Effect.flatMap((server) =>
+      ConsoleAccess.request(http, {
+        url: `${server}/api/v2/config`,
+        headers: ConsoleAccess.headers(value),
+      }).pipe(
+        Effect.flatMap((response) =>
+          Effect.gen(function* () {
+            if (response.status === 404) return undefined
+            if (response.status === 401) {
+              const body = yield* HttpClientResponse.schemaBodyJson(Unauthorized)(response).pipe(Effect.option)
+              if (Option.isSome(body)) return yield* new SignedOutError()
+            }
+            if (response.status === 403) {
+              const body = yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option)
+              if (Option.isSome(body))
+                return yield* new SsoRequiredError({
+                  organization: organizationName(value),
+                  url: yield* ssoUrl(server, body.value.connectionId),
+                })
+            }
+            const lists = response.headers[listsHeader] !== undefined
+            const body = yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap((ok) => ok.json))
+            return { ...(yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)), lists }
+          }),
+        ),
+        Effect.scoped,
+        Effect.timeout(Duration.seconds(5)),
+      ),
     ),
-    Effect.scoped,
-    Effect.timeout(Duration.seconds(5)),
   )
 }
 
@@ -709,28 +793,32 @@ function fetchList<A>(
   path: string,
   schema: Schema.Decoder<A>,
 ) {
-  return ConsoleAccess.request(http, {
-    url: `${ConsoleAccess.server(value)}${path}`,
-    headers: ConsoleAccess.headers(value),
-  }).pipe(
-    Effect.flatMap((response) =>
-      Effect.gen(function* () {
-        if (response.status === 404) return undefined
-        if (
-          response.status === 403 &&
-          Option.isNone(yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option))
-        )
-          return undefined
-        return yield* HttpClientResponse.schemaBodyJson(schema)(yield* HttpClientResponse.filterStatusOk(response))
-      }),
+  return ConsoleAccess.validatedServer(value).pipe(
+    Effect.flatMap((server) =>
+      ConsoleAccess.request(http, {
+        url: `${server}${path}`,
+        headers: ConsoleAccess.headers(value),
+      }).pipe(
+        Effect.flatMap((response) =>
+          Effect.gen(function* () {
+            if (response.status === 404) return undefined
+            if (
+              response.status === 403 &&
+              Option.isNone(yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option))
+            )
+              return undefined
+            return yield* HttpClientResponse.schemaBodyJson(schema)(yield* HttpClientResponse.filterStatusOk(response))
+          }),
+        ),
+        Effect.scoped,
+        Effect.timeout(Duration.seconds(5)),
+      ),
     ),
-    Effect.scoped,
-    Effect.timeout(Duration.seconds(5)),
   )
 }
 
 function ssoUrl(server: string, connectionID: string) {
-  return normalizeServer(server).pipe(
+  return ConsoleAccess.normalizeServer(server).pipe(
     Effect.map((base) => {
       // Console only redirects to paths under its own base path after SSO.
       const redirectTo = `${new URL(base).pathname.replace(/\/+$/, "")}/`
@@ -849,17 +937,56 @@ function downloadSkill(http: HttpClient.HttpClient, server: string, slug: string
   })
 }
 
-function normalizeServer(input: unknown) {
+function persistedRemotePath(workspace: string): string {
+  return path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+}
+
+function persistRemote(workspace: string, remote: ConfigIntegration.Remote): void {
+  const file = persistedRemotePath(workspace)
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    const encoded = Schema.encodeSync(ConfigIntegration.Remote)({
+      providers: remote.providers,
+      mcp: remote.mcp,
+      policies: remote.policies,
+      websearch: remote.websearch,
+    })
+    fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
+    fs.renameSync(tmp, file)
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {
+      // ignore
+    }
+    // Best-effort cache persistence; never fail active session loads on read-only cache roots.
+  }
+}
+
+function clearPersistedRemote(workspace: string): void {
+  try {
+    fs.rmSync(persistedRemotePath(workspace), { force: true })
+  } catch {
+    // ignore
+  }
+}
+
+function loadPersistedRemote(workspace: string): Effect.Effect<ConsoleConfig | undefined> {
   return Effect.try({
-    try: () => {
-      if (typeof input !== "string") throw new Error("expected string")
-      const url = new URL(input)
-      if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("expected HTTP(S)")
-      return `${url.origin}${url.pathname.replace(/\/+$/, "")}`
-    },
-    catch: (cause) =>
-      new Error(`Invalid OpenCode server URL: ${cause instanceof Error ? cause.message : String(cause)}`),
-  })
+    try: () => JSON.parse(fs.readFileSync(persistedRemotePath(workspace), "utf8")),
+    catch: () => undefined,
+  }).pipe(
+    Effect.flatMap((raw) =>
+      raw === undefined
+        ? Effect.succeed(undefined)
+        : Schema.decodeUnknownEffect(ConfigIntegration.Remote)(raw).pipe(
+            Effect.map((remote): ConsoleConfig => ({ ...remote, lists: false, instructions: [], skills: [] })),
+            Effect.orElseSucceed(() => undefined),
+          ),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  )
 }
 
 function poll(
@@ -868,10 +995,20 @@ function poll(
   deviceCode: string,
   activeClientID: string,
   interval: Duration.Duration,
+  expiresAt: number,
 ) {
   const loop = (wait: Duration.Duration): Effect.Effect<Credential.OAuth, unknown> =>
     Effect.gen(function* () {
-      yield* Effect.sleep(wait)
+      const beforeSleep = yield* Clock.currentTimeMillis
+      if (beforeSleep >= expiresAt) {
+        return yield* Effect.fail(new Error("Device authorization expired"))
+      }
+      const waitMs = Math.min(Duration.toMillis(wait), Math.max(0, expiresAt - beforeSleep))
+      yield* Effect.sleep(Duration.millis(waitMs))
+      const afterSleep = yield* Clock.currentTimeMillis
+      if (afterSleep >= expiresAt) {
+        return yield* Effect.fail(new Error("Device authorization expired"))
+      }
       const result = yield* post(
         http,
         `${server}/auth/device/token`,

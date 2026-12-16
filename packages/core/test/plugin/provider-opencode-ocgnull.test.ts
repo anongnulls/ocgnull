@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+import { ConsoleAccess } from "@opencode/core/console-access"
 import { Credential } from "@opencode/core/credential"
 import { AIHttpClient, aiHttpClient } from "@opencode/core/effect/app-node-platform"
 import { App } from "@opencode/core/app"
@@ -511,4 +512,212 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     expect(seen[0]?.session).toMatch(/^ses_[0-9a-f]{32}$/)
     expect(seen[1]?.session).toBeUndefined()
   })
+
+  it.effect("ConsoleAccess.normalizeServer requires HTTPS for non-loopback hosts and allows loopback HTTP", () =>
+    Effect.gen(function* () {
+      expect(yield* ConsoleAccess.normalizeServer("https://opencode.ai/console/")).toBe("https://opencode.ai/console")
+      expect(yield* ConsoleAccess.normalizeServer("http://127.0.0.1:19999/console/")).toBe(
+        "http://127.0.0.1:19999/console",
+      )
+      const remoteHttp = yield* ConsoleAccess.normalizeServer("http://example.invalid/console").pipe(Effect.exit)
+      expect(remoteHttp._tag).toBe("Failure")
+      const withUserinfo = yield* ConsoleAccess.normalizeServer("https://user:pass@opencode.ai/console").pipe(
+        Effect.exit,
+      )
+      expect(withUserinfo._tag).toBe("Failure")
+    }),
+  )
+
+  it.effect("authorize returns expiresAt from expires_in and rejects non-loopback HTTP server override", () =>
+    Effect.gen(function* () {
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/auth/device/code") {
+          return Response.json({
+            device_code: "dev_exp",
+            user_code: "EXPI-RE01",
+            verification_uri_complete: "/device?user_code=EXPI-RE01",
+            expires_in: 60,
+            interval: 10,
+          })
+        }
+        if (url.pathname === "/auth/device/token") {
+          return Response.json({ error: "authorization_pending" })
+        }
+        return new Response(null, { status: 404 })
+      }
+      yield* addPlugin().pipe(inProcess(handler))
+      const integrations = yield* Integration.Service
+
+      const rejected = yield* integrations.oauth
+        .connect({
+          integrationID: Integration.ID.make("opencode"),
+          methodID: Integration.MethodID.make("device"),
+          answer: { server: "http://evil.example.invalid/console" },
+        })
+        .pipe(inProcess(handler), Effect.exit)
+      expect(rejected._tag).toBe("Failure")
+
+      const attempt = yield* integrations.oauth
+        .connect({
+          integrationID: Integration.ID.make("opencode"),
+          methodID: Integration.MethodID.make("device"),
+          answer: { server: "http://127.0.0.1:19997" },
+        })
+        .pipe(inProcess(handler))
+      expect(attempt.url).toBe("http://127.0.0.1:19997/device?user_code=EXPI-RE01")
+      // Advancing past expires_in (60s) must settle the attempt as failed/expired rather than polling forever.
+      yield* TestClock.adjust("65 seconds")
+      yield* drain
+      const status = yield* integrations.oauth.status({
+        integrationID: Integration.ID.make("opencode"),
+        attemptID: attempt.attemptID,
+      })
+      expect(status.status).not.toBe("pending")
+    }),
+  )
+
+  it.effect("reloads Console config when token refresh changes org_id and skips reload on same-org rotation", () =>
+    Effect.gen(function* () {
+      let currentOrg = "wrk_alpha"
+      const configOrgs: (string | null)[] = []
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/auth/device/token") {
+          return Response.json({
+            access_token: `access_${currentOrg}_${Date.now()}`,
+            refresh_token: `refresh_${currentOrg}`,
+            expires_in: 3600,
+            org_id: currentOrg,
+          })
+        }
+        if (url.pathname === "/api/v2/config") {
+          const org = req.headers.get("x-org-id")
+          configOrgs.push(org)
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: `Go ${org}`,
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                models: { [`model-${org}`]: { name: `Model ${org}` } },
+              },
+            },
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const credentials = yield* Credential.Service
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("device"),
+          access: "initial_tok",
+          refresh: "initial_ref",
+          expires: Date.now() + 3600_000,
+          metadata: { server: "http://127.0.0.1:19996", orgID: "wrk_alpha", orgName: "Alpha" },
+        }),
+      })
+      yield* addPlugin().pipe(inProcess(handler))
+      expect(configOrgs).toEqual(["wrk_alpha"])
+
+      const integrations = yield* Integration.Service
+      const active = yield* integrations.connection.active(Integration.ID.make("opencode"))
+      expect(active).toBeDefined()
+
+      // Force token expiry -> same-org rotation must NOT reload /api/v2/config.
+      yield* credentials.update(created.id, {
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("device"),
+          access: "expiring_alpha",
+          refresh: "ref_alpha",
+          expires: 1,
+          metadata: { server: "http://127.0.0.1:19996", orgID: "wrk_alpha", orgName: "Alpha" },
+        }),
+      })
+      yield* integrations.connection.resolve(active!).pipe(inProcess(handler))
+      yield* drain
+      expect(configOrgs).toEqual(["wrk_alpha"])
+
+      // Now rotate into a new org -> MUST reload /api/v2/config for wrk_beta.
+      currentOrg = "wrk_beta"
+      yield* credentials.update(created.id, {
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("device"),
+          access: "expiring_beta",
+          refresh: "ref_beta",
+          expires: 1,
+          metadata: { server: "http://127.0.0.1:19996", orgID: "wrk_alpha", orgName: "Alpha" },
+        }),
+      })
+      yield* integrations.connection.resolve(active!).pipe(inProcess(handler))
+      yield* drain
+      expect(configOrgs).toEqual(["wrk_alpha", "wrk_beta"])
+    }),
+  )
+
+  it.effect("persists Console config across cold restart outages and isolates it per workspace", () =>
+    Effect.gen(function* () {
+      let outage = false
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/v2/config") {
+          if (outage) return new Response("origin outage", { status: 520 })
+          const org = req.headers.get("x-org-id")
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: `Go ${org}`,
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                models: { [`persisted-${org}`]: { name: `Persisted ${org}` } },
+              },
+            },
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const credentials = yield* Credential.Service
+      const credA = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_persist_a",
+          metadata: { server: "http://127.0.0.1:19995", orgID: "wrk_persist_a", orgName: "Persist A" },
+        }),
+      })
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+
+      const models = yield* Model.Service
+      expect((yield* models.available()).some((m) => m.id === "persisted-wrk_persist_a")).toBe(true)
+
+      // Simulate cold restart (clear in-memory SharedCache + fresh plugin instance) while Console returns 503.
+      outage = true
+      yield* (yield* SharedCache.Service).clear
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+      expect((yield* models.available()).some((m) => m.id === "persisted-wrk_persist_a")).toBe(true)
+
+      // Switching to a brand-new workspace during the outage must NOT reuse wrk_persist_a's cached config.
+      yield* credentials.remove(credA.id)
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_persist_b",
+          metadata: { server: "http://127.0.0.1:19995", orgID: "wrk_persist_b", orgName: "Persist B" },
+        }),
+      })
+      yield* (yield* SharedCache.Service).clear
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+      expect((yield* models.available()).some((m) => m.id === "persisted-wrk_persist_a")).toBe(false)
+    }),
+  )
 })

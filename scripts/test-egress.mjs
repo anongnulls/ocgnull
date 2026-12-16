@@ -246,6 +246,9 @@ function fail(msg) {
       assertThrowsBlocked("WebSocket(leading-space https->wss opencode.ai)", () => new WebSocket(" https://opencode.ai/console"));
       assertThrowsBlocked("WebSocket(embedded-tab https->wss opencode.ai)", () => new WebSocket("ht\\ttps://opencode.ai/console"));
       assertThrowsBlocked("https.request(opencode.ai opts.auth)", () => https.request({ hostname: "opencode.ai", auth: "u:p", path: "/console" }));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth #)", () => https.request({ hostname: "opencode.ai", auth: "x#y", path: "/update" }));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth ?)", () => https.request({ hostname: "opencode.ai", auth: "x?y", path: "/update" }));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth /)", () => https.request({ hostname: "opencode.ai", auth: "x/y", path: "/update" }));
       await new Promise((resolve, reject) => {
         try {
           const req = https.request({ hostname: "opencode.ai", path: "/console", createConnection: () => net.connect(443, "opencode.ai") });

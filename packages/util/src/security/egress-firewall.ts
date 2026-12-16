@@ -441,6 +441,12 @@ function formatHostForUrl(host: string): string {
   return host
 }
 
+function encodeUserinfo(auth: string): string {
+  const colon = auth.indexOf(":")
+  if (colon === -1) return encodeURIComponent(auth)
+  return `${encodeURIComponent(auth.slice(0, colon))}:${encodeURIComponent(auth.slice(colon + 1))}`
+}
+
 function buildHttpOptionsUrl(opts: Record<string, unknown>, defaultProtocol: "http:" | "https:", base?: URL): {
   url?: string
   host?: string
@@ -470,7 +476,7 @@ function buildHttpOptionsUrl(opts: Record<string, unknown>, defaultProtocol: "ht
   const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`
   const authPrefix =
     typeof opts.auth === "string" && opts.auth.length > 0
-      ? `${opts.auth}@`
+      ? `${encodeUserinfo(opts.auth)}@`
       : base && (base.username || base.password)
         ? `${base.username}${base.password ? `:${base.password}` : ""}@`
         : ""
