@@ -301,6 +301,7 @@ export const layer = (options?: Options) =>
           notificationID: background.notificationID,
           sessionID: recovery.sessionID,
           videoID: recovery.videoID,
+          overwrites: recovery.overwrites,
           path: recovery.path,
         }
         if (!recovery.target) return yield* VideoGenerateTool.track({ ...trackBase, environment })

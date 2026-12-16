@@ -180,6 +180,11 @@ export interface Interface {
   readonly cancel: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
+  readonly checkpointVideoOverwrite: (
+    id: string,
+    notificationID: SessionMessage.ID,
+    identity: string,
+  ) => Effect.Effect<void, Error>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
@@ -315,6 +320,27 @@ export const make = Effect.gen(function* () {
       time_updated: now,
     })
   })
+
+  // Checkpoint before truncation, under the same lock as cancellation and settlement.
+  const checkpointVideoOverwrite: Interface["checkpointVideoOverwrite"] = (id, notificationID, identity) =>
+    SynchronizedRef.updateEffect(state.jobs, (jobs) =>
+      Effect.gen(function* () {
+        const job = jobs.get(id)
+        if (
+          job?.recovery?.kind !== "video" ||
+          job.info.notificationID !== notificationID ||
+          job.info.status !== "running" ||
+          job.consumed ||
+          job.settling
+        )
+          return yield* Effect.fail(new Error("Video job is no longer active"))
+        const previous = job.recovery.overwrites ?? []
+        if (previous.includes(identity)) return jobs
+        const next: Active = { ...job, recovery: { ...job.recovery, overwrites: [...previous, identity] } }
+        yield* persistBackground(next)
+        return new Map(jobs).set(id, next)
+      }),
+    )
 
   const settle = Effect.fnUntraced(function* (id: string, active: Active, exit: Exit.Exit<string, unknown>) {
     const completed_at = yield* Clock.currentTimeMillis
@@ -799,6 +825,7 @@ export const make = Effect.gen(function* () {
     cancel,
     cancelSession,
     pendingBackground,
+    checkpointVideoOverwrite,
     runningBackground,
     backgroundJobs: JobList.read(db, state.jobs),
     completeBackground,

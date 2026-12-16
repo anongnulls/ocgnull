@@ -1,13 +1,16 @@
 import { expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
-import { bindLocalPath, localBinding, localFiles } from "@opencode/core/environment/local"
+import { bindLocalPath, localBinding, localFiles, writeNewLocalStream } from "@opencode/core/environment/local"
 import fs from "node:fs/promises"
 import path from "node:path"
 import {
   acceptFormatterReplacement,
   changeEntry,
+  linkEntry,
   openFile,
+  openParent,
   readWorkspaceFile,
+  recordHardLinkMove,
   resolveLocalPath,
   sameLocalEntry,
 } from "@opencode/core/environment/secure-path"
@@ -42,6 +45,135 @@ test("replacing an approved regular file cannot redirect a read, write, append o
   }
   await expect(changeEntry(target)).rejects.toThrow("changed")
   expect(await fs.readFile(file, "utf8")).toBe("replacement")
+})
+
+for (const mode of ["read", "write", "append"] as const) {
+  test(`a changed final alias refuses a bound ${mode} even when the approved file survives`, async () => {
+    if (process.platform === "win32") return
+    await using workspace = await tmpdir()
+    const first = path.join(workspace.path, "first")
+    const second = path.join(workspace.path, "second")
+    const alias = path.join(workspace.path, "alias")
+    await fs.writeFile(first, "original")
+    await fs.writeFile(second, "replacement")
+    await fs.symlink(first, alias)
+    const target = await resolveLocalPath(alias)
+    await fs.rename(alias, alias + ".old")
+    for (const file of [second, first]) {
+      await fs.symlink(file, alias)
+      await expect(openFile(target, mode).then((handle) => handle.close())).rejects.toThrow("changed")
+      await fs.unlink(alias)
+    }
+    expect(await fs.readFile(first, "utf8")).toBe("original")
+    expect(await fs.readFile(second, "utf8")).toBe("replacement")
+  })
+}
+
+test("a changed requested parent cannot authorize another hard link or create missing descendants", async () => {
+  await using workspace = await tmpdir()
+  const first = path.join(workspace.path, "first")
+  const second = path.join(workspace.path, "second")
+  const alias = path.join(workspace.path, "alias")
+  await fs.mkdir(first)
+  await fs.mkdir(second)
+  await fs.writeFile(path.join(first, "file"), "initial")
+  await fs.link(path.join(first, "file"), path.join(second, "file"))
+  await fs.symlink(first, alias, "junction")
+  const existing = await resolveLocalPath(path.join(alias, "file"))
+  const pending = await resolveLocalPath(path.join(alias, "nested", "new"))
+  await fs.rename(alias, alias + ".old")
+  await fs.symlink(second, alias, "junction")
+  for (const mode of ["read", "write", "append"] as const) {
+    await expect(openFile(existing, mode).then((handle) => handle.close())).rejects.toThrow("changed")
+  }
+  await expect(openFile(pending, "write").then((handle) => handle.close())).rejects.toThrow("changed")
+  await expect(changeEntry(existing)).rejects.toThrow("changed")
+  expect(await fs.readdir(first)).toEqual(["file"])
+  expect(await fs.readdir(second)).toEqual(["file"])
+})
+
+test("a new stream publishes complete bytes exclusively and supports missing parent directories", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "nested", "out")
+  const target = await resolveLocalPath(file)
+  const chunks = Stream.make(Buffer.from("first"), Buffer.from("second"))
+  const aborted = Stream.concat(chunks, Stream.fail("aborted"))
+  expect(await Effect.runPromise(Effect.flip(writeNewLocalStream(file, aborted, target)))).toBe("aborted")
+  expect(await fs.readdir(path.dirname(file))).toEqual([])
+  await Effect.runPromise(writeNewLocalStream(file, chunks, target))
+  expect(await fs.readFile(file, "utf8")).toBe("firstsecond")
+  expect(await fs.readdir(path.dirname(file))).toEqual(["out"])
+  expect(await Effect.runPromise(Effect.isFailure(writeNewLocalStream(file, chunks, target)))).toBe(true)
+  expect(target.file?.ino).toBe((await fs.stat(file, { bigint: true })).ino)
+})
+
+test("a concurrent creation wins against an in-flight new output stream", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "out")
+  const target = await resolveLocalPath(file)
+  const chunks = Stream.fromEffect(
+    Effect.promise(async () => {
+      await fs.writeFile(file, "independent", { flag: "wx" })
+      return Buffer.from("new")
+    }),
+  )
+  expect(await Effect.runPromise(Effect.isFailure(writeNewLocalStream(file, chunks, target)))).toBe(true)
+  expect(await fs.readFile(file, "utf8")).toBe("independent")
+  expect(await fs.readdir(workspace.path)).toEqual(["out"])
+})
+
+test("exclusive publication cannot overwrite a file created after the last check", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "out")
+  const staged = path.join(workspace.path, "staged")
+  const target = await resolveLocalPath(file)
+  const dir = await openParent(target, false)
+  try {
+    await fs.writeFile(staged, "prepared")
+    await fs.writeFile(file, "independent")
+    await expect(linkEntry(dir, staged, file)).rejects.toThrow()
+    expect(await fs.readFile(file, "utf8")).toBe("independent")
+    expect(await fs.readFile(staged, "utf8")).toBe("prepared")
+  } finally {
+    await dir.close()
+  }
+})
+
+test("refreshing a surviving hard link refuses independent edits after unlink", async () => {
+  await using workspace = await tmpdir()
+  const first = path.join(workspace.path, "first")
+  const second = path.join(workspace.path, "second")
+  await fs.writeFile(first, "old")
+  await fs.link(first, second)
+  const target = await resolveLocalPath(second)
+  const before = target.file
+  await fs.unlink(first)
+  await fs.appendFile(second, " independent")
+  await expect(recordHardLinkMove(target)).rejects.toThrow("changed")
+  expect(target.file).toBe(before)
+  expect(await fs.readFile(second, "utf8")).toBe("old independent")
+})
+
+test("a new stream rechecks the requested parent after staging", async () => {
+  await using workspace = await tmpdir()
+  const first = path.join(workspace.path, "first")
+  const second = path.join(workspace.path, "second")
+  const alias = path.join(workspace.path, "alias")
+  const file = path.join(alias, "out")
+  await fs.mkdir(first)
+  await fs.mkdir(second)
+  await fs.symlink(first, alias, "junction")
+  const target = await resolveLocalPath(file)
+  const chunks = Stream.fromEffect(
+    Effect.promise(async () => {
+      await fs.rename(alias, alias + ".old")
+      await fs.symlink(second, alias, "junction")
+      return Buffer.from("new")
+    }),
+  )
+  expect(await Effect.runPromise(Effect.isFailure(writeNewLocalStream(file, chunks, target)))).toBe(true)
+  expect(await fs.readdir(first)).toEqual([])
+  expect(await fs.readdir(second)).toEqual([])
 })
 
 test("a replacement from a formatter must not redirect subsequent reads to a link", async () => {

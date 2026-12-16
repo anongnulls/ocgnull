@@ -9,7 +9,7 @@ import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
 import { localBinding } from "../../environment/local.js"
-import { guardMoveSource, recordRecase, sameLocalEntry } from "../../environment/secure-path.js"
+import { guardMoveSource, recordHardLinkMove, recordRecase, sameLocalEntry } from "../../environment/secure-path.js"
 import { Formatter } from "../../formatter.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileAccess } from "../../file-access.js"
@@ -261,6 +261,7 @@ export const Plugin = {
                         Effect.as(true),
                         Effect.orElseSucceed(() => false),
                       ))
+                    let shared = false
                     if (change.type === "delete")
                       yield* change.target.environment.files
                         .remove(change.target.absolute)
@@ -304,7 +305,10 @@ export const Plugin = {
                             fail(`Failed to write ${written.resource}`, error, guarded ? prepared.length : undefined),
                           ),
                         )
-                      if (source && removal && !recased) source.expectedRemoval = removal.file
+                      if (source && removal && !recased) {
+                        source.expectedRemoval = removal.file
+                        shared = !source.link && removal === destination
+                      }
                     }
                     if (moveTarget && recased) {
                       yield* change.target.environment.files
@@ -331,12 +335,12 @@ export const Plugin = {
                           ),
                         )
                     completed.push(moveTarget ? `${change.target.resource} -> ${moveTarget.resource}` : target.resource)
-                    if (recased && source && destination)
+                    if ((recased || shared) && source && destination)
                       yield* Effect.tryPromise({
-                        try: () => recordRecase(source, destination),
+                        try: () => (recased ? recordRecase(source, destination) : recordHardLinkMove(destination)),
                         catch: (error) =>
                           fail(
-                            `Renamed ${change.target.resource} to ${target.resource} but could not verify the result. Inspect both paths and their contents before retrying`,
+                            `${recased ? "Renamed" : "Moved"} ${change.target.resource} to ${target.resource} but could not verify the result. Inspect both paths and their contents before retrying`,
                             error,
                           ),
                       })

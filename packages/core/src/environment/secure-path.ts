@@ -29,6 +29,7 @@ async function darwinAt() {
   return dlopen("/usr/lib/libSystem.B.dylib", {
     realpath: { args: ["ptr", "ptr"], returns: "ptr" },
     mkdirat: { args: ["i32", "ptr", "u16"], returns: "i32" },
+    linkat: { args: ["i32", "ptr", "i32", "ptr", "i32"], returns: "i32" },
     unlinkat: { args: ["i32", "ptr", "i32"], returns: "i32" },
     renameat: { args: ["i32", "ptr", "i32", "ptr"], returns: "i32" },
   })
@@ -72,6 +73,18 @@ export async function renameEntry(dir: DirectoryHandle, from: string, to: string
   const libc = await darwinAt()
   try {
     if (libc.symbols.renameat(dir.fd, nameOf(from), dir.fd, nameOf(to)) !== 0) throw changed()
+  } finally {
+    libc.close()
+  }
+}
+
+/** Publish a complete staged file without replacing a concurrent creation. */
+export async function linkEntry(dir: DirectoryHandle, from: string, to: string) {
+  if (path.dirname(from) !== path.dirname(to)) throw changed()
+  if (!darwin) return fs.link(relativePath(dir, from), relativePath(dir, to))
+  const libc = await darwinAt()
+  try {
+    if (libc.symbols.linkat(dir.fd, nameOf(from), dir.fd, nameOf(to), 0) !== 0) throw changed()
   } finally {
     libc.close()
   }
@@ -150,12 +163,31 @@ export async function resolveLocalPath(requested: string): Promise<LocalPath> {
   return { requested, canonical, anchor, parent, file, link }
 }
 
+/** The descriptor protects the canonical file. Also require the requested
+ * name, its containing directory and any final link to retain their bindings.
+ * A hard link in another directory can have the same file identity. */
+export async function verifyRequested(target: LocalPath, file = target.file) {
+  const entry = target.link ?? target
+  const parent = await fs.stat(path.dirname(target.requested), { bigint: true })
+  if (!same(parent, entry.directory ?? entry.parent)) throw changed()
+  const current = await inspect(target.requested).catch((error) => {
+    if (!missing(error)) throw error
+  })
+  const expected = target.link ? target.link.file : file
+  if (expected ? !current || !same(expected, current) : current) throw changed()
+  if (target.link && file) {
+    if ((await realLocalPath(target.requested)) !== target.canonical) throw changed()
+    if (!same(file, await fs.stat(target.requested, { bigint: true }))) throw changed()
+  }
+}
+
 /** Stat-only requests (including zero-length reads) must not report data
  * about a replacement at a previously authorized name. */
 export async function checkedStat(target: LocalPath, follow: boolean) {
   const expected = (follow ? target : (target.link ?? target)).file
   const info = follow ? await fs.stat(target.requested, { bigint: true }) : await inspect(target.requested)
   if (!expected || !same(expected, info)) throw changed()
+  await verifyRequested(follow ? target : (target.link ?? target))
   return info
 }
 
@@ -254,16 +286,30 @@ export async function guardMoveSource(source: LocalPath, written?: LocalPath) {
   const expected = source.file
   if (!expected || !sameVersion(expected, await verifyFormatterTarget(source))) throw changed()
   if (written?.file && same(expected, written.file)) {
+    // Removing the original name would also break a destination that
+    // reaches it through an alias, rather than a separate hard link.
+    if (!source.link && written !== source && source.canonical === written.canonical) throw changed()
     written.expectedWrite ??= expected
     return written
   }
   return source
 }
 
+/** Removing one of two hard links changes ctime on the surviving file.
+ * Accept only that link-count transition on the same unmodified file. */
+export async function recordHardLinkMove(destination: LocalPath) {
+  const before = destination.file
+  const after = await verifyFormatterTarget(destination)
+  if (!before || after.nlink !== before.nlink - 1n || after.mtimeNs !== before.mtimeNs || after.size !== before.size)
+    throw changed()
+  destination.file = after
+}
+
 export async function changeEntry(target: LocalPath, to?: string) {
   const entry = target.link ?? target
   const dir = await openParent(entry, false)
   try {
+    await verifyRequested(entry)
     const current = await verifyEntry(dir, entry)
     if (to !== undefined) {
       // The patch tool uses move only to change the case of one name.
@@ -313,6 +359,7 @@ export async function openTargetDirectory(target: LocalPath) {
   if (!target.file?.isDirectory()) return openParent(target, false)
   const handle = await openDirectory(target.canonical, true)
   try {
+    await verifyRequested(target)
     if (!same(await handle.stat({ bigint: true }), target.file)) throw changed()
     return handle
   } catch (error) {
@@ -326,8 +373,14 @@ export async function openParent(target: LocalPath, create: boolean) {
   try {
     if (!same(await dir.stat({ bigint: true }), target.parent)) throw changed()
     const relative = path.relative(target.anchor, path.dirname(target.canonical))
+    const components = relative.split(path.sep).filter(Boolean)
+    if (create && components.length) {
+      // Check the requested ancestor before creating missing descendants.
+      const ancestor = components.reduce((value) => path.dirname(value), path.dirname(target.requested))
+      if (!same(await fs.stat(ancestor, { bigint: true }), target.parent)) throw changed()
+    }
     let parent = target.anchor
-    for (const component of relative.split(path.sep).filter(Boolean)) {
+    for (const component of components) {
       const previous = dir
       const next = child(previous, parent, component)
       const descend = () => (process.platform === "win32" ? openWindowsDirectory(next) : fs.open(next, traversalFlags))
@@ -363,6 +416,7 @@ export async function openFile(target: LocalPath, mode: "read" | "write" | "appe
   }
   const dir = await openParent(target, mode === "write")
   try {
+    await verifyRequested(target)
     const writing = mode !== "read"
     const flags =
       noFollow |
@@ -375,6 +429,7 @@ export async function openFile(target: LocalPath, mode: "read" | "write" | "appe
     const verify = target.file && "pinFile" in dir ? dir.pinFile(path.basename(target.canonical), mode) : undefined
     const handle = await fs.open(relativePath(dir, target.canonical), flags)
     try {
+      await verifyRequested(target, target.file ?? (await handle.stat({ bigint: true })))
       const info = await handle.stat({ bigint: true })
       verify?.()
       if (!info.isFile() || (target.file ? !same(info, target.file) : !writing)) throw changed()

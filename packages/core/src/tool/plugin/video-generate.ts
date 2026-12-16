@@ -1,5 +1,6 @@
 export * as VideoGenerateTool from "./video-generate.js"
 
+import { createHash } from "node:crypto"
 import path from "path"
 import { Media, ToolFailure, VideoAspectRatio } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
@@ -11,7 +12,7 @@ import { toolFailure } from "../runtime.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { Environment } from "../../environment/index.js"
-import { bindLocalPath } from "../../environment/local.js"
+import { bindLocalPath, localBinding, writeNewLocalStream } from "../../environment/local.js"
 import { FileAccess } from "../../file-access.js"
 import { BlobStore } from "../../blob-store.js"
 import { Job } from "../../job.js"
@@ -100,6 +101,53 @@ export interface TrackAuthorization {
   readonly authorizedExternal: ReadonlySet<string>
 }
 
+// A content match alone permits skipping a copy, never editing an existing file.
+// Include the resolved path, parent, link and file identities in an overwrite checkpoint.
+function overwriteIdentity(files: Environment.Files, blob: BlobStore.ID, index: number) {
+  const local = localBinding(files)
+  if (!local?.file?.isFile() || local.file.birthtimeNs <= 0n) return
+  const hash = createHash("sha256").update(JSON.stringify([blob, index, local.requested, local.canonical]))
+  for (const info of [local.directory ?? local.parent, local.link?.file, local.file]) {
+    if (info) hash.update(`:${info.dev}:${info.ino}:${info.birthtimeNs}`)
+  }
+  return hash.update(`:${local.file.nlink}`).digest("hex")
+}
+
+const digest = <E>(stream: Stream.Stream<Uint8Array, E>) =>
+  Effect.gen(function* () {
+    const hash = createHash("sha256")
+    let size = 0
+    yield* Stream.runForEach(stream, (chunk) =>
+      Effect.sync(() => {
+        size += chunk.length
+        hash.update(chunk)
+      }),
+    )
+    return { size, hash: hash.digest("hex") }
+  })
+
+const verifyCopy = Effect.fnUntraced(function* (
+  files: Environment.Files,
+  path: string,
+  blobs: BlobStore.Interface,
+  blob: BlobStore.Info,
+  checkpointed: boolean,
+) {
+  const stat = yield* files.stat(path)
+  if (stat.type !== "file" && !(checkpointed && stat.type === "symlink")) return "unknown"
+  const size = stat.type === "file" ? stat.size : (yield* files.read(path, { offset: 0, length: 0 })).info.size
+  if (size > blob.bytes || (size < blob.bytes && !checkpointed)) return "unknown"
+  if (size > 0) {
+    const expected = yield* digest(yield* blobs.content(blob.id, { offset: 0, length: size }))
+    const actual = yield* digest(Environment.stream(files, path, { bytesToRead: size + 1 }))
+    if (expected.size !== size || actual.size !== size || actual.hash !== expected.hash) return "unknown"
+  }
+  // A descriptor can keep reading the old file after its directory entry moves.
+  const after = yield* files.stat(path)
+  if (after.type !== stat.type || after.mtimeMs !== stat.mtimeMs || after.size !== stat.size) return "unknown"
+  return size === blob.bytes ? "complete" : "partial"
+})
+
 /**
  * Wait for a video the server is generating, then copy each of its videos from the blob store into the workspace, as a
  * background Job that a restarted server can take over from the same recovery record.
@@ -117,6 +165,7 @@ export const track = Effect.fnUntraced(function* (input: {
   readonly path: string
   readonly title?: string
   readonly authorization?: TrackAuthorization
+  readonly overwrites?: readonly string[]
 }) {
   const auth = input.authorization
   const cwd = auth ? yield* Environment.CurrentWorkingDirectory : undefined
@@ -124,7 +173,9 @@ export const track = Effect.fnUntraced(function* (input: {
     const job = yield* input.videos.wait(input.videoID)
     if (job.status === "error") return yield* Effect.fail(new Error(job.error))
     // The copy is a workspace write, streamed so a video is never held in memory.
-    const files = yield* Effect.forEach(job.blobs, (blob, index) =>
+    const files: string[] = []
+    const errors: string[] = []
+    yield* Effect.forEach(job.blobs, (blob, index) =>
       Effect.gen(function* () {
         const file = VideoGeneration.videoPath(input.path, index)
         const approved = index === 0 ? auth?.target : undefined
@@ -148,15 +199,29 @@ export const track = Effect.fnUntraced(function* (input: {
           !saved && input.environment.local ? yield* bindLocalPath(input.environment.files, path) : undefined
         const destination = saved?.environment.files ?? temporary?.files ?? input.environment.files
         const replaces = !approved && (yield* FileAccess.wouldReplace(destination, path))
-        // Recovery restores the requested path, never the approved file identity.
-        // Generated temporary names also have no approval to replace an entry.
-        if (replaces && !auth?.target) {
-          return yield* Effect.fail(
-            new Error(`Refusing to overwrite ${path}. The generated videos remain in the blob store.`),
-          )
-        }
+        const local = localBinding(destination)
+        const identity = overwriteIdentity(destination, blob.id, index)
         if (temporary && temporary.canonical !== path) {
           return yield* Effect.fail(new Error(`Refusing to redirect temporary video output ${path}.`))
+        }
+        // On restart, skip only byte-for-byte completed copies. To retry a partial
+        // in-place overwrite, also require the original identity and fresh approval.
+        if (replaces && !auth?.target) {
+          if (auth && saved) {
+            yield* auth.permission.assert({
+              action: "read",
+              resources: FileAccess.resources(saved),
+              save: [FileAccess.always(saved)],
+              ...Permission.invocation(auth.context),
+            })
+          }
+          const checkpointed = !!(auth && identity && input.overwrites?.includes(identity))
+          const state = yield* verifyCopy(destination, path, input.blobs, blob, checkpointed)
+          if (state === "complete") return path
+          if (state !== "partial" || !local?.file) {
+            return yield* Effect.fail(new Error(`Refusing to overwrite ${path}.`))
+          }
+          local.expectedWrite = local.file
         }
         if (auth && saved) {
           const request = {
@@ -169,14 +234,30 @@ export const track = Effect.fnUntraced(function* (input: {
             : auth.permission.assertNotDenied(request)
         }
         const content = yield* input.blobs.content(blob.id)
-        yield* destination.write(path, new Uint8Array())
-        yield* content.pipe(Stream.runForEach((chunk) => destination.append(path, chunk)))
+        if (local && !local.file) {
+          yield* writeNewLocalStream(path, content, local)
+        } else {
+          if (identity) yield* input.jobs.checkpointVideoOverwrite(input.videoID, input.notificationID, identity)
+          yield* destination.write(path, new Uint8Array())
+          yield* content.pipe(Stream.runForEach((chunk) => destination.append(path, chunk)))
+        }
         return path
-      }),
+      }).pipe(
+        Effect.match({
+          onSuccess: (path) => files.push(path),
+          onFailure: (error) => errors.push(`${VideoGeneration.videoPath(input.path, index)}: ${error.message}`),
+        }),
+      ),
     )
-    return files.length === 1
-      ? `Video request finished. Saved video: ${files[0]}.`
-      : `Video request finished. Saved ${files.length} videos: ${files.join(", ")}.`
+    const saved =
+      files.length === 1 ? `Saved video: ${files[0]}.` : `Saved ${files.length} videos: ${files.join(", ")}.`
+    if (errors.length) {
+      const progress = files.length ? ` ${saved}` : ""
+      return yield* Effect.fail(
+        new Error(`${errors.join("\n")}${progress} The generated videos remain in the blob store.`),
+      )
+    }
+    return `Video request finished. ${saved}`
   }).pipe(
     // The job keeps this text, so a restart can still deliver the outcome.
     Effect.mapError((error) => new Error(`Video request failed for ${input.path}: ${error.message}`)),
@@ -192,6 +273,7 @@ export const track = Effect.fnUntraced(function* (input: {
       sessionID: input.sessionID,
       path: input.path,
       videoID: input.videoID,
+      ...(input.overwrites ? { overwrites: input.overwrites } : {}),
       ...(auth
         ? {
             target: {

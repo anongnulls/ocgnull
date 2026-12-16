@@ -8,6 +8,7 @@ import {
   type LocalPath,
   changeEntry,
   checkedStat,
+  linkEntry,
   openFile,
   openParent,
   openTargetDirectory,
@@ -19,6 +20,7 @@ import {
   resolveLocalPath,
   unlinkEntry,
   verifyEntry,
+  verifyRequested,
 } from "./secure-path.js"
 import type { Driver } from "./driver.js"
 import {
@@ -85,6 +87,7 @@ const put = (value: string, bytes: Uint8Array, mode: "write" | "append") =>
         // Later patch operations must compare against our completed write.
         target.file = await handle.stat({ bigint: true })
         if (created) target.created = target.file
+        await verifyRequested(target)
       } finally {
         await handle.close()
       }
@@ -196,7 +199,20 @@ export const localFiles: Files = {
   writeStream: (value, chunks) => Effect.flatMap(binding(value), (target) => writeTargetStream(value, chunks, target)),
 }
 
-const writeTargetStream = <E>(value: string, chunks: Stream.Stream<Uint8Array, E>, target?: LocalPath) =>
+/** Stage new output next to its bound destination. Publishing by hard link
+ * keeps a stream interruption invisible at the requested name and refuses
+ * a successor that wins the race to create it. */
+export const writeNewLocalStream = <E>(value: string, chunks: Stream.Stream<Uint8Array, E>, target: LocalPath) =>
+  target.requested !== value || target.file || target.link
+    ? Effect.fail(new Failed({ path: value, cause: new Error("Expected an absent local output") }))
+    : writeTargetStream(value, chunks, target, true)
+
+const writeTargetStream = <E>(
+  value: string,
+  chunks: Stream.Stream<Uint8Array, E>,
+  target?: LocalPath,
+  create = false,
+) =>
   Effect.gen(function* () {
     // A copy replaces the directory entry, even when a final link is dangling.
     const entry = target?.link ?? target
@@ -205,10 +221,11 @@ const writeTargetStream = <E>(value: string, chunks: Stream.Stream<Uint8Array, E
       Effect.gen(function* () {
         const dir = entry
           ? yield* Effect.acquireRelease(
-              attempt(value, () => openParent(entry, false)),
+              attempt(value, () => openParent(entry, create)),
               (dir) => Effect.tryPromise(() => dir.close()).pipe(Effect.ignore),
             )
           : undefined
+        if (entry) yield* attempt(value, () => verifyRequested(entry))
         const destination = dir && entry ? relativePath(dir, entry.canonical) : value
         const temporary = path.join(path.dirname(destination), `.opencode-copy-${randomUUID()}.tmp`)
         // Stage replacements privately (0600) so restricted files never briefly widen; new files use default umask.
@@ -228,16 +245,23 @@ const writeTargetStream = <E>(value: string, chunks: Stream.Stream<Uint8Array, E
           attempt(value, async () => {
             const existing = await fs.lstat(destination).catch(() => undefined)
             // Permission bits only: a replaced file's setuid, setgid and sticky bits are never carried over.
-            if (existing?.isFile() && process.platform !== "win32") await handle.chmod(existing.mode & 0o777)
+            if (!create && existing?.isFile() && process.platform !== "win32") await handle.chmod(existing.mode & 0o777)
             const staged = await handle.stat({ bigint: true })
             await handle.close()
             if (dir && entry) {
               await verifyEntry(dir, { ...entry, canonical: temporary, file: staged })
+              await verifyRequested(entry)
               await verifyEntry(dir, entry)
-              await renameEntry(dir, temporary, destination)
+              if (create) {
+                await linkEntry(dir, temporary, destination)
+                await unlinkEntry(dir, temporary)
+              } else await renameEntry(dir, temporary, destination)
             } else await fs.rename(temporary, destination)
             moved = true
-            if (entry && target) recordEntry(target, entry, staged)
+            if (entry && target) {
+              recordEntry(target, entry, staged)
+              target.file = await checkedStat(target, true)
+            }
           }),
         )
       }),

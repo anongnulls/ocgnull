@@ -326,6 +326,71 @@ describe("PatchTool", () => {
     ),
   )
 
+  for (const edited of [false, true]) {
+    const scenario = edited ? "without losing an independent edit" : "after unlinking the first name"
+    it.live(`chains moves through a hard link ${scenario}`, () =>
+      withTempTool((directory, registry) =>
+        Effect.gen(function* () {
+          const first = path.join(directory, "a.txt")
+          const shared = path.join(directory, "b.txt")
+          const last = path.join(directory, "c.txt")
+          yield* Effect.promise(() => fs.writeFile(first, "one\n"))
+          yield* Effect.promise(() => fs.link(first, shared))
+          if (edited) {
+            prepare = () =>
+              Effect.promise(async () => {
+                await fs.appendFile(shared, "independent\n")
+                return "formatted\n"
+              })
+          }
+          const patch = [
+            "*** Begin Patch",
+            "*** Update File: a.txt",
+            "*** Move to: b.txt",
+            "@@",
+            "-one",
+            "+two",
+            "*** Update File: b.txt",
+            "*** Move to: c.txt",
+            "@@",
+            "-two",
+            "+three",
+            "*** End Patch",
+          ].join("\n")
+          const result = yield* executeTool(registry, call(patch))
+          expect(yield* exists(first)).toBe(false)
+          if (edited) {
+            expect(result.status).toBe("error")
+            expect(result.error?.message).toContain("Completed before failure: a.txt -> b.txt")
+            expect(yield* Effect.promise(() => fs.readFile(shared, "utf8"))).toBe("two\nindependent\n")
+            expect(yield* exists(last)).toBe(false)
+          } else {
+            expect(result.status).toBe("completed")
+            expect(yield* exists(shared)).toBe(false)
+            expect(yield* Effect.promise(() => fs.readFile(last, "utf8"))).toBe("three\n")
+          }
+        }),
+      ),
+    )
+  }
+
+  it.live("refuses a move whose destination would dangle after removing the source", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        if (process.platform === "win32") return
+        const first = path.join(directory, "a.txt")
+        const alias = path.join(directory, "alias.txt")
+        yield* Effect.promise(() => fs.writeFile(first, "one\n"))
+        yield* Effect.promise(() => fs.symlink(first, alias))
+        const patch =
+          "*** Begin Patch\n*** Update File: a.txt\n*** Move to: alias.txt\n@@\n-one\n+two\n*** End Patch"
+        expect(yield* executeTool(registry, call(patch))).toMatchObject({ status: "error" })
+        expect(yield* Effect.promise(() => fs.readFile(alias, "utf8"))).toBe("one\n")
+        expect(yield* Effect.promise(() => fs.readFile(first, "utf8"))).toBe("one\n")
+      }),
+    ),
+  )
+
   it.live("registers and sequentially applies add, update, and delete hunks", () =>
     withTempDir((tmp) => {
       reset()
