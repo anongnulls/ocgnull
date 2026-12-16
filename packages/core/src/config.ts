@@ -600,6 +600,7 @@ export const layer = (options?: Options) =>
             }
             if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
               const previous = integrations.get(integrationID)
+              const previousResults = integrationResults
               integrations.delete(integrationID)
               if (document) integrations.set(integrationID, document)
               const failed = yield* reloadUnlocked().pipe(
@@ -610,14 +611,15 @@ export const layer = (options?: Options) =>
                     Effect.as(true),
                   ),
                 ),
-                // Restore the previous integration entry on EVERY non-successful exit — including fiber
-                // interruption — before reloadLock's permit is released.
+                // Restore both the previous integration entry AND result map on EVERY non-successful exit —
+                // including fiber interruption — before reloadLock's permit is released.
                 Effect.onExit((exit) =>
                   Exit.isSuccess(exit) && !exit.value
                     ? Effect.void
                     : Effect.sync(() => {
                         integrations.delete(integrationID)
                         if (previous) integrations.set(integrationID, previous)
+                        integrationResults = previousResults
                       }),
                 ),
               )

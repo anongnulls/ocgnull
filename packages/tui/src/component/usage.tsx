@@ -112,7 +112,7 @@ export function DialogUsage() {
       <Match when={limits.info()}>
         {(info) => (
           <DialogSelect
-            title="Usage"
+            title={limits.failed() ? "Usage (cached — refresh failed, reopen /usage to retry)" : "Usage"}
             description={[
               limits.failed() ? "Refresh failed (showing cached data) · Reopen /usage to retry" : undefined,
               info().workspace.name ? `Workspace: ${info().workspace.name}` : undefined,

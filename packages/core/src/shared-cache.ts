@@ -33,6 +33,8 @@ export interface Interface {
    * Returns the last successful cached value for `key` without triggering a fetch or changing freshness.
    */
   readonly peek: <A>(key: string) => Effect.Effect<A | undefined>
+  /** Removes a single cache entry (e.g. after explicit sign-out so cached config cannot be reused). */
+  readonly evict: (key: string) => Effect.Effect<void>
   /**
    * Marks every cached entry stale so the next read re-fetches fresh data while preserving both
    * last-known-good fallback values and in-flight single-flight deduplication.
@@ -124,6 +126,11 @@ const layer = Layer.effect(
         return last && Exit.isSuccess(last) ? (last.value as A) : undefined
       })
 
+    const evict = (key: string) =>
+      Effect.sync(() => {
+        entries.delete(key)
+      })
+
     const expire = Effect.sync(() => {
       generation += 1
       for (const entry of entries.values()) {
@@ -136,7 +143,7 @@ const layer = Layer.effect(
       entries.clear()
     })
 
-    return Service.of({ get, peek, expire, clear })
+    return Service.of({ get, peek, evict, expire, clear })
   }),
 )
 

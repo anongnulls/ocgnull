@@ -452,6 +452,7 @@ export const OpencodePlugin = define<
             const signedOut = isSignedOutCause(cause)
             if (signedOut && resolvedWorkspace) {
               clearPersistedRemote(resolvedWorkspace)
+              yield* cache.evict(`opencode-console:${resolvedWorkspace}`)
             }
             yield* Effect.logWarning("failed to load OpenCode provider config", { cause })
             // Never reuse cached/snapshot Console config or policies after an explicit sign-out (including

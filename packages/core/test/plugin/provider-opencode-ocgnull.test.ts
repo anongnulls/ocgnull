@@ -946,7 +946,8 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         )
 
         // 4. An explicit sign-out (`invalid_grant` wrapped in `Integration.AuthorizationError`) MUST NOT reuse
-        // cached providers or policies from SharedCache or disk.
+        // cached providers or policies from SharedCache or disk, AND must evict the SharedCache entry so a
+        // subsequent 520 refresh failure cannot resurrect the signed-out config.
         refreshMode = "invalid_grant"
         yield* Effect.scoped(
           Effect.gen(function* () {
@@ -961,9 +962,111 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             ).toBe(false)
           }).pipe(Effect.provide(sharedGraphLayer())),
         )
+
+        // 5. A subsequent 520 refresh outage after `invalid_grant` must NOT resurrect signed-out config from SharedCache.
+        refreshMode = "520"
+        const callsBeforePostSignOut520 = refreshOutageCalls
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(refreshOutageCalls).toBeGreaterThan(callsBeforePostSignOut520)
+            const models = yield* Model.Service
+            expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(false)
+            const config = yield* Config.Service
+            const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+            expect(
+              policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
+            ).toBe(false)
+          }).pipe(Effect.provide(sharedGraphLayer())),
+        )
       } finally {
         fs.rmSync(cacheFile, { recursive: true, force: true })
       }
+    }),
+  )
+
+  it.effect("direct 401 SignedOutError clears cached Console config and Config.integration Failed does not advance snapshot", () =>
+    Effect.gen(function* () {
+      let configMode: "ok" | "401" = "ok"
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/v2/config") {
+          if (configMode === "401") return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+          return Response.json({
+            policies: [{ action: "provider.use", resource: "openai", effect: "deny" }],
+            providers: {
+              "opencode-go": {
+                name: "OpenCode Go",
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                models: { "signed-out-test-model": { name: "Signed Out Test Model" } },
+              },
+            },
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const bus = yield* Bus.Service
+      const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const sharedCache = yield* SharedCache.Service
+      const server = "http://127.0.0.1:19988"
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_signout_direct",
+          metadata: { server, orgID: "wrk_direct_401", orgName: "Direct 401" },
+        }),
+      })
+
+      const sharedGraphLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, sharedCache)),
+        ])
+
+      // 1. If Config.integration returns Failed on startup, snapshot must NOT advance and no models/policies publish.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const innerConfig = yield* Config.Service
+          const failingConfig = Config.Service.of({
+            ...innerConfig,
+            integration: () => Effect.succeed({ _tag: "Failed" as const }),
+          })
+          yield* addPlugin().pipe(inProcess(handler), Effect.provideService(Config.Service, failingConfig))
+          const models = yield* Model.Service
+          expect((yield* models.available()).some((m) => m.id === "signed-out-test-model")).toBe(false)
+        }).pipe(Effect.provide(sharedGraphLayer())),
+      )
+
+      // 2. Normal load populates SharedCache and disk, then direct 401 SignedOutError clears both.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* addPlugin().pipe(inProcess(handler))
+          const models = yield* Model.Service
+          expect((yield* models.available()).some((m) => m.id === "signed-out-test-model")).toBe(true)
+        }).pipe(Effect.provide(sharedGraphLayer())),
+      )
+
+      configMode = "401"
+      yield* sharedCache.expire
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* addPlugin().pipe(inProcess(handler))
+          const models = yield* Model.Service
+          expect((yield* models.available()).some((m) => m.id === "signed-out-test-model")).toBe(false)
+          const config = yield* Config.Service
+          const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+          expect(
+            policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
+          ).toBe(false)
+          expect(yield* sharedCache.peek(`opencode-console:${JSON.stringify([server, `credential:${created.id}`, "wrk_direct_401"])}`)).toBeUndefined()
+        }).pipe(Effect.provide(sharedGraphLayer())),
+      )
     }),
   )
 
