@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto"
+import type { BigIntStats } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Context, Effect, Stream } from "effect"
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import {
-  type DirectoryHandle,
   type LocalPath,
   changeEntry,
   checkedStat,
@@ -199,19 +199,35 @@ export const localFiles: Files = {
   writeStream: (value, chunks) => Effect.flatMap(binding(value), (target) => writeTargetStream(value, chunks, target)),
 }
 
+interface NewStreamOptions {
+  readonly id?: string
+  readonly onWarning?: (message: string) => void
+}
+
+export function localStagingPath(value: string, id: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))
+    throw new Error("Invalid staging identifier")
+  return path.join(path.dirname(value), `.opencode-copy-${id}.tmp`)
+}
+
 /** Stage new output next to its bound destination. Publishing by hard link
  * keeps a stream interruption invisible at the requested name and refuses
  * a successor that wins the race to create it. */
-export const writeNewLocalStream = <E>(value: string, chunks: Stream.Stream<Uint8Array, E>, target: LocalPath) =>
+export const writeNewLocalStream = <E>(
+  value: string,
+  chunks: Stream.Stream<Uint8Array, E>,
+  target: LocalPath,
+  options: NewStreamOptions = {},
+) =>
   target.requested !== value || target.file || target.link
     ? Effect.fail(new Failed({ path: value, cause: new Error("Expected an absent local output") }))
-    : writeTargetStream(value, chunks, target, true)
+    : writeTargetStream(value, chunks, target, options)
 
 const writeTargetStream = <E>(
   value: string,
   chunks: Stream.Stream<Uint8Array, E>,
   target?: LocalPath,
-  create = false,
+  create?: NewStreamOptions,
 ) =>
   Effect.gen(function* () {
     // A copy replaces the directory entry, even when a final link is dangling.
@@ -221,23 +237,42 @@ const writeTargetStream = <E>(
       Effect.gen(function* () {
         const dir = entry
           ? yield* Effect.acquireRelease(
-              attempt(value, () => openParent(entry, create)),
+              attempt(value, () => openParent(entry, !!create)),
               (dir) => Effect.tryPromise(() => dir.close()).pipe(Effect.ignore),
             )
           : undefined
         if (entry) yield* attempt(value, () => verifyRequested(entry))
         const destination = dir && entry ? relativePath(dir, entry.canonical) : value
-        const temporary = path.join(path.dirname(destination), `.opencode-copy-${randomUUID()}.tmp`)
-        // Stage replacements privately (0600) so restricted files never briefly widen; new files use default umask.
+        const stage = yield* attempt(value, async () =>
+          localStagingPath(entry?.canonical ?? value, create?.id ?? randomUUID()),
+        )
+        const temporary = dir ? relativePath(dir, stage) : stage
+        let identity: BigIntStats | undefined
+        const cleanup = async () => {
+          if (!dir || !entry) return fs.rm(temporary, { force: true })
+          try {
+            // A name alone is not evidence that the file is still ours.
+            if (!identity) throw new Error("Missing staged file identity")
+            if (moved) await verifyEntry(dir, entry)
+            await verifyEntry(dir, { ...entry, canonical: stage, file: identity })
+            await unlinkEntry(dir, temporary)
+          } catch {
+            create?.onWarning?.(
+              `Could not safely remove the temporary file at ${stage}. Inspect it before manual cleanup.`,
+            )
+          }
+        }
+        // Interrupted video stages and replacements of restricted files stay private (0600).
         const handle = yield* Effect.acquireRelease(
           Effect.uninterruptible(
             attempt(temporary, async () => {
               const initial = await fs.lstat(destination).catch(() => undefined)
-              return openTemporary(temporary, initial?.isFile() === true)
+              return openTemporary(temporary, initial?.isFile() === true, !!create)
             }),
           ),
-          (file) => closeStagedFile(file, temporary, moved, dir),
+          (file) => closeStagedFile(file, temporary, moved, cleanup),
         )
+        if (entry) identity = yield* attempt(value, () => handle.stat({ bigint: true }))
         yield* Stream.runForEach(chunks, (bytes) =>
           bytes.length === 0 ? Effect.void : Effect.uninterruptible(attempt(temporary, () => writeAll(handle, bytes))),
         )
@@ -252,14 +287,15 @@ const writeTargetStream = <E>(
               await verifyEntry(dir, { ...entry, canonical: temporary, file: staged })
               await verifyRequested(entry)
               await verifyEntry(dir, entry)
-              if (create) {
-                await linkEntry(dir, temporary, destination)
-                await unlinkEntry(dir, temporary)
-              } else await renameEntry(dir, temporary, destination)
+              if (create) await linkEntry(dir, temporary, destination)
+              else await renameEntry(dir, temporary, destination)
             } else await fs.rename(temporary, destination)
+            // The exclusive link commits publication. A cleanup failure must
+            // neither revoke the saved result nor retry deletion by name.
             moved = true
             if (entry && target) {
               recordEntry(target, entry, staged)
+              if (create) await cleanup().catch(() => undefined)
               target.file = await checkedStat(target, true)
             }
           }),
@@ -281,17 +317,11 @@ export const closeStagedFile = (
   file: Pick<fs.FileHandle, "close">,
   temporary: string,
   moved: boolean,
-  dir?: DirectoryHandle,
+  cleanup: () => Promise<void> = () => fs.rm(temporary, { force: true }),
 ) =>
   Effect.tryPromise(() => file.close()).pipe(
     Effect.ignore,
-    Effect.ensuring(
-      moved
-        ? Effect.void
-        : Effect.tryPromise(() => (dir ? unlinkEntry(dir, temporary) : fs.rm(temporary, { force: true }))).pipe(
-            Effect.ignore,
-          ),
-    ),
+    Effect.ensuring(moved ? Effect.void : Effect.tryPromise(cleanup).pipe(Effect.ignore)),
   )
 
 const writeAll = async (handle: fs.FileHandle, bytes: Uint8Array) => {

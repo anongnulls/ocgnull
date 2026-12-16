@@ -180,10 +180,10 @@ export interface Interface {
   readonly cancel: (id: string, options?: { readonly quiet?: boolean }) => Effect.Effect<Info | undefined>
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
-  readonly checkpointVideoOverwrite: (
+  readonly checkpointVideoCopy: (
     id: string,
     notificationID: SessionMessage.ID,
-    identity: string,
+    checkpoint: { overwrite: string } | { staging: readonly string[] },
   ) => Effect.Effect<void, Error>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
@@ -321,8 +321,8 @@ export const make = Effect.gen(function* () {
     })
   })
 
-  // Checkpoint before truncation, under the same lock as cancellation and settlement.
-  const checkpointVideoOverwrite: Interface["checkpointVideoOverwrite"] = (id, notificationID, identity) =>
+  // Checkpoint before staging or truncation, under the same lock as cancellation and settlement.
+  const checkpointVideoCopy: Interface["checkpointVideoCopy"] = (id, notificationID, checkpoint) =>
     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
       Effect.gen(function* () {
         const job = jobs.get(id)
@@ -335,8 +335,9 @@ export const make = Effect.gen(function* () {
         )
           return yield* Effect.fail(new Error("Video job is no longer active"))
         const previous = job.recovery.overwrites ?? []
-        if (previous.includes(identity)) return jobs
-        const next: Active = { ...job, recovery: { ...job.recovery, overwrites: [...previous, identity] } }
+        const update =
+          "staging" in checkpoint ? checkpoint : { overwrites: [...new Set([...previous, checkpoint.overwrite])] }
+        const next: Active = { ...job, recovery: { ...job.recovery, ...update } }
         yield* persistBackground(next)
         return new Map(jobs).set(id, next)
       }),
@@ -825,7 +826,7 @@ export const make = Effect.gen(function* () {
     cancel,
     cancelSession,
     pendingBackground,
-    checkpointVideoOverwrite,
+    checkpointVideoCopy,
     runningBackground,
     backgroundJobs: JobList.read(db, state.jobs),
     completeBackground,

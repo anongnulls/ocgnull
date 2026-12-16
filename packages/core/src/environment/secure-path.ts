@@ -1,7 +1,7 @@
 import { constants as C, type BigIntStats } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { openWindowsDirectory } from "./secure-path.windows.js"
+import { openPrivateWindowsFile, openWindowsDirectory } from "./secure-path.windows.js"
 import { FSUtil } from "@opencode/util/fs-util"
 
 const missing = (cause: unknown) => (cause as NodeJS.ErrnoException)?.code === "ENOENT"
@@ -331,8 +331,9 @@ export async function changeEntry(target: LocalPath, to?: string) {
   }
 }
 
-export function openTemporary(file: string, existing: boolean) {
-  return fs.open(file, noFollow | C.O_WRONLY | C.O_CREAT | C.O_EXCL, existing ? 0o600 : 0o666)
+export function openTemporary(file: string, existing: boolean, privateOutput = false) {
+  if (privateOutput && process.platform === "win32") return openPrivateWindowsFile(file)
+  return fs.open(file, noFollow | C.O_WRONLY | C.O_CREAT | C.O_EXCL, existing || privateOutput ? 0o600 : 0o666)
 }
 
 async function openDirectory(value: string, listing = false): Promise<DirectoryHandle> {

@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import type { Media } from "@opencode/ai/effect"
@@ -45,6 +45,7 @@ const fixture = {
   reads: [] as { model: Model.Ref; id: string }[],
   assertions: [] as Permission.AssertInput[],
   denyAction: undefined as string | undefined,
+  readOutcome: undefined as "decline" | "interrupt" | "defect" | undefined,
   denyResource: undefined as RegExp | undefined,
   /** How many videos a finished job returns. */
   videos: 1,
@@ -61,6 +62,11 @@ const it = testEffect(
           : Effect.void,
       assert: (input) => {
         fixture.assertions.push(input)
+        if (input.action === "read") {
+          if (fixture.readOutcome === "decline") return Effect.die(new Permission.DeclinedError())
+          if (fixture.readOutcome === "interrupt") return Effect.interrupt
+          if (fixture.readOutcome === "defect") return Effect.die(new Error("Unexpected read defect"))
+        }
         return fixture.denyAction === input.action ||
           (fixture.denyResource && input.resources.some((r) => fixture.denyResource?.test(r)))
           ? Effect.fail(
@@ -133,6 +139,7 @@ const setup = (providerID = "test") =>
     fixture.reads.length = 0
     fixture.assertions.length = 0
     fixture.denyAction = undefined
+    fixture.readOutcome = undefined
     fixture.denyResource = undefined
     fixture.videos = 1
     const plugins = yield* Plugin.Service
@@ -428,6 +435,27 @@ describe("generate_video", () => {
       expect(refused).toContain(`Saved video: ${path.join(directory, "first-1.mp4")}`)
       expect((yield* environment.files.read(path.join(directory, "first-1.mp4"))).bytes).toEqual(MP4)
       expect(yield* resume("first.mp4", false)).toContain("Refusing to overwrite")
+      // Permission.assert surfaces rejection without feedback as a defect.
+      // It applies to this copy only. Interruption and unexpected defects still stop the batch.
+      for (const outcome of ["decline", "interrupt", "defect"] as const) {
+        const name = outcome + ".mp4"
+        const existing = path.join(directory, name)
+        const next = path.join(directory, outcome + "-1.mp4")
+        yield* environment.files.write(existing, MP4)
+        fixture.readOutcome = outcome
+        const result = yield* resume(name)
+        expect((yield* environment.files.read(existing)).bytes).toEqual(MP4)
+        if (outcome === "decline") {
+          expect(stored).toContain(`${existing}: Permission declined`)
+          expect(stored).toContain(`Saved video: ${next}`)
+          expect(result).toContain(stored!)
+          expect((yield* environment.files.read(next)).bytes).toEqual(MP4)
+        } else {
+          expect(result).toContain(outcome === "interrupt" ? 'state="cancelled"' : "Unexpected read defect")
+          expect(yield* Effect.promise(() => Bun.file(next).exists())).toBe(false)
+        }
+      }
+      fixture.readOutcome = undefined
       const sibling = path.join(directory, "second-1.mp4")
       yield* Effect.promise(() => fs.writeFile(sibling, "unrelated"))
       const partial = yield* resume("second.mp4")
@@ -471,6 +499,35 @@ describe("generate_video", () => {
     }),
   )
 
+  it.effect("reports a saved video and its temporary link when cleanup fails", () =>
+    Effect.gen(function* () {
+      // The Linux driver unlinks the staged file through the pinned directory.
+      if (process.platform !== "linux") return
+      yield* videoModel("test", "director")
+      const { directory, run, notice } = yield* setup()
+      const unlink = fs.unlink
+      const spy = spyOn(fs, "unlink").mockImplementation(async (file) => {
+        if (typeof file === "string" && path.basename(file).startsWith(".opencode-copy-"))
+          throw Object.assign(new Error("Permission denied"), { code: "EACCES" })
+        return unlink(file)
+      })
+      try {
+        const result = yield* notice(yield* run({ prompt: "a launch", path: "launch.mp4" }))
+        const file = path.join(directory, "launch.mp4")
+        expect(result).toContain('state="completed"')
+        expect(result).toContain(`Saved video: ${file}`)
+        const stage = (yield* Effect.promise(() => fs.readdir(directory))).find((name) =>
+          name.startsWith(".opencode-copy-"),
+        )
+        expect(stage).toBeDefined()
+        expect(result).toContain(`Could not safely remove the temporary file at ${path.join(directory, stage!)}`)
+        expect((yield* (yield* Environment.Service).files.read(file)).bytes).toEqual(Uint8Array.of(...MP4, 0))
+      } finally {
+        spy.mockRestore()
+      }
+    }),
+  )
+
   it.effect("restarts interrupted video copies only on their approved files", () =>
     Effect.gen(function* () {
       const { directory, session, notice } = yield* setup()
@@ -485,7 +542,7 @@ describe("generate_video", () => {
         base: { absolute: directory, environment: { id: environment.id } },
         authorizedExternal: new Set<string>(),
       }
-      for (const state of ["new", "empty", "partial", "successor", "changed", "denied"] as const) {
+      for (const state of ["new", "empty", "partial", "successor", "changed", "readDenied", "denied"] as const) {
         const file = path.join(directory, state + ".mp4")
         if (state !== "new") yield* Effect.promise(() => fs.writeFile(file, "old"))
         const target = yield* authorization.access.resolve({ path: file, kind: "file" })
@@ -520,11 +577,18 @@ describe("generate_video", () => {
             yield* Deferred.await(copying)
             const row = (yield* jobs.pendingBackground).find((row) => row.id === videoID)
             if (row?.recovery.kind !== "video") throw new Error("Missing video recovery")
+            if (state === "new") {
+              const stage = row.recovery.staging?.[0]
+              if (!stage) throw new Error("Missing staging checkpoint")
+              expect((yield* environment.files.read(stage)).bytes).toEqual(prefix)
+            }
             return row.recovery
           }),
         )
         if (state === "new") {
           expect(yield* Effect.promise(() => Bun.file(file).exists())).toBe(false)
+          // Simulate an abrupt exit where the normal scope cleanup could not run.
+          yield* environment.files.write(recovery.staging![0], prefix)
         } else {
           expect((yield* environment.files.read(file)).bytes).toEqual(prefix)
           expect(recovery.overwrites).toHaveLength(1)
@@ -535,7 +599,7 @@ describe("generate_video", () => {
         }
         if (state === "changed") yield* environment.files.write(file, Uint8Array.of(42))
         fixture.assertions.length = 0
-        fixture.denyAction = state === "denied" ? "edit" : undefined
+        fixture.denyAction = state === "denied" ? "edit" : state === "readDenied" ? "read" : undefined
         yield* VideoGenerateTool.track({
           ...input,
           jobs: yield* Job.Service,
@@ -543,15 +607,22 @@ describe("generate_video", () => {
           scope: yield* Effect.scope,
           authorization,
           overwrites: recovery.overwrites,
+          staging: recovery.staging,
         })
         const text = yield* notice({ metadata: { jobID: videoID } })
-        if (state === "successor" || state === "changed" || state === "denied") {
-          expect(text).toContain(state === "denied" ? "Permission denied: edit" : "Refusing to overwrite")
+        if (state === "successor" || state === "changed" || fixture.denyAction) {
+          expect(text).toContain(
+            fixture.denyAction ? `Permission denied: ${fixture.denyAction}` : "Refusing to overwrite",
+          )
+          if (state === "readDenied") expect(fixture.assertions.map((item) => item.action)).toEqual(["read"])
           expect((yield* environment.files.read(file)).bytes).toEqual(state === "changed" ? Uint8Array.of(42) : prefix)
         } else {
           expect(text).toContain(`Saved video: ${file}`)
           expect((yield* environment.files.read(file)).bytes).toEqual(MP4)
-          if (state !== "new") expect(fixture.assertions.map((item) => item.action)).toEqual(["read", "edit"])
+          if (state === "new") {
+            expect(text).toContain(`Check for a leftover staging file at ${recovery.staging![0]}`)
+            expect((yield* environment.files.read(recovery.staging![0])).bytes).toEqual(prefix)
+          } else expect(fixture.assertions.map((item) => item.action)).toEqual(["read", "edit"])
         }
       }
     }),

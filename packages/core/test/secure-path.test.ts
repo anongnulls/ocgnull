@@ -1,6 +1,13 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
+import { randomUUID } from "node:crypto"
 import { Effect, Stream } from "effect"
-import { bindLocalPath, localBinding, localFiles, writeNewLocalStream } from "@opencode/core/environment/local"
+import {
+  bindLocalPath,
+  localBinding,
+  localFiles,
+  localStagingPath,
+  writeNewLocalStream,
+} from "@opencode/core/environment/local"
 import fs from "node:fs/promises"
 import path from "node:path"
 import {
@@ -106,6 +113,106 @@ test("a new stream publishes complete bytes exclusively and supports missing par
   expect(await Effect.runPromise(Effect.isFailure(writeNewLocalStream(file, chunks, target)))).toBe(true)
   expect(target.file?.ino).toBe((await fs.stat(file, { bigint: true })).ino)
 })
+
+test("a published stream remains saved and bound when temporary-link cleanup fails", async () => {
+  // Darwin calls unlinkat directly. Other platforms expose this failure via node:fs.
+  if (process.platform === "darwin") return
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "out")
+  const target = await resolveLocalPath(file)
+  const id = randomUUID()
+  const temporary = path.join(workspace.path, `.opencode-copy-${id}.tmp`)
+  const warnings: string[] = []
+  let recorded: bigint | undefined
+  const unlink = spyOn(fs, "unlink").mockImplementation(async () => {
+    recorded = target.file?.ino
+    throw Object.assign(new Error("Permission denied"), { code: "EACCES" })
+  })
+  try {
+    await Effect.runPromise(
+      writeNewLocalStream(file, Stream.make(Buffer.from("complete")), target, {
+        id,
+        onWarning: (message) => warnings.push(message),
+      }),
+    )
+  } finally {
+    unlink.mockRestore()
+  }
+  expect(recorded).toBe((await fs.stat(file, { bigint: true })).ino)
+  expect(warnings).toHaveLength(1)
+  expect(warnings[0]).toContain(temporary)
+  expect(await fs.readFile(file, "utf8")).toBe("complete")
+  expect((await fs.stat(temporary, { bigint: true })).ino).toBe(recorded!)
+})
+
+test("a new stream stages privately and leaves a replacement at its temporary name untouched", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "out")
+  const target = await resolveLocalPath(file)
+  const id = randomUUID()
+  const warnings: string[] = []
+  let mode = 0
+  let temporary = ""
+  const chunks = Stream.fromEffect(
+    Effect.promise(async () => {
+      const [name] = await fs.readdir(workspace.path)
+      temporary = path.join(workspace.path, name!)
+      mode = (await fs.stat(temporary)).mode & 0o777
+      await fs.rename(temporary, temporary + ".moved")
+      await fs.writeFile(temporary, "independent")
+      return Buffer.from("data")
+    }),
+  )
+  const copy = writeNewLocalStream(file, chunks, target, { id, onWarning: (message) => warnings.push(message) })
+  expect(await Effect.runPromise(Effect.isFailure(copy))).toBe(true)
+  expect(await fs.readFile(temporary, "utf8")).toBe("independent")
+  expect(temporary).toBe(path.join(workspace.path, `.opencode-copy-${id}.tmp`))
+  if (process.platform !== "win32") expect(mode & 0o077).toBe(0)
+  expect(warnings[0]).toContain(temporary)
+  await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" })
+})
+
+test("staging identifiers cannot escape the parent or reuse a previous file", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "out")
+  const id = randomUUID()
+  const temporary = localStagingPath(file, id)
+  expect(() => localStagingPath(file, "../other")).toThrow("Invalid staging identifier")
+  await fs.writeFile(temporary, "independent")
+  const target = await resolveLocalPath(file)
+  const copy = writeNewLocalStream(file, Stream.make(Buffer.from("data")), target, { id })
+  expect(await Effect.runPromise(Effect.isFailure(copy))).toBe(true)
+  expect(await fs.readFile(temporary, "utf8")).toBe("independent")
+  await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" })
+})
+
+test.skipIf(process.platform === "win32")(
+  "an abrupt exit leaves a private stage even with a permissive umask",
+  async () => {
+    await using workspace = await tmpdir()
+    const file = path.join(workspace.path, "out")
+    const id = randomUUID()
+    const temporary = localStagingPath(file, id)
+    const script = `
+    import { Effect, Stream } from "effect"
+    import { writeNewLocalStream } from "./src/environment/local.ts"
+    import { resolveLocalPath } from "./src/environment/secure-path.ts"
+    process.umask(0)
+    const file = ${JSON.stringify(file)}
+    const chunks = Stream.concat(Stream.make(Buffer.from("partial")), Stream.fromEffect(Effect.sync(() => process.exit(17))))
+    await Effect.runPromise(writeNewLocalStream(file, chunks, await resolveLocalPath(file), { id: ${JSON.stringify(id)} }))
+  `
+    const child = Bun.spawnSync([process.execPath, "-e", script], { cwd: path.join(import.meta.dir, "..") })
+    expect(child.exitCode).toBe(17)
+    expect((await fs.stat(temporary)).mode & 0o777).toBe(0o600)
+    expect(await fs.readFile(temporary, "utf8")).toBe("partial")
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" })
+    const retry = writeNewLocalStream(file, Stream.make(Buffer.from("complete")), await resolveLocalPath(file))
+    await Effect.runPromise(retry)
+    expect(await fs.readFile(file, "utf8")).toBe("complete")
+    expect(await fs.readFile(temporary, "utf8")).toBe("partial")
+  },
+)
 
 test("a concurrent creation wins against an in-flight new output stream", async () => {
   await using workspace = await tmpdir()

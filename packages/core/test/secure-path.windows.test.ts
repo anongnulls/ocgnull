@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test"
-import { Effect } from "effect"
+import { expect, spyOn, test } from "bun:test"
+import { Effect, Stream } from "effect"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { bindLocalPath, localFiles } from "@opencode/core/environment/local"
-import { openFile, openTargetDirectory, resolveLocalPath } from "@opencode/core/environment/secure-path"
+import { bindLocalPath, localFiles, writeNewLocalStream } from "@opencode/core/environment/local"
+import { openFile, openTargetDirectory, openTemporary, resolveLocalPath } from "@opencode/core/environment/secure-path"
 import { openWindowsDirectory, windowsChild, windowsFileAccess } from "@opencode/core/environment/secure-path.windows"
 import { tmpdir } from "./fixture/tmpdir"
 
@@ -80,4 +80,41 @@ windowsTest("a replaced file cannot receive a previously approved read, write or
     await expect(openFile(target, mode)).rejects.toThrow("changed")
   }
   expect(await fs.readFile(file, "utf8")).toBe("replacement")
+})
+
+windowsTest("exclusive publication preserves a protected single-user ACL", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "new")
+  const target = await resolveLocalPath(file)
+  await Effect.runPromise(writeNewLocalStream(file, Stream.make(Buffer.from("complete")), target))
+  expect(await fs.readFile(file, "utf8")).toBe("complete")
+  expect(await fs.readdir(workspace.path)).toEqual(["new"])
+  const { dlopen } = await import("bun:ffi")
+  const api = dlopen("advapi32.dll", {
+    GetFileSecurityW: { args: ["ptr", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+  })
+  try {
+    const name = Buffer.from(path.toNamespacedPath(file) + "\0", "utf16le")
+    const info = Buffer.alloc(4096)
+    expect(api.symbols.GetFileSecurityW(name, 4, info, info.length, Buffer.alloc(4))).toBeTruthy()
+    expect(info.readUInt16LE(2) & 0x1004).toBe(0x1004)
+    expect(info.readUInt16LE(info.readUInt32LE(16) + 4)).toBe(1)
+  } finally {
+    api.close()
+  }
+})
+
+windowsTest("a failed data descriptor open removes only the newly created private file", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "stage")
+  const open = spyOn(fs, "open").mockRejectedValueOnce(new Error("descriptor unavailable"))
+  try {
+    await expect(openTemporary(file, false, true)).rejects.toThrow("descriptor unavailable")
+  } finally {
+    open.mockRestore()
+  }
+  expect(await fs.readdir(workspace.path)).toEqual([])
+  await fs.writeFile(file, "independent")
+  await expect(openTemporary(file, false, true)).rejects.toThrow()
+  expect(await fs.readFile(file, "utf8")).toBe("independent")
 })

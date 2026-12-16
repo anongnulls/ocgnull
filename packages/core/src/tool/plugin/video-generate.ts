@@ -1,18 +1,18 @@
 export * as VideoGenerateTool from "./video-generate.js"
 
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import path from "path"
 import { Media, ToolFailure, VideoAspectRatio } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { Document, Entry } from "@opencode/schema/config"
 import type { VideoID } from "@opencode/schema/generate"
 import { Global } from "@opencode/util/global"
-import { Effect, Schema, Scope, Stream } from "effect"
+import { Cause, Effect, Result, Schema, Scope, Stream } from "effect"
 import { toolFailure } from "../runtime.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { Environment } from "../../environment/index.js"
-import { bindLocalPath, localBinding, writeNewLocalStream } from "../../environment/local.js"
+import { bindLocalPath, localBinding, localStagingPath, writeNewLocalStream } from "../../environment/local.js"
 import { FileAccess } from "../../file-access.js"
 import { BlobStore } from "../../blob-store.js"
 import { Job } from "../../job.js"
@@ -87,9 +87,23 @@ export const Input = Schema.Struct({
 
 export const Output = Schema.String
 
+// A crash can leave an unpublished file or a second link to a completed copy.
+// The name alone never proves ownership, so report it without touching it.
+function stagingAdvice(body: string, paths: Iterable<string> = []) {
+  const lines = [body]
+  for (const path of paths) {
+    if (!body.includes(path))
+      lines.push(`Check for a leftover staging file at ${path}. Verify ownership before removing it.`)
+  }
+  return lines.join("\n")
+}
+
 /** The completion notice for a background video job, tagged with its job ID like `<background-result kind="image" id=…>` notices. */
-export function notice(input: { id: string; state: string; body: string }) {
-  return BackgroundResult.render(`kind="video" id="${input.id}" state="${input.state}"`, input.body)
+export function notice(input: { id: string; state: string; body: string; staging?: readonly string[] }) {
+  return BackgroundResult.render(
+    `kind="video" id="${input.id}" state="${input.state}"`,
+    stagingAdvice(input.body, input.staging),
+  )
 }
 
 export interface TrackAuthorization {
@@ -166,7 +180,11 @@ export const track = Effect.fnUntraced(function* (input: {
   readonly title?: string
   readonly authorization?: TrackAuthorization
   readonly overwrites?: readonly string[]
+  readonly staging?: readonly string[]
 }) {
+  const staging = new Set(input.staging)
+  const warnings: string[] = []
+  const report = (text: string) => stagingAdvice([text, ...warnings].join("\n"), staging)
   const auth = input.authorization
   const cwd = auth ? yield* Environment.CurrentWorkingDirectory : undefined
   const run = Effect.gen(function* () {
@@ -235,14 +253,40 @@ export const track = Effect.fnUntraced(function* (input: {
         }
         const content = yield* input.blobs.content(blob.id)
         if (local && !local.file) {
-          yield* writeNewLocalStream(path, content, local)
+          const id = randomUUID()
+          const stage = localStagingPath(local.canonical, id)
+          const checkpoint = () =>
+            input.jobs.checkpointVideoCopy(input.videoID, input.notificationID, { staging: [...staging] })
+          staging.add(stage)
+          yield* checkpoint()
+          const before = warnings.length
+          yield* writeNewLocalStream(path, content, local, { id, onWarning: (message) => warnings.push(message) })
+          if (warnings.length === before) {
+            staging.delete(stage)
+            // Publication succeeded even if the registry is already settling.
+            yield* checkpoint().pipe(Effect.ignore)
+          }
         } else {
-          if (identity) yield* input.jobs.checkpointVideoOverwrite(input.videoID, input.notificationID, identity)
+          if (identity)
+            yield* input.jobs.checkpointVideoCopy(input.videoID, input.notificationID, { overwrite: identity })
           yield* destination.write(path, new Uint8Array())
           yield* content.pipe(Stream.runForEach((chunk) => destination.append(path, chunk)))
         }
         return path
       }).pipe(
+        // Permission.assert tunnels a no-feedback decline as a defect for foreground
+        // tools. This background job can finish its other copies independently.
+        Effect.catchCauseFilter(
+          (cause) => {
+            const [reason] = cause.reasons
+            return cause.reasons.length === 1 &&
+              Cause.isDieReason(reason) &&
+              reason.defect instanceof Permission.DeclinedError
+              ? Result.succeed(reason.defect)
+              : Result.fail(cause)
+          },
+          () => Effect.fail(new Error("Permission declined")),
+        ),
         Effect.match({
           onSuccess: (path) => files.push(path),
           onFailure: (error) => errors.push(`${VideoGeneration.videoPath(input.path, index)}: ${error.message}`),
@@ -260,7 +304,8 @@ export const track = Effect.fnUntraced(function* (input: {
     return `Video request finished. ${saved}`
   }).pipe(
     // The job keeps this text, so a restart can still deliver the outcome.
-    Effect.mapError((error) => new Error(`Video request failed for ${input.path}: ${error.message}`)),
+    Effect.map(report),
+    Effect.mapError((error) => new Error(report(`Video request failed for ${input.path}: ${error.message}`))),
   )
   yield* input.jobs.start({
     id: input.videoID,
@@ -274,6 +319,7 @@ export const track = Effect.fnUntraced(function* (input: {
       path: input.path,
       videoID: input.videoID,
       ...(input.overwrites ? { overwrites: input.overwrites } : {}),
+      ...(input.staging ? { staging: input.staging } : {}),
       ...(auth
         ? {
             target: {
@@ -301,6 +347,7 @@ export const track = Effect.fnUntraced(function* (input: {
       text: notice({
         id: input.videoID,
         state: info.status,
+        staging: [...staging],
         body:
           info.status === "completed"
             ? (info.output ?? "")
