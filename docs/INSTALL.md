@@ -233,23 +233,42 @@ case. A move uses the destination name. If `notes.md` is a symbolic link
 to `body.txt`, the `.md` rules apply. Both names require permission.
 A project formatter receives a disposable `.md` copy only when the target
 is inside the approved workspace. A trusted formatter receives the verified
-path to `body.txt` as `$FILE`.
+path to `body.txt` as `$FILE`. Only trusted formatters can run for local
+files outside the workspace. Neither kind runs for a remote file.
 
-An enabled trusted formatter (including a built-in) that comes before an
-approved project formatter now takes precedence even if its command fails.
-If it fails to start or exits with a nonzero status, ocgnull tries only
-the remaining matching trusted formatters after the save. Earlier versions
-could fall back to a project command here. If no trusted command succeeds,
-the save can finish without formatting. A command that exits successfully
-but removes the file causes an error. Check the current file before retrying.
+**Approving a project formatter can change the first choice.** For local
+workspace files, Write, Edit and Patch consider enabled formatters that
+match the extension in this order.
 
-To select an approved project formatter, give it a distinct name and
-check its executable path before disabling earlier competing formatters in
-trusted configuration. If the built-in `gofmt` takes precedence, merge
+1. Built-ins enabled by trusted configuration. A trusted override of a
+   built-in keeps its place.
+2. Approved project formatters with names distinct from built-ins.
+3. Custom trusted formatters with names distinct from built-ins, including
+   those in global configuration.
+
+An explicit trusted name is reserved even when disabled. An approved
+project formatter that shares a built-in name can take the built-in's
+place if trusted configuration has no explicit entry for that name.
+If the effective trusted setting is `"formatter": false`, the trusted list
+is disabled. Project approvals still apply.
+
+For example, if no enabled built-in matches `.go`, approving `format-go`
+can displace a working global `my-go` formatter. The first valid project
+result wins, even if the text is unchanged or empty. In that case,
+`my-go` never runs. To keep `my-go` first, withhold or revoke the competing
+project approval. To select `format-go`, check its executable path and
+use a distinct name. If the built-in `gofmt` takes precedence, merge
 `"gofmt": { "disabled": true }` into the `formatter` object in
-`$OCGNULL_HOME/config/ocgnull.json`. Keep the approved `format-go` command
-in the workspace. A trusted entry under that same name reserves it, even
-when disabled.
+`$OCGNULL_HOME/config/ocgnull.json`.
+
+If a project command fails to start or exits unsuccessfully, ocgnull tries
+the next match while the file remains unchanged. Once an enabled trusted
+formatter is selected, the file is saved first. If that command fails to
+start or exits unsuccessfully, only later trusted matches can run, after
+the file is verified. This intentionally removes the previous fallback
+to project commands after a save. If all commands fail, the save can
+finish without formatting. A missing or invalid replacement causes an
+error. Inspect the current file before retrying.
 
 Project formatters receive only a disposable copy of the proposed text,
 up to 8 MiB. They never run against the saved file.
@@ -264,13 +283,22 @@ is saved without the project formatter.
 
 ### Recovering a partially applied patch
 
-Patch applies hunks in order. It runs an approved project formatter before
-saving the last change to each file. If another writer changes the file
-during formatting, Patch refuses the conflicting save and stops. Earlier
-hunks may already have changed that same file or other files. Patch leaves
-those changes in place and skips later hunks.
+Patch applies file operations in order. It runs project formatting, when
+selected, before saving the last change to each file. If another writer
+changes the file during formatting, Patch refuses the conflicting save and
+stops. Earlier changes to that file or others stay in place. Later
+operations do not run.
 
-Do not replay the original patch. Use the reported hunk number and completed
-paths to inspect the current files, including both names of any move. Compare
-them with the intended result, preserve concurrent edits, and build a new patch
-containing only the changes still needed. Review its diff before approving it.
+When Patch reports a hunk number, count file-operation sections from one.
+Each `*** Add File`, `*** Update File` or `*** Delete File` starts a new
+section, even for a repeated path. A `*** Move to` line and all `@@` blocks
+belong to their update section. For example, suppose a patch starts with
+two updates. Even if the first update has two `@@` blocks, a conflict in
+the second update reports **hunk 2**. Find it at the second
+`*** Update File` header.
+
+Do not replay the original patch. Inspect the stopped operation and the
+reported completed paths, including both names of any move. Compare the
+current files with the intended result, preserve concurrent edits, and
+build a new patch containing only the changes still needed. Review its diff
+before approving it.
