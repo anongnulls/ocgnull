@@ -29,7 +29,12 @@ export interface Interface {
    * for in 24 hours, or in two of their intervals if longer, are dropped.
    */
   readonly get: <A, E>(input: Input<A, E>) => Effect.Effect<A, E>
-  /** Drops all cached entries so the next read fetches fresh data (e.g. on explicit reload). */
+  /**
+   * Marks every cached entry stale so the next read re-fetches fresh data while preserving both
+   * last-known-good fallback values and in-flight single-flight deduplication.
+   */
+  readonly expire: Effect.Effect<void>
+  /** Drops all cached entries (used by tests to simulate a cold process restart). */
   readonly clear: Effect.Effect<void>
 }
 
@@ -101,11 +106,17 @@ const layer = Layer.effect(
       return yield* Fiber.join(entry.loading as Fiber.Fiber<A, E>)
     })
 
+    const expire = Effect.sync(() => {
+      for (const entry of entries.values()) {
+        if (entry.last) entry.last = { ...entry.last, time: Number.NEGATIVE_INFINITY }
+      }
+    })
+
     const clear = Effect.sync(() => {
       entries.clear()
     })
 
-    return Service.of({ get, clear })
+    return Service.of({ get, expire, clear })
   }),
 )
 

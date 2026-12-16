@@ -249,6 +249,14 @@ function fail(msg) {
       assertThrowsBlocked("https.request(opencode.ai opts.auth #)", () => https.request({ hostname: "opencode.ai", auth: "x#y", path: "/update" }));
       assertThrowsBlocked("https.request(opencode.ai opts.auth ?)", () => https.request({ hostname: "opencode.ai", auth: "x?y", path: "/update" }));
       assertThrowsBlocked("https.request(opencode.ai opts.auth /)", () => https.request({ hostname: "opencode.ai", auth: "x/y", path: "/update" }));
+      assertThrowsBlocked("https.request(opencode.ai dotdot path)", () => https.request({ hostname: "opencode.ai", path: "/update/../console" }));
+      assertThrowsBlocked("https.request(opencode.ai double-slash path)", () => https.request({ hostname: "opencode.ai", path: "//console" }));
+      assertThrowsBlocked("https.request(opencode.ai dot-segment path)", () => https.request({ hostname: "opencode.ai", path: "/console/./api/v2/config" }));
+      assertThrowsBlocked("https.request(opencode.ai non-origin-form path)", () => https.request({ hostname: "opencode.ai", path: "console" }));
+      assertThrowsBlocked("WebSocket(wss opencode.ai dotdot path)", () => new WebSocket("wss://opencode.ai/update/../inference"));
+      await assertRejectsBlocked("fetch(opencode.ai dotdot path)", () => fetch("https://opencode.ai/update/../console"));
+      await assertRejectsBlocked("fetch(opencode.ai double-slash path)", () => fetch("https://opencode.ai//console"));
+      await assertRejectsBlocked("fetch(opencode.ai dot-segment path)", () => fetch("https://opencode.ai/console/./api/v2/config"));
       await new Promise((resolve, reject) => {
         try {
           const req = https.request({ hostname: "opencode.ai", path: "/console", createConnection: () => net.connect(443, "opencode.ai") });

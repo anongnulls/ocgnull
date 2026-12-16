@@ -178,6 +178,16 @@ const layer = Layer.effect(
               return latest.value
             }
             yield* service.update(id, { value })
+            if (
+              value.metadata?.orgID !== current.value.metadata?.orgID ||
+              value.metadata?.server !== current.value.metadata?.server
+            ) {
+              yield* bus.publish(
+                Event.Updated,
+                { integrationID: current.integrationID, credentialID: id },
+                { global: true },
+              )
+            }
             return value
           }),
         ),

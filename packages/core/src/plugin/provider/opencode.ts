@@ -1,6 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
-import { Clock, Duration, Effect, Equal, FiberHandle, Option, Random, Schema, Scope, Semaphore, Stream } from "effect"
+import { Cause, Clock, Duration, Effect, Equal, FiberHandle, Option, Random, Schema, Scope, Semaphore, Stream } from "effect"
 import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
 import type { SessionHttpResponse } from "@opencode/plugin/effect/session"
@@ -110,7 +110,7 @@ class SignedOutError extends Schema.TaggedError<SignedOutError>()("OpencodeConso
   }
 }
 
-function oauth(http: HttpClient.HttpClient, onOrgChanged?: () => Effect.Effect<void>) {
+function oauth(http: HttpClient.HttpClient) {
   return {
     integrationID: Integration.ID.make("opencode"),
     method: {
@@ -172,10 +172,10 @@ function oauth(http: HttpClient.HttpClient, onOrgChanged?: () => Effect.Effect<v
         const token = yield* HttpClientResponse.filterStatusOk(response).pipe(
           Effect.flatMap(HttpClientResponse.schemaBodyJson(Token)),
         )
-        const prevOrgID = typeof credential.metadata?.orgID === "string" ? credential.metadata.orgID : undefined
-        const orgChanged = token.org_id != null && token.org_id !== prevOrgID
         // Persist rotated tokens without depending on discovery requests.
-        const rotated = {
+        // Credential.Service.refresh persists the updated row and broadcasts global Credential.Event.Updated,
+        // which reloads every active Location whose workspace identity changed.
+        return {
           ...credential,
           access: token.access_token,
           refresh: token.refresh_token,
@@ -192,10 +192,6 @@ function oauth(http: HttpClient.HttpClient, onOrgChanged?: () => Effect.Effect<v
                       : token.org_id,
                 },
         }
-        if (orgChanged && onOrgChanged) {
-          yield* onOrgChanged()
-        }
-        return rotated
       }),
     label: (credential) => (typeof credential.metadata?.orgName === "string" ? credential.metadata.orgName : undefined),
   } satisfies IntegrationOAuthMethodRegistration
@@ -215,6 +211,7 @@ export const OpencodePlugin = define<
   | HttpClient.HttpClient
   | Bus.Service
   | Config.Service
+  | Credential.Service
   | InstructionDiscovery.Service
   | SharedCache.Service
   | Skill.Service
@@ -224,7 +221,9 @@ export const OpencodePlugin = define<
   effect: Effect.fn(function* (ctx) {
     const client = yield* HttpClient.HttpClient
     const http = HttpClient.mapRequest(client, HttpClientRequest.setHeader("User-Agent", App.useragent(ctx.app)))
+    const bus = yield* Bus.Service
     const config = yield* Config.Service
+    const credentials = yield* Credential.Service
     const flags = yield* Effect.serviceOption(Flag.Service)
     const discovery = yield* InstructionDiscovery.Service
     const skills = yield* Skill.Service
@@ -254,9 +253,38 @@ export const OpencodePlugin = define<
     // When the last Go-active refusal forced a config refresh; later refusals inside the window reuse its answer.
     let goActiveCheck: number | undefined
     let explainers: Effect.Success<ReturnType<typeof ctx.session.hook>>[] = []
-    // Deferred org-change refresh triggered when OAuth token rotation moves the credential to a different org.
+    // Deferred refresh triggered when a workspace identity changes (e.g. OAuth rotation into a new org
+    // or a credential switch during an in-flight Config reload).
     const orgRefresh = yield* FiberHandle.make<void, never>()
-    let scheduleOrgRefresh: () => Effect.Effect<void> = () => Effect.void
+    let scheduleWorkspaceRefresh: () => Effect.Effect<void> = () => Effect.void
+
+    // Reads the stored workspace identity (server, connection key, orgID) without triggering OAuth token refresh.
+    const storedWorkspace = Effect.fnUntraced(function* (connection: ActiveConnection) {
+      if (!connection) return undefined
+      if (connection.type === "credential") {
+        const stored = yield* credentials.get(connection.id)
+        if (!stored || stored.value.type === "external") return undefined
+        return {
+          workspace: workspaceKey(connection, stored.value),
+          organization: organizationName(stored.value),
+        }
+      }
+      const envKey = process.env[connection.name]
+      if (!envKey) return undefined
+      const envCred = Credential.Key.make({ type: "key", key: envKey })
+      return {
+        workspace: workspaceKey(connection, envCred),
+        organization: undefined,
+      }
+    })
+
+    const matchesActive = Effect.fnUntraced(function* (next: typeof snapshot) {
+      const currentActive = yield* ctx.integration.connection.active("opencode")
+      if (IntegrationConnection.key(currentActive) !== IntegrationConnection.key(next.connection)) return false
+      if (!currentActive) return next.workspace === undefined
+      const current = yield* storedWorkspace(currentActive)
+      return current?.workspace === next.workspace
+    })
 
     const loadDirectGoCatalog = Effect.fnUntraced(function* (
       maxAge: Duration.Input,
@@ -303,8 +331,11 @@ export const OpencodePlugin = define<
         return ctx.integration.connection.status({ integrationID: "opencode", connection, status })
       }
       const allowRemoteLists = process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1"
-      let resolvedWorkspace: string | undefined
-      let resolvedOrg: string | undefined
+      // Determine stored workspace identity before token refresh so a transient refresh transport error
+      // still preserves same-workspace policies (never falling back to connection-only matching).
+      const preResolved = yield* storedWorkspace(connection)
+      let resolvedWorkspace: string | undefined = preResolved?.workspace
+      let resolvedOrg: string | undefined = preResolved?.organization
       return yield* ctx.integration.connection.resolve(connection).pipe(
         Effect.flatMap((credential) => {
           if (!credential || credential.type === "external")
@@ -555,12 +586,15 @@ export const OpencodePlugin = define<
       editor.update("opencode", (integration) => {
         integration.name = "OpenCode"
       })
-      editor.method.update(oauth(http, () => scheduleOrgRefresh()))
+      editor.method.update(oauth(http))
       editor.method.update({ integrationID: "opencode", method: { type: "key", label: "API key (service account)" } })
     })
 
-    snapshot = yield* load()
-    yield* publish(snapshot)
+    const initial = yield* load()
+    if (yield* matchesActive(initial)) {
+      snapshot = initial
+      yield* publish(snapshot)
+    }
     yield* ctx.provider.transform((providers) => {
       const speeds = Option.isSome(flags) ? flags.value.current().model_speeds.enabled : false
       const promotions = Option.isSome(flags) ? flags.value.current().model_promotions.enabled : false
@@ -592,10 +626,9 @@ export const OpencodePlugin = define<
     })
 
     const apply = Effect.fn("OpencodePlugin.apply")(function* (next: typeof snapshot) {
-      // Re-verify the active connection before publishing so a completed load for a previous
-      // account can never overwrite policies or providers after an account switch.
-      const currentActive = yield* ctx.integration.connection.active("opencode")
-      if (IntegrationConnection.key(currentActive) !== IntegrationConnection.key(next.connection)) return
+      // Re-verify both active connection and full workspace identity (server, connection, orgID) before
+      // publishing so a completed load for a previous account or org can never overwrite policies.
+      if (!(yield* matchesActive(next))) return
       snapshot = next
       yield* publish(next)
       yield* guard(next)
@@ -603,6 +636,11 @@ export const OpencodePlugin = define<
         [ctx.provider.reload(), ctx.mcp.reload(), discovery.reload(), skills.reload()],
         { concurrency: 4, discard: true },
       )
+      // If the active connection or org changed while Config/provider reload was committing, immediately
+      // queue a fresh load so the newly active workspace's policies replace the superseded state.
+      if (!(yield* matchesActive(next))) {
+        yield* scheduleWorkspaceRefresh()
+      }
     })
     const refresh = () => loading.withPermit(load().pipe(Effect.andThen(apply)))
     // Annotated: `apply` re-registers the hooks that call `check`, which would otherwise make inference circular.
@@ -686,11 +724,23 @@ export const OpencodePlugin = define<
         { onlyIfMissing: true },
       )
     })
-    scheduleOrgRefresh = () =>
-      FiberHandle.run(
-        orgRefresh,
-        Effect.yieldNow.pipe(Effect.andThen(refresh()), Effect.andThen(poll())),
-      ).pipe(Effect.asVoid)
+    scheduleWorkspaceRefresh = () =>
+      FiberHandle.run(orgRefresh, refresh().pipe(Effect.andThen(poll()))).pipe(Effect.asVoid)
+    yield* bus.subscribe(Credential.Event.Updated).pipe(
+      Stream.filter((event) => event.data.integrationID === "opencode"),
+      Stream.runForEach(() =>
+        Effect.gen(function* () {
+          const active = yield* ctx.integration.connection.active("opencode")
+          const current = yield* storedWorkspace(active)
+          // Reload only when the full workspace identity changed (e.g. OAuth refresh moved the credential
+          // to another org); same-org token rotations keep the current Console config.
+          if (current?.workspace !== snapshot.workspace) {
+            yield* scheduleWorkspaceRefresh()
+          }
+        }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
     yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
     yield* ProviderRefresh.onSwitch("opencode-go", refresh().pipe(Effect.andThen(poll())))
     yield* poll()
@@ -714,7 +764,7 @@ function fetchLiveModels(
   origin: string,
   providerID: "opencode" | "opencode-go",
   value: Credential.Key | Credential.OAuth,
-): Effect.Effect<ModelsDev.Snapshot | undefined> {
+): Effect.Effect<ModelsDev.Snapshot | undefined, unknown> {
   const path = providerID === "opencode-go" ? "/inference/go/openai/v1/models" : "/inference/openai/v1/models"
   const orgID = value.metadata?.orgID
   const headers: Record<string, string> = {
@@ -726,8 +776,11 @@ function fetchLiveModels(
     headers,
   }).pipe(
     Effect.flatMap((response) => {
-      if (response.status < 200 || response.status >= 300) return Effect.succeed(undefined)
-      return HttpClientResponse.schemaBodyJson(LiveModelsResponse)(response).pipe(
+      if (response.status === 401 || response.status === 403 || response.status === 404) {
+        return Effect.succeed(undefined)
+      }
+      return HttpClientResponse.filterStatusOk(response).pipe(
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(LiveModelsResponse)),
         Effect.flatMap((body) => {
           const models: Record<string, unknown> = {}
           for (const item of body.data) {
@@ -747,7 +800,6 @@ function fetchLiveModels(
     }),
     Effect.scoped,
     Effect.timeout(Duration.seconds(5)),
-    Effect.orElseSucceed(() => undefined),
   )
 }
 
@@ -938,7 +990,16 @@ function downloadSkill(http: HttpClient.HttpClient, server: string, slug: string
 }
 
 function persistedRemotePath(workspace: string): string {
-  return path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+  const cacheRoot = path.resolve(Global.Path.cache, "opencode-console")
+  const digest = Hash.sha256(workspace)
+  if (!/^[0-9a-f]{64}$/.test(digest)) {
+    throw new Error("Invalid workspace cache digest")
+  }
+  const file = path.resolve(cacheRoot, `${digest}.json`)
+  if (path.dirname(file) !== cacheRoot) {
+    throw new Error("Persisted cache path escapes cache directory")
+  }
+  return file
 }
 
 function persistRemote(workspace: string, remote: ConfigIntegration.Remote): void {
@@ -1009,6 +1070,7 @@ function poll(
       if (afterSleep >= expiresAt) {
         return yield* Effect.fail(new Error("Device authorization expired"))
       }
+      const remainingMs = Math.max(1, expiresAt - afterSleep)
       const result = yield* post(
         http,
         `${server}/auth/device/token`,
@@ -1019,6 +1081,11 @@ function poll(
         },
         DeviceToken,
         false,
+      ).pipe(
+        Effect.timeout(Duration.millis(remainingMs)),
+        Effect.mapError((cause) =>
+          Cause.isTimeoutError(cause) ? new Error("Device authorization expired") : cause,
+        ),
       )
       if ("access_token" in result) return yield* credential(http, server, result)
       if (result.error === "authorization_pending") return yield* loop(wait)

@@ -22,7 +22,7 @@ export const LocationHandler = HttpApiBuilder.group(Api, "server.location", (han
         }),
       )
       .handle("location.reload", () =>
-        (Option.isSome(sharedCache) ? sharedCache.value.clear : Effect.void).pipe(
+        (Option.isSome(sharedCache) ? sharedCache.value.expire : Effect.void).pipe(
           Effect.andThen(locations.reload),
           Effect.withSpan("LocationServiceMap.reload"),
           Effect.catchCause((cause) =>

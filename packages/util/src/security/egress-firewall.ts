@@ -285,6 +285,29 @@ export function isBannedHost(hostname: string): boolean {
   return false
 }
 
+function extractRawPathname(rawUrl: string): string | undefined {
+  if (/[\x00-\x1f\x7f]/.test(rawUrl) || rawUrl !== rawUrl.trim()) return undefined
+  const schemeEnd = rawUrl.indexOf("://")
+  if (schemeEnd === -1) return undefined
+  const afterAuthority = rawUrl.slice(schemeEnd + 3)
+  const pathStart = afterAuthority.search(/[/?#\\]/)
+  if (pathStart === -1) return ""
+  if (afterAuthority[pathStart] === "\\") return undefined
+  if (afterAuthority[pathStart] !== "/") return ""
+  const rest = afterAuthority.slice(pathStart)
+  const end = rest.search(/[?#]/)
+  return end === -1 ? rest : rest.slice(0, end)
+}
+
+function isSafeOpencodePath(rawUrl: string, parsedPathname: string, allowedPathRe: RegExp): boolean {
+  const rawPath = extractRawPathname(rawUrl)
+  if (rawPath === undefined || rawPath !== parsedPathname) return false
+  if (rawPath.includes("//") || rawPath.includes("\\")) return false
+  if (/(?:^|\/)\.\.?(?:\/|$)/.test(rawPath)) return false
+  if (ENCODED_TRAVERSAL_RE.test(rawPath) || MATRIX_TRAVERSAL_RE.test(rawPath)) return false
+  return allowedPathRe.test(parsedPathname)
+}
+
 export function isOpencodeProviderUrl(rawUrl: string): boolean {
   let parsed: URL
   try {
@@ -296,8 +319,7 @@ export function isOpencodeProviderUrl(rawUrl: string): boolean {
   if (parsed.username !== "" || parsed.password !== "") return false
   if (parsed.port !== "" && parsed.port !== "443") return false
   if (parsed.hostname.toLowerCase() !== "opencode.ai") return false
-  if (ENCODED_TRAVERSAL_RE.test(parsed.pathname) || MATRIX_TRAVERSAL_RE.test(parsed.pathname)) return false
-  return OPENCODE_ALLOWED_PATH_RE.test(parsed.pathname)
+  return isSafeOpencodePath(rawUrl, parsed.pathname, OPENCODE_ALLOWED_PATH_RE)
 }
 
 export function isOpencodeWebSocketUrl(rawUrl: string): boolean {
@@ -311,8 +333,7 @@ export function isOpencodeWebSocketUrl(rawUrl: string): boolean {
   if (parsed.username !== "" || parsed.password !== "") return false
   if (parsed.port !== "" && parsed.port !== "443") return false
   if (parsed.hostname.toLowerCase() !== "opencode.ai") return false
-  if (ENCODED_TRAVERSAL_RE.test(parsed.pathname) || MATRIX_TRAVERSAL_RE.test(parsed.pathname)) return false
-  return OPENCODE_ALLOWED_WS_PATH_RE.test(parsed.pathname)
+  return isSafeOpencodePath(rawUrl, parsed.pathname, OPENCODE_ALLOWED_WS_PATH_RE)
 }
 
 function isPathRestrictedHost(hostname: string): boolean {
@@ -391,11 +412,7 @@ export function checkUrlAllowed(rawUrl: string): { allowed: true } | { allowed: 
       return { allowed: false, reason: "disallowed opencode.ai origin" }
     }
     const allowedPathRe = isWss ? OPENCODE_ALLOWED_WS_PATH_RE : OPENCODE_ALLOWED_PATH_RE
-    if (
-      ENCODED_TRAVERSAL_RE.test(parsed.pathname) ||
-      MATRIX_TRAVERSAL_RE.test(parsed.pathname) ||
-      !allowedPathRe.test(parsed.pathname)
-    ) {
+    if (!isSafeOpencodePath(rawUrl, parsed.pathname, allowedPathRe)) {
       return { allowed: false, reason: "banned opencode.ai path" }
     }
   }
@@ -473,7 +490,8 @@ function buildHttpOptionsUrl(opts: Record<string, unknown>, defaultProtocol: "ht
       : base
         ? `${base.pathname}${base.search}`
         : "/"
-  const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`
+  // Preserve non-origin-form opts.path as a visibly non-canonical segment so path-restricted hosts fail closed.
+  const normalizedPath = reqPath === "" ? "/" : reqPath.startsWith("/") ? reqPath : `/./${reqPath}`
   const authPrefix =
     typeof opts.auth === "string" && opts.auth.length > 0
       ? `${encodeUserinfo(opts.auth)}@`
@@ -797,8 +815,9 @@ export function installEgressFirewall(): void {
     const GuardedWebSocket = new Proxy(OrigWebSocket, {
       construct(target, args, newTarget) {
         const raw = tryGetIntrinsicUrlHref(args[0]) ?? String(args[0] ?? "")
-        // Parse via WHATWG URL first so leading whitespace and embedded \t/\n/\r are stripped
-        // before upgrading http(s): -> ws(s):, and forward the canonical URL to eliminate parser differentials.
+        // Validate the raw URL before normalization so path traversal / non-canonical segments fail closed,
+        // then normalize http(s): -> ws(s): and validate the effective WebSocket URL as well.
+        assertAllowedUrl(raw)
         let effectiveWsUrl = raw
         try {
           const parsed = new URL(raw)
