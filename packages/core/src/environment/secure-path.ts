@@ -106,6 +106,8 @@ export interface LocalPath {
   readonly anchor: string
   readonly parent: BigIntStats
   readonly link?: LocalPath
+  /** A regular file occupied a required directory when this path was resolved. */
+  readonly hasFileAncestor?: boolean
   directory?: BigIntStats
   file?: BigIntStats
   created?: BigIntStats
@@ -120,13 +122,18 @@ export async function resolveLocalPath(requested: string): Promise<LocalPath> {
   const suffix: string[] = []
   let current = requested
   let original: BigIntStats | undefined
+  let hasFileAncestor = false
   while (true) {
     const info = await inspect(current).catch((cause) => {
       if (!missing(cause) && (cause as NodeJS.ErrnoException)?.code !== "ENOTDIR") throw cause
     })
     if (!suffix.length) original = info || undefined
-    // A patch may delete a regular file before adding a directory in its place.
-    if (info && (!suffix.length || !info.isFile())) break
+    if (info) {
+      if (!suffix.length || !info.isFile()) break
+      // A patch may remove this file before adding a directory in its place.
+      // Keep resolving for that case, but retain the conflict for preflight checks.
+      hasFileAncestor = true
+    }
     const parent = path.dirname(current)
     if (parent === current) throw changed()
     suffix.unshift(path.basename(current))
@@ -150,7 +157,7 @@ export async function resolveLocalPath(requested: string): Promise<LocalPath> {
   const parent = await inspect(anchor)
   const file = suffix.length ? undefined : await inspect(real)
   if (!parent.isDirectory() || file?.isSymbolicLink()) throw changed()
-  if (!original?.isSymbolicLink()) return { requested, canonical, anchor, parent, file }
+  if (!original?.isSymbolicLink()) return { requested, canonical, anchor, parent, file, hasFileAncestor }
   // An unlink removes the directory entry, never the symlink's referent.
   const source = await realLocalPath(path.dirname(requested))
   const link = {

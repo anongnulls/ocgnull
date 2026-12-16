@@ -386,6 +386,42 @@ describe("generate_video", () => {
     }),
   )
 
+  it.effect("rejects a regular file in the output directory chain before submitting a video", () =>
+    Effect.gen(function* () {
+      yield* videoModel("test", "director")
+      const { run, notice, directory } = yield* setup()
+      const folder = path.join(directory, "folder")
+      const blocker = path.join(folder, "file")
+      yield* Effect.promise(() => fs.mkdir(folder))
+      yield* Effect.promise(() => fs.writeFile(blocker, "keep"))
+      const blocked = ["folder/file/out.mp4", "folder/file/new/deeper/out.mp4"]
+      const valid = ["new/nested/out.mp4"]
+      if (process.platform !== "win32") {
+        yield* Effect.promise(() => fs.symlink(folder, path.join(directory, "alias")))
+        yield* Effect.promise(() => fs.symlink(blocker, path.join(directory, "file-alias")))
+        blocked.push("alias/file/child/out.mp4", "file-alias/out.mp4")
+        valid.push("alias/new/nested/out.mp4")
+      }
+      for (const file of blocked) {
+        const result = yield* run({ prompt: "blocked", path: file })
+        expect(result.status).toBe("error")
+        if (file.startsWith("folder/")) expect(result.error?.message).toContain("A file blocks the output directory")
+      }
+      expect(fixture.starts).toEqual([])
+      expect(fixture.assertions.some((item) => item.action === "edit")).toBe(false)
+      expect(yield* (yield* Job.Service).pendingBackground).toEqual([])
+      expect(yield* Effect.promise(() => fs.readFile(blocker, "utf8"))).toBe("keep")
+
+      for (const file of valid) {
+        const output = path.join(directory, file)
+        const result = yield* run({ prompt: "new", path: file })
+        expect(yield* notice(result)).toContain(`Saved video: ${output}`)
+        expect(new Uint8Array(yield* Effect.promise(() => fs.readFile(output)))).toEqual(Uint8Array.of(...MP4, 0))
+      }
+      expect(fixture.starts).toHaveLength(valid.length)
+    }),
+  )
+
   it.effect("enforces edit deny and overwrite checks on derived -1 outputs and blocks workspace-root escapes", () =>
     Effect.gen(function* () {
       yield* videoModel("test", "director")
