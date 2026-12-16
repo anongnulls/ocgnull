@@ -3178,11 +3178,13 @@ describe("V2 mini transport", () => {
     events.push(connected())
     const client = sdk({ streams: [events] })
     const ui = footer()
+    const statusUpdates: PendingSession[][] = []
     const transport = await createSessionTransport({
       sdk: client,
       sessionID: "ses_1",
       thinking: false,
       footer: ui.api,
+      onProgramStatus: (sessions) => statusUpdates.push(sessions),
     })
     let request: Parameters<OpenCodeClient["session"]["shell"]>[0] | undefined
     spyOn(client.session, "shell").mockImplementation((input) => {
@@ -3253,6 +3255,8 @@ describe("V2 mini transport", () => {
       },
     ])
     expect(ui.events).toContainEqual({ type: "stream.patch", patch: { phase: "running", status: "running shell" } })
+    expect(statusUpdates).toContainEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    expect(statusUpdates.at(-1)).toEqual([])
     await transport.close()
   })
 
