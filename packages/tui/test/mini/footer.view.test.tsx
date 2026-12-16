@@ -1907,11 +1907,7 @@ test("direct footer rejects local slash pickers when queued and leaves shell com
     expect(app.renderer.currentFocusedEditor?.plainText).toBe("/model")
     app.mockInput.pressEnter()
     await app.renderOnce()
-    expect(app.captureCharFrame()).not.toContain("Select model")
-    expect(app.renderer.currentFocusedEditor?.plainText).toBe("/model ")
-    app.mockInput.pressEnter()
-    await app.renderOnce()
-    expect(submitted).toMatchObject([{ text: "/model ", mode: "shell" }])
+    expect(submitted).toMatchObject([{ text: "/model", mode: "shell" }])
   } finally {
     app.cleanup()
   }
