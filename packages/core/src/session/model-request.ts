@@ -32,6 +32,7 @@ import type { Content } from "@opencode/schema/tool"
 import { Cause, Context, Effect, Layer, Option, Result, Stream } from "effect"
 import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { isOpencodeProviderUrl } from "@opencode/util/security/egress-firewall"
 import { App } from "../app.js"
 import { Instructions } from "../instructions/index.js"
 import { Mime } from "../mime.js"
@@ -497,12 +498,18 @@ export const layer = Layer.effect(
       ) as GenerationOptionsFields
       const native = Object.fromEntries(entries.filter(([k]) => !Object.hasOwn(GenerationOptions.fields, k)))
       const affinity = SessionAffinity.get(session)
+      const sendOpencodeSession =
+        model.ref.providerID === "opencode" ||
+        model.ref.providerID === "opencode-go" ||
+        (model.model.api.baseURL !== undefined && isOpencodeProviderUrl(model.model.api.baseURL))
       const base = ai.request({
         model: model.model,
         http: {
           // ocgnull: zero identifying x-opencode-* / x-session-* / User-Agent headers by default.
-          // Explicit user-configured provider/model headers in config are preserved.
-          headers: {},
+          // OpenCode hosted inference (OpenCode Go) requires an opaque per-session x-opencode-session
+          // header for routing and prompt caching; outbound scrubbing still restricts it strictly to
+          // opencode.ai/{console,inference,zen}.
+          headers: sendOpencodeSession ? { "x-opencode-session": affinity } : {},
           fetch: model.fetch,
         },
         // TODO: Persist cache lineage so nested forks reuse the root session's cache key.

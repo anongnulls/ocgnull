@@ -21,6 +21,7 @@ import { Money } from "@opencode/schema/money"
 import { absurd, Context, Effect, Layer, Schema, Stream } from "effect"
 import { HttpClient } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { isOpencodeProviderUrl } from "@opencode/util/security/egress-firewall"
 import { App } from "./app.js"
 import { AIHttpClient, aiClient, aiHttpClient } from "./effect/app-node-platform.js"
 import { Integration } from "./integration.js"
@@ -149,12 +150,19 @@ export const layer = Layer.effect(
       if (!resolved && input.model) return yield* missing(input.model, "chat")
       if (!resolved)
         return yield* new UnavailableError({ message: "No model specified and no supported model is available" })
+      const sendOpencodeSession =
+        resolved.ref.providerID === "opencode" ||
+        resolved.ref.providerID === "opencode-go" ||
+        (resolved.model.api.baseURL !== undefined && isOpencodeProviderUrl(resolved.model.api.baseURL))
       const response = yield* llm
         .generate(
           ai.request({
             model: resolved.model,
             prompt: input.prompt,
-            http: { headers: {}, fetch: resolved.fetch },
+            http: {
+              headers: sendOpencodeSession ? { "x-opencode-session": `ses_${crypto.randomUUID().replaceAll("-", "")}` } : {},
+              fetch: resolved.fetch,
+            },
           }),
         )
         .pipe(

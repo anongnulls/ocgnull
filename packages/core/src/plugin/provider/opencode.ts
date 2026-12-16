@@ -19,9 +19,12 @@ import { ConfigProviderPlugin } from "../../config/plugin/provider.js"
 import { SkillFile } from "../../config/plugin/skill-file.js"
 import { ConsoleAccess } from "../../console-access.js"
 import { Credential } from "../../credential.js"
+import { Flag } from "../../flag.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Integration } from "../../integration.js"
 import { IntegrationConnection } from "../../integration/connection.js"
+import { Model } from "../../model.js"
+import { ModelsDev } from "../../models-dev.js"
 import { Provider } from "../../provider.js"
 import { AbsolutePath } from "../../schema.js"
 import { SharedCache } from "../../shared-cache.js"
@@ -73,6 +76,10 @@ const SkillBundle = Schema.Struct({
   slug: Schema.String,
   files: Schema.Array(Schema.Struct({ path: Schema.String, content: Schema.String })),
 })
+const LiveModelsResponse = Schema.Struct({
+  data: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+})
+type DiscoveredCatalog = Readonly<Record<string, ModelsDev.Snapshot>>
 type ConsoleSkill = { readonly skill: Skill.Info; readonly files: Record<string, string> }
 type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>> & {
   readonly instructions: (typeof ConsoleInstructions.Type)["instructions"]
@@ -202,6 +209,7 @@ export const OpencodePlugin = define<
     const client = yield* HttpClient.HttpClient
     const http = HttpClient.mapRequest(client, HttpClientRequest.setHeader("User-Agent", App.useragent(ctx.app)))
     const config = yield* Config.Service
+    const flags = yield* Effect.serviceOption(Flag.Service)
     const discovery = yield* InstructionDiscovery.Service
     const skills = yield* Skill.Service
     const cache = yield* SharedCache.Service
@@ -213,7 +221,10 @@ export const OpencodePlugin = define<
       remote: ConsoleConfig | undefined
       connection: ActiveConnection
       organization: string | undefined
-    } = { remote: undefined, connection: undefined, organization: undefined }
+      // Live v2 model definitions fetched from authenticated opencode.ai/inference/{go/,}openai/v1/models
+      // so newly released OpenCode & OpenCode Go models appear without querying models.dev.
+      catalog: DiscoveredCatalog
+    } = { remote: undefined, connection: undefined, organization: undefined, catalog: {} }
     let instructions: InstructionDiscovery.File[] = []
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
     let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
@@ -227,12 +238,42 @@ export const OpencodePlugin = define<
     let goActiveCheck: number | undefined
     let explainers: Effect.Success<ReturnType<typeof ctx.session.hook>>[] = []
 
+    const loadDirectGoCatalog = Effect.fnUntraced(function* (
+      maxAge: Duration.Input,
+      force: boolean,
+    ): Effect.fn.Return<ModelsDev.Snapshot | undefined> {
+      const goConnection = yield* ctx.integration.connection.active("opencode-go")
+      if (!goConnection) return undefined
+      const goCredential = yield* ctx.integration.connection
+        .resolve(goConnection)
+        .pipe(Effect.orElseSucceed(() => undefined))
+      if (!goCredential || goCredential.type === "external") return undefined
+      const secret = goCredential.type === "oauth" ? goCredential.access : goCredential.key
+      const origin = inferenceOrigin(ConsoleAccess.server(goCredential))
+      if (!origin) return undefined
+      return yield* cache
+        .get({
+          key: `opencode-models:opencode-go:direct:${origin}:${SharedCache.fingerprint(secret)}`,
+          interval: maxAge,
+          force,
+          load: fetchLiveModels(http, origin, "opencode-go", goCredential),
+        })
+        .pipe(Effect.orElseSucceed(() => undefined))
+    })
+
     // Every project signed in to the same workspace shares one fetch, reused while it is younger than `maxAge`.
     const load = Effect.fn("OpencodePlugin.load")(function* (maxAge: Duration.Input = pollInterval, force = false) {
       const connection = yield* ctx.integration.connection.active("opencode")
       if (!connection) {
         reported = undefined
-        return { remote: undefined, connection, organization: undefined }
+        const directGo = yield* loadDirectGoCatalog(maxAge, force)
+        const catalog: DiscoveredCatalog = directGo ? { "opencode-go": directGo } : {}
+        return {
+          remote: undefined,
+          connection,
+          organization: undefined,
+          catalog,
+        }
       }
       const status = (status: IntegrationConnection.Status | undefined) => {
         reported = status
@@ -242,7 +283,7 @@ export const OpencodePlugin = define<
       return yield* ctx.integration.connection.resolve(connection).pipe(
         Effect.flatMap((credential) => {
           if (!credential || credential.type === "external")
-            return Effect.succeed({ remote: undefined, connection, organization: undefined })
+            return Effect.succeed({ remote: undefined, connection, organization: undefined, catalog: {} })
           const workspace = workspaceKey(connection, credential)
           // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
           // holds back the config and its policies. `SharedCache` already logs the failure.
@@ -289,11 +330,46 @@ export const OpencodePlugin = define<
                     ).pipe(Effect.map((lists): ConsoleConfig => ({ ...remote, ...lists })))
                   : Effect.succeed(remote && { ...remote, instructions: [], skills: [] }),
               ),
-              Effect.map((remote) => ({
-                remote,
-                connection,
-                organization: organizationName(credential),
-              })),
+              Effect.flatMap((remote) =>
+                Effect.gen(function* () {
+                  const catalog: Record<string, ModelsDev.Snapshot> = {}
+                  const origin = inferenceOrigin(ConsoleAccess.server(credential))
+                  const targets = origin
+                    ? (["opencode-go", "opencode"] as const).filter((id) => Boolean(remote?.providers?.[id]))
+                    : []
+                  if (origin && targets.length > 0) {
+                    const loaded = yield* Effect.forEach(
+                      targets,
+                      (providerID) =>
+                        cache
+                          .get({
+                            key: `opencode-models:${providerID}:${workspace}`,
+                            interval: maxAge,
+                            force,
+                            load: fetchLiveModels(http, origin, providerID, credential),
+                          })
+                          .pipe(
+                            Effect.orElseSucceed(() => undefined),
+                            Effect.map((snap) => [providerID, snap] as const),
+                          ),
+                      { concurrency: 2 },
+                    )
+                    for (const [providerID, snap] of loaded) {
+                      if (snap) catalog[providerID] = snap
+                    }
+                  }
+                  if (!catalog["opencode-go"]) {
+                    const directGo = yield* loadDirectGoCatalog(maxAge, force)
+                    if (directGo) catalog["opencode-go"] = directGo
+                  }
+                  return {
+                    remote,
+                    connection,
+                    organization: organizationName(credential),
+                    catalog,
+                  }
+                }),
+              ),
             )
         }),
         Effect.tap(() => status(undefined)),
@@ -306,8 +382,13 @@ export const OpencodePlugin = define<
             // A load that fails for the connection already in place keeps its last config: dropping it
             // would lift organization policy while personal credentials keep working.
             return IntegrationConnection.key(connection) === IntegrationConnection.key(snapshot.connection)
-              ? { remote: snapshot.remote, connection, organization: snapshot.organization }
-              : { remote: undefined, connection, organization: undefined }
+              ? {
+                  remote: snapshot.remote,
+                  connection,
+                  organization: snapshot.organization,
+                  catalog: snapshot.catalog,
+                }
+              : { remote: undefined, connection, organization: undefined, catalog: {} }
           }),
         ),
       )
@@ -413,6 +494,27 @@ export const OpencodePlugin = define<
     snapshot = yield* load()
     yield* publish(snapshot)
     yield* ctx.provider.transform((providers) => {
+      const speeds = Option.isSome(flags) ? flags.value.current().model_speeds.enabled : false
+      const promotions = Option.isSome(flags) ? flags.value.current().model_promotions.enabled : false
+      for (const [providerID, discovered] of Object.entries(snapshot.catalog)) {
+        const viewed = ModelsDev.view([discovered], speeds, promotions)[0]
+        if (!viewed) continue
+        const models = viewed.models.filter(
+          (model) => model.status !== "deprecated" && ((model.type ?? "chat") !== "chat" || Model.supportsText(model)),
+        )
+        if (!providers.get(providerID)) {
+          providers.add({
+            info: { ...viewed.info, integrationID: Integration.ID.make(providerID) },
+            models,
+          })
+          continue
+        }
+        for (const model of models) {
+          providers.models.update(providerID, model.id, (target) => {
+            Object.assign(target, structuredClone(model))
+          })
+        }
+      }
       if (integrated) ConfigProviderPlugin.integrate(providers, integrated)
     })
     yield* discovery.transform((editor) => instructions.forEach((file) => editor.add(file)))
@@ -512,9 +614,62 @@ export const OpencodePlugin = define<
       )
     })
     yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
+    yield* ProviderRefresh.onSwitch("opencode-go", refresh().pipe(Effect.andThen(poll())))
     yield* poll()
   }),
 })
+
+function inferenceOrigin(server: string): string | undefined {
+  try {
+    const parsed = new URL(server)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined
+    return parsed.origin
+  } catch {
+    return undefined
+  }
+}
+
+function fetchLiveModels(
+  http: HttpClient.HttpClient,
+  origin: string,
+  providerID: "opencode" | "opencode-go",
+  value: Credential.Key | Credential.OAuth,
+): Effect.Effect<ModelsDev.Snapshot | undefined> {
+  const path = providerID === "opencode-go" ? "/inference/go/openai/v1/models" : "/inference/openai/v1/models"
+  const orgID = value.metadata?.orgID
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${value.type === "oauth" ? value.access : value.key}`,
+    ...(typeof orgID === "string" ? { "x-opencode-org-id": orgID } : {}),
+  }
+  return ConsoleAccess.request(http, {
+    url: `${origin}${path}`,
+    headers,
+  }).pipe(
+    Effect.flatMap((response) => {
+      if (response.status < 200 || response.status >= 300) return Effect.succeed(undefined)
+      return HttpClientResponse.schemaBodyJson(LiveModelsResponse)(response).pipe(
+        Effect.flatMap((body) => {
+          const models: Record<string, unknown> = {}
+          for (const item of body.data) {
+            if (typeof item.id === "string" && item.id.length > 0) models[item.id] = item
+          }
+          if (Object.keys(models).length === 0) return Effect.succeed(undefined)
+          return ModelsDev.decodeCatalogObject({
+            [providerID]: {
+              id: providerID,
+              name: providerID === "opencode-go" ? "OpenCode Go" : "OpenCode",
+              env: ["OPENCODE_API_KEY"],
+              models,
+            },
+          }).pipe(Effect.map((snapshots) => snapshots[0]))
+        }),
+      )
+    }),
+    Effect.scoped,
+    Effect.timeout(Duration.seconds(5)),
+    Effect.orElseSucceed(() => undefined),
+  )
+}
 
 function fetchConfig(http: HttpClient.HttpClient, value: Credential.Key | Credential.OAuth) {
   return ConsoleAccess.request(http, {

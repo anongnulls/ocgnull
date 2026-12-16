@@ -46,7 +46,7 @@ function fail(msg) {
 {
   const fwTest = `
     // Importing egress-firewall must self-install immediately (zero ESM load race)
-    import { checkUrlAllowed, checkHostAllowed, isOpencodeProviderUrl } from ${JSON.stringify(
+    import { checkUrlAllowed, checkHostAllowed, isOpencodeProviderUrl, isOpencodeWebSocketUrl } from ${JSON.stringify(
       path.join(ROOT, "packages/util/src/security/egress-firewall.ts"),
     )};
     import { scrubOutboundHeaders } from ${JSON.stringify(
@@ -110,8 +110,9 @@ function fail(msg) {
       if (checkUrlAllowed(u).allowed) throw new Error("Expected blocked: " + JSON.stringify(u));
     }
 
-    // Authenticated OpenCode subscription/inference paths on apex opencode.ai are allowed by default (HTTPS only),
-    // while non-provider paths and all *.opencode.ai subdomains remain blocked.
+    // Authenticated OpenCode subscription/inference paths on apex opencode.ai are allowed by default
+    // (HTTPS on /console, /inference, /zen; WSS strictly on /inference, /zen), while non-provider paths
+    // and all *.opencode.ai subdomains remain blocked.
     for (const u of [
       "https://opencode.ai/console/auth/device/code",
       "https://opencode.ai/inference/openai/v1/responses",
@@ -121,23 +122,51 @@ function fail(msg) {
       if (!checkUrlAllowed(u).allowed) throw new Error("Expected OpenCode provider URL allowed: " + u);
       if (!isOpencodeProviderUrl(u)) throw new Error("Expected isOpencodeProviderUrl true: " + u);
     }
+    for (const u of [
+      "wss://opencode.ai/inference/go/openai/v1/responses",
+      "wss://opencode.ai/inference/openai/v1/responses",
+      "wss://opencode.ai/zen/go/v1/responses",
+    ]) {
+      if (!checkUrlAllowed(u).allowed) throw new Error("Expected OpenCode inference WebSocket URL allowed: " + u);
+      if (!isOpencodeWebSocketUrl(u)) throw new Error("Expected isOpencodeWebSocketUrl true: " + u);
+    }
+    for (const u of [
+      "wss://opencode.ai/console",
+      "wss://opencode.ai/ws",
+      "ws://opencode.ai/inference/go/openai/v1/responses",
+      "wss://models.opencode.ai/inference/go/openai/v1/responses",
+    ]) {
+      if (checkUrlAllowed(u).allowed) throw new Error("Expected disallowed OpenCode WebSocket URL blocked: " + u);
+      if (isOpencodeWebSocketUrl(u)) throw new Error("Expected isOpencodeWebSocketUrl false: " + u);
+    }
     if (isOpencodeProviderUrl("https://opencode.ai/update")) throw new Error("Update URL matched provider URL");
     if (isOpencodeProviderUrl("http://127.0.0.1:18480/v1")) throw new Error("Loopback matched provider URL");
 
-    // Verify x-opencode-org-id is preserved ONLY when preserveOpencodeOrgId=true (opencode.ai provider URLs),
-    // while all other x-opencode-* headers remain stripped everywhere.
+    // Verify x-opencode-org-id and x-opencode-session are preserved ONLY when explicitly opted in for
+    // opencode.ai provider URLs, while all other x-opencode-* headers remain stripped everywhere.
     {
       const opencodeHeaders = scrubOutboundHeaders(
-        new Headers({ "x-opencode-org-id": "wrk_123", "x-opencode-session": "sess_1", "x-opencode-request": "req_1" }),
-        { preserveOpencodeOrgId: true },
+        new Headers({
+          "x-opencode-org-id": "wrk_123",
+          "x-opencode-session": "ses_opaque_1",
+          "x-opencode-request": "req_1",
+          "x-opencode-project": "proj_1",
+          "x-opencode-client": "opencode",
+        }),
+        { preserveOpencodeOrgId: true, preserveOpencodeSession: true },
       );
       if (opencodeHeaders.get("x-opencode-org-id") !== "wrk_123") throw new Error("x-opencode-org-id dropped for opencode.ai");
-      if (opencodeHeaders.has("x-opencode-session") || opencodeHeaders.has("x-opencode-request")) {
-        throw new Error("Identifying x-opencode-* headers leaked on opencode.ai");
+      if (opencodeHeaders.get("x-opencode-session") !== "ses_opaque_1") throw new Error("x-opencode-session dropped for opencode.ai");
+      if (
+        opencodeHeaders.has("x-opencode-request") ||
+        opencodeHeaders.has("x-opencode-project") ||
+        opencodeHeaders.has("x-opencode-client")
+      ) {
+        throw new Error("Non-required x-opencode-* headers leaked on opencode.ai");
       }
       const otherHeaders = scrubOutboundHeaders(
-        new Headers({ "x-opencode-org-id": "wrk_123", "x-opencode-session": "sess_1" }),
-        { preserveOpencodeOrgId: false },
+        new Headers({ "x-opencode-org-id": "wrk_123", "x-opencode-session": "ses_opaque_1" }),
+        { preserveOpencodeOrgId: false, preserveOpencodeSession: false },
       );
       if (otherHeaders.has("x-opencode-org-id") || otherHeaders.has("x-opencode-session")) {
         throw new Error("x-opencode-* headers leaked to non-opencode.ai host");

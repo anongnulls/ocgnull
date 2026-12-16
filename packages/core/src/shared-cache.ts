@@ -29,6 +29,8 @@ export interface Interface {
    * for in 24 hours, or in two of their intervals if longer, are dropped.
    */
   readonly get: <A, E>(input: Input<A, E>) => Effect.Effect<A, E>
+  /** Drops all cached entries so the next read fetches fresh data (e.g. on explicit reload). */
+  readonly clear: Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SharedCache") {}
@@ -99,7 +101,11 @@ const layer = Layer.effect(
       return yield* Fiber.join(entry.loading as Fiber.Fiber<A, E>)
     })
 
-    return Service.of({ get })
+    const clear = Effect.sync(() => {
+      entries.clear()
+    })
+
+    return Service.of({ get, clear })
   }),
 )
 

@@ -5,14 +5,19 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Credential } from "@opencode/core/credential"
 import { AIHttpClient, aiHttpClient } from "@opencode/core/effect/app-node-platform"
 import { App } from "@opencode/core/app"
+import { Generate } from "@opencode/core/generate"
 import { Integration } from "@opencode/core/integration"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { OpencodePlugin } from "@opencode/core/plugin/provider/opencode"
 import { Provider } from "@opencode/core/provider"
+import { SharedCache } from "@opencode/core/shared-cache"
+import { AI, LanguageModel } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { withEnv } from "../fixture/env"
 import { drain } from "../lib/clock"
 import { testEffect } from "../lib/effect"
@@ -208,7 +213,151 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     }),
   )
 
-  test("AIHttpClient preserves x-opencode-org-id only on https://opencode.ai/{console,inference,zen}", async () => {
+  it.effect("discovers newly released OpenCode Go models from /inference/go/openai/v1/models while honoring Console disabled flags", () =>
+    Effect.gen(function* () {
+      const seenPaths: string[] = []
+      const liveModelSpec = (id: string, name: string) => ({
+        id,
+        type: "chat",
+        name,
+        release_date: "2026-12-15",
+        modalities: { input: ["text"], output: ["text"] },
+        capabilities: { tools: { supported: true }, reasoning: { supported: true, effort: ["low", "high"] } },
+        limit: { context: 128000, output: 16384 },
+        cost: { text: { input: { price: 0.2 }, output: { price: 0.8 } } },
+        api: {
+          "chat-completions": {
+            base_url: "https://opencode.ai/inference/go/openai/v1",
+            sdk: { opencodeai: "@opencode/ai/providers/openai-compatible" },
+          },
+        },
+        recommended_api: "chat-completions",
+      })
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        seenPaths.push(url.pathname)
+        if (url.pathname === "/api/v2/config") {
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: "OpenCode Go",
+                headers: { "x-opencode-org-id": "wrk_live" },
+                models: {
+                  "brand-new-disabled-go": { disabled: true },
+                },
+              },
+            },
+          })
+        }
+        if (url.pathname === "/inference/go/openai/v1/models") {
+          expect(req.headers.get("authorization")).toBe("Bearer live_tok")
+          expect(req.headers.get("x-opencode-org-id")).toBe("wrk_live")
+          return Response.json({
+            object: "list",
+            data: [
+              liveModelSpec("brand-new-go-model", "Brand New Go Model"),
+              liveModelSpec("brand-new-disabled-go", "Brand New Disabled Go"),
+            ],
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const credentials = yield* Credential.Service
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("device"),
+          access: "live_tok",
+          refresh: "live_ref",
+          expires: Date.now() + 3600_000,
+          metadata: { server: "http://127.0.0.1:19999", orgID: "wrk_live", orgName: "Personal" },
+        }),
+      })
+
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+
+      const models = yield* Model.Service
+      const available = yield* models.available()
+      expect(available.some((m) => m.providerID === "opencode-go" && m.id === "brand-new-go-model")).toBe(true)
+      expect(available.some((m) => m.providerID === "opencode-go" && m.id === "brand-new-disabled-go")).toBe(false)
+      expect(seenPaths).toContain("/inference/go/openai/v1/models")
+
+      // SharedCache.clear forces a fresh fetch on reload.
+      const cache = yield* SharedCache.Service
+      const beforeClear = seenPaths.filter((p) => p === "/api/v2/config").length
+      yield* cache.clear
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+      expect(seenPaths.filter((p) => p === "/api/v2/config").length).toBeGreaterThan(beforeClear)
+    }),
+  )
+
+  it.effect("discovers live Go models for direct opencode-go API key connections", () =>
+    Effect.gen(function* () {
+      const seenPaths: string[] = []
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        seenPaths.push(url.pathname)
+        if (url.pathname === "/inference/go/openai/v1/models") {
+          expect(req.headers.get("authorization")).toBe("Bearer go_direct_key")
+          return Response.json({
+            object: "list",
+            data: [
+              {
+                id: "direct-go-fresh-model",
+                type: "chat",
+                name: "Direct Go Fresh Model",
+                release_date: "2026-12-15",
+                modalities: { input: ["text"], output: ["text"] },
+                capabilities: { tools: { supported: true }, reasoning: { supported: false } },
+                limit: { context: 64000, output: 8192 },
+                cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+                api: {
+                  "chat-completions": {
+                    base_url: "https://opencode.ai/inference/go/openai/v1",
+                    sdk: { opencodeai: "@opencode/ai/providers/openai-compatible" },
+                  },
+                },
+                recommended_api: "chat-completions",
+              },
+            ],
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const integrations = yield* Integration.Service
+      yield* integrations.transform((editor) => {
+        editor.update(Integration.ID.make("opencode-go"), (item) => {
+          item.name = "OpenCode Go"
+        })
+        editor.method.update({ integrationID: Integration.ID.make("opencode-go"), method: { type: "key" } })
+      })
+
+      const credentials = yield* Credential.Service
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode-go"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "go_direct_key",
+          metadata: { server: "http://127.0.0.1:19999" },
+        }),
+      })
+
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+
+      const models = yield* Model.Service
+      const available = yield* models.available()
+      expect(available.some((m) => m.providerID === "opencode-go" && m.id === "direct-go-fresh-model")).toBe(true)
+      expect(seenPaths).toContain("/inference/go/openai/v1/models")
+    }),
+  )
+
+  test("AIHttpClient preserves x-opencode-org-id and x-opencode-session only on https://opencode.ai/{console,inference,zen}", async () => {
     const seen: { url: string; headers: Record<string, string> }[] = []
     const stubClient = HttpClient.make((request) =>
       Effect.sync(() => {
@@ -223,7 +372,9 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           HttpClientRequest.post("https://opencode.ai/inference/go/openai/v1/chat/completions").pipe(
             HttpClientRequest.setHeaders({
               "x-opencode-org-id": "wrk_go",
-              "x-opencode-session": "sess_leak",
+              "x-opencode-session": "ses_opaque_123",
+              "x-opencode-project": "proj_leak",
+              "x-opencode-client": "opencode",
               "x-stainless-os": "Linux",
             }),
           ),
@@ -232,7 +383,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           HttpClientRequest.post("https://api.openai.com/v1/responses").pipe(
             HttpClientRequest.setHeaders({
               "x-opencode-org-id": "wrk_go",
-              "x-opencode-session": "sess_leak",
+              "x-opencode-session": "ses_opaque_123",
             }),
           ),
         )
@@ -250,11 +401,114 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     )
     expect(seen).toHaveLength(2)
     expect(seen[0]?.headers["x-opencode-org-id"]).toBe("wrk_go")
-    expect(seen[0]?.headers["x-opencode-session"]).toBeUndefined()
+    expect(seen[0]?.headers["x-opencode-session"]).toBe("ses_opaque_123")
+    expect(seen[0]?.headers["x-opencode-project"]).toBeUndefined()
+    expect(seen[0]?.headers["x-opencode-client"]).toBeUndefined()
     expect(seen[0]?.headers["x-stainless-os"]).toBeUndefined()
     expect(seen[0]?.headers["user-agent"]).toBe("client")
     expect(seen[1]?.headers["x-opencode-org-id"]).toBeUndefined()
     expect(seen[1]?.headers["x-opencode-session"]).toBeUndefined()
     expect(seen[1]?.headers["user-agent"]).toBe("client")
+  })
+
+  test("Generate.text injects opaque x-opencode-session for opencode-go and omits it for other providers", async () => {
+    const seen: { url: string; session?: string }[] = []
+    const stubHttp = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          const session = request.headers["x-opencode-session"]
+          seen.push({ url: request.url, session })
+          if (request.url.includes("opencode.ai/inference/go") && !session) {
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json(
+                { error: { type: "MissingSessionID", message: "Request is missing x-opencode-session" } },
+                { status: 400 },
+              ),
+            )
+          }
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              `data: ${JSON.stringify({
+                id: "chatcmpl_1",
+                object: "chat.completion.chunk",
+                created: 1,
+                model: "test",
+                choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }],
+              })}\n\ndata: [DONE]\n\n`,
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+          )
+        }),
+      ),
+    )
+    const resolver = Layer.succeed(
+      ModelResolver.Service,
+      ModelResolver.Service.of({
+        resolve: (ref) => {
+          const providerID = ref?.providerID ?? Provider.ID.make("opencode-go")
+          const id = ref?.id ?? Model.ID.make("glm-5.3")
+          const baseURL =
+            providerID === "opencode-go"
+              ? "https://opencode.ai/inference/go/openai/v1"
+              : "https://api.openai.com/v1"
+          return Effect.succeed({
+            model: LanguageModel.make({
+              id,
+              provider: providerID,
+              api: ChatCompletions.with({ baseURL }),
+              capabilities: { tools: { supported: true }, reasoning: { supported: false } },
+              limits: { context: 128000, output: 16384 },
+            }),
+            ref: Model.Ref.make({ providerID, id }),
+            capabilities: Model.Info.default(providerID, id).capabilities,
+            cost: Model.Info.default(providerID, id).cost,
+            limit: { context: 128000, output: 16384 },
+          })
+        },
+        resolveImage: () => Effect.succeed(undefined),
+        resolveDecision: () => Effect.succeed(undefined),
+        resolveVideo: () => Effect.succeed(undefined),
+        resolveTranscription: () => Effect.succeed(undefined),
+      }),
+    )
+    const models = Layer.succeed(
+      Model.Service,
+      Model.Service.of({
+        transform: () => Effect.succeed({ dispose: Effect.void }),
+        reload: () => Effect.void,
+        get: () => Effect.succeed(undefined),
+        all: () => Effect.succeed([]),
+        available: () => Effect.succeed([]),
+        default: () => Effect.succeed(undefined),
+        small: () => Effect.succeed(undefined),
+      }),
+    )
+    const layer = Generate.layer.pipe(
+      Layer.provide(AI.layer.pipe(Layer.provide(stubHttp))),
+      Layer.provide(resolver),
+      Layer.provide(models),
+      Layer.provide(Layer.effect(AIHttpClient, HttpClient.HttpClient).pipe(Layer.provide(stubHttp))),
+    )
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const generate = yield* Generate.Service
+        const goOut = yield* generate.text({
+          prompt: "Reply OK",
+          model: Model.Ref.make({ providerID: Provider.ID.make("opencode-go"), id: Model.ID.make("glm-5.3") }),
+        })
+        expect(goOut).toBe("OK")
+        const openaiOut = yield* generate.text({
+          prompt: "Reply OK",
+          model: Model.Ref.make({ providerID: Provider.ID.openai, id: Model.ID.make("gpt-5") }),
+        })
+        expect(openaiOut).toBe("OK")
+      }).pipe(Effect.provide(layer)),
+    )
+    expect(seen).toHaveLength(2)
+    expect(seen[0]?.session).toMatch(/^ses_[0-9a-f]{32}$/)
+    expect(seen[1]?.session).toBeUndefined()
   })
 })

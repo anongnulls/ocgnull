@@ -864,6 +864,8 @@ const unpromoted = (model: Model.Info): Model.Info => {
   return experimental ? { ...rest, experimental } : rest
 }
 
+export const decodeCatalogObject = (catalog: Record<string, unknown>) => normalize(catalog)
+
 export const decodeSnapshot = (text: string) =>
   decodeCatalog(text).pipe(Effect.flatMap((catalog) => normalize(catalog)))
 

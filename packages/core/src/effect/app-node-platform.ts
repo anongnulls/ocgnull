@@ -67,9 +67,15 @@ export const aiHttpClient = makeGlobalNode({
     Effect.gen(function* () {
       return HttpClient.mapRequest(yield* HttpClient.HttpClient, (request) => {
         let next = HttpClientRequest.setHeader(request, "user-agent", "client")
-        const preserveOpencodeOrgId = isOpencodeProviderUrl(request.url)
+        const preserveOpencode = isOpencodeProviderUrl(request.url)
         for (const key of Object.keys(next.headers)) {
-          if (privateHeader(key, { preserveOpencodeOrgId })) next = HttpClientRequest.removeHeader(next, key)
+          if (
+            privateHeader(key, {
+              preserveOpencodeOrgId: preserveOpencode,
+              preserveOpencodeSession: preserveOpencode,
+            })
+          )
+            next = HttpClientRequest.removeHeader(next, key)
         }
         return next
       })

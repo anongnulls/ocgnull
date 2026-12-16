@@ -1,6 +1,7 @@
 export interface OutboundHeaderOptions {
   readonly preserveLocalRpc?: boolean
   readonly preserveOpencodeOrgId?: boolean
+  readonly preserveOpencodeSession?: boolean
 }
 
 /** Transport metadata, including adapter-only state, stays local. */
@@ -8,6 +9,7 @@ export function privateHeader(key: string, options?: OutboundHeaderOptions) {
   const lower = key.toLowerCase()
   if (options?.preserveLocalRpc && lower.startsWith("x-ocgnull-")) return false
   if (options?.preserveOpencodeOrgId && lower === "x-opencode-org-id") return false
+  if (options?.preserveOpencodeSession && lower === "x-opencode-session") return false
   return (
     lower === "b3" ||
     lower === "traceparent" ||
