@@ -74,7 +74,7 @@ const permission = permissionLayer({
 })
 
 const formatter = Layer.mock(Formatter.Service, {
-  prepare: (target, content) => prepare(target, content),
+  prepare: (target, content, destination) => prepare(target, content, destination),
   file: (target) => formatFile(target.absolute),
 })
 
@@ -523,6 +523,70 @@ describe("PatchTool", () => {
           ),
         ).toMatchObject({ status: "completed" })
         expect(yield* exists(doomed)).toBe(false)
+      }),
+    ),
+  )
+
+  for (const create of [true, false]) {
+    it.live(`recases an ${create ? "earlier addition" : "existing file"} and formats for the final spelling`, () =>
+      withTempTool((directory, registry) =>
+        Effect.gen(function* () {
+          const file = path.join(directory, "notes.txt")
+          const destination = path.join(directory, "Notes.TXT")
+          if (!create) yield* Effect.promise(() => fs.writeFile(file, "old\n"))
+          const add = create ? "*** Add File: notes.txt\n+old\n" : ""
+          const policy: string[] = []
+          prepare = (written, content, final) =>
+            Effect.sync(() => {
+              policy.push((final ?? written).absolute)
+              return content.toUpperCase()
+            })
+          formatFile = () => Effect.die("unexpected post-save formatting")
+          const patch = `*** Begin Patch\n${add}*** Update File: notes.txt\n*** Move to: Notes.TXT\n@@\n-old\n+new\n*** End Patch`
+          expect(yield* executeTool(registry, call(patch))).toMatchObject({ status: "completed" })
+          expect(policy).toEqual([destination])
+          expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual(["Notes.TXT"])
+          expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("NEW\n")
+        }),
+      ),
+    )
+  }
+
+  it.live("carries a created nested entry through a recase and a later update", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const patch = [
+          "*** Begin Patch",
+          "*** Add File: nested/notes.txt",
+          "+one",
+          "*** Update File: nested/notes.txt",
+          "*** Move to: nested/Notes.txt",
+          "@@",
+          "-one",
+          "+two",
+          "*** Update File: nested/Notes.txt",
+          "@@",
+          "-two",
+          "+three",
+          "*** End Patch",
+        ].join("\n")
+        expect(yield* executeTool(registry, call(patch))).toMatchObject({ status: "completed" })
+        const nested = path.join(directory, "nested")
+        expect(yield* Effect.promise(() => fs.readdir(nested))).toEqual(["Notes.txt"])
+        expect(yield* Effect.promise(() => fs.readFile(path.join(nested, "Notes.txt"), "utf8"))).toBe("three\n")
+      }),
+    ),
+  )
+
+  it.live("refuses an independently created destination during an add and recase", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const destination = path.join(directory, "Notes.txt")
+        afterEditApproval = () => Effect.promise(() => fs.writeFile(destination, "other\n")).pipe(Effect.orDie)
+        const patch =
+          "*** Begin Patch\n*** Add File: notes.txt\n+old\n*** Update File: notes.txt\n*** Move to: Notes.txt\n@@\n-old\n+new\n*** End Patch"
+        expect(yield* executeTool(registry, call(patch))).toMatchObject({ status: "error" })
+        expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("other\n")
       }),
     ),
   )

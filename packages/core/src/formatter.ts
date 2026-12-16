@@ -6,7 +6,7 @@ import path from "path"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
-import type { Failed } from "./environment/files.js"
+import { Failed } from "./environment/files.js"
 import { localBinding } from "./environment/local.js"
 import { acceptFormatterReplacement } from "./environment/secure-path.js"
 import type { FileAccess } from "./file-access.js"
@@ -25,8 +25,12 @@ export type Editor = {
 }
 
 export interface Interface extends State.Transformable<Editor> {
-  /** Prepare approved project output for the original save, including an empty result. */
-  readonly prepare: (target: FileAccess.Target, content: string) => Effect.Effect<string | undefined, Failed>
+  /** A verified case-only move supplies the final name separately from the write capability. */
+  readonly prepare: (
+    target: FileAccess.Target,
+    content: string,
+    destination?: FileAccess.Target,
+  ) => Effect.Effect<string | undefined, Failed>
   /** Run trusted in-place commands only when no project output was prepared. */
   readonly file: (target: FileAccess.Target) => Effect.Effect<boolean, Failed>
 }
@@ -62,12 +66,29 @@ const layer = Layer.effect(
       return result
     })
 
-    const prepare = Effect.fn("Formatter.prepare")(function* (target: FileAccess.Target, content: string) {
+    const prepare = Effect.fn("Formatter.prepare")(function* (
+      target: FileAccess.Target,
+      content: string,
+      destination?: FileAccess.Target,
+    ) {
       if (!target.environment.local) return undefined
       const local = localBinding(target.environment.files)
       if (!local || local.requested !== target.absolute || !FSUtil.contains(location.directory, target.absolute))
         return undefined
-      const extension = path.extname(local.canonical)
+      // Before a case-only rename, realpath can still spell the destination
+      // like the source. Keep the approved parent and use the final basename.
+      if (
+        destination &&
+        (!destination.environment.local ||
+          target.environment.id !== destination.environment.id ||
+          target.absolute.toLowerCase() !== destination.absolute.toLowerCase() ||
+          !FSUtil.contains(location.directory, destination.absolute))
+      )
+        return undefined
+      const finalName = destination
+        ? path.join(path.dirname(local.canonical), path.basename(destination.absolute))
+        : local.canonical
+      const extension = path.extname(finalName)
       const matching = state.get().formatters.filter((formatter) => formatter.extensions.includes(extension))
       if (!matching.some((formatter) => formatter.project)) return undefined
       for (const formatter of matching) {
@@ -75,7 +96,11 @@ const layer = Layer.effect(
         if (enabled === false) continue
         // Honor an earlier enabled in-place formatter's precedence.
         if (!formatter.project) return undefined
-        if (!FSUtil.contains(formatter.project.workspace, local.canonical)) continue
+        if (
+          !FSUtil.contains(formatter.project.workspace, local.canonical) ||
+          !FSUtil.contains(formatter.project.workspace, finalName)
+        )
+          continue
         const prepared = yield* formatProject(
           processes,
           target,
@@ -83,6 +108,7 @@ const layer = Layer.effect(
           enabled,
           content,
           formatter.environment,
+          finalName,
         )
         if (prepared !== undefined) return prepared
       }
@@ -127,7 +153,11 @@ const layer = Layer.effect(
         if (!result) continue
         if (result.exitCode === 0) {
           if (!local) return true
-          return yield* Effect.tryPromise(() => acceptFormatterReplacement(local)).pipe(Effect.isSuccess)
+          yield* Effect.tryPromise({
+            try: () => acceptFormatterReplacement(local),
+            catch: (cause) => new Failed({ path: target.absolute, cause }),
+          })
+          return true
         }
         yield* Effect.logError("formatter exited unsuccessfully", {
           file: filepath,

@@ -66,12 +66,13 @@ export async function unlinkEntry(dir: DirectoryHandle, value: string) {
 
 export interface LocalPath {
   readonly requested: string
-  readonly canonical: string
+  canonical: string
   readonly anchor: string
   readonly parent: BigIntStats
   readonly link?: LocalPath
   directory?: BigIntStats
   file?: BigIntStats
+  created?: BigIntStats
   expectedWrite?: BigIntStats
 }
 
@@ -148,12 +149,57 @@ export function recordEntry(target: LocalPath, entry: LocalPath, file?: BigIntSt
     Object.assign(target, entry, { link: undefined, directory: entry.directory })
   }
   target.file = file
+  target.created = undefined
   target.expectedWrite = undefined
+}
+
+const sameVersion = (a: BigIntStats, b: BigIntStats) =>
+  same(a, b) && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size
+
+// A prior hunk exclusively created this file after the two names were bound.
+// Adopt the new entry only when the destination actually aliases that creation.
+async function bindCreatedAlias(from: LocalPath, to: LocalPath, created: BigIntStats) {
+  const current = await checkedStat(from, false)
+  if (!sameVersion(current, created)) throw changed()
+  const dir = await openParent(to, false).catch((error) => {
+    if (!missing(error)) throw error
+  })
+  if (!dir) return
+  try {
+    const actual = await inspect(relativePath(dir, to.canonical)).catch((error) => {
+      if (!missing(error)) throw error
+    })
+    if (!actual) return
+    if (
+      !actual.isFile() ||
+      actual.nlink !== 1n ||
+      !sameVersion(actual, created) ||
+      !same(from.directory ?? from.parent, await dir.stat({ bigint: true }))
+    )
+      throw changed()
+    to.file = actual
+    from.expectedWrite ??= created
+  } finally {
+    await dir.close()
+  }
+}
+
+/** Realpath can retain the original spelling until the rename completes. */
+export async function recordRecase(from: LocalPath, to: LocalPath) {
+  const current = await checkedStat(to, false)
+  to.canonical = path.join(path.dirname(to.canonical), path.basename(to.requested))
+  to.file = current
+  if (from.created) {
+    from.created = current
+    to.created = current
+  }
 }
 
 /** Case-insensitive aliases of one name may be renamed in place. Two
  * differently cased directory entries can instead be distinct hard links. */
 export async function sameLocalEntry(from: LocalPath, to: LocalPath) {
+  if (!from.link && !to.link && from.created && !to.file && from.requested.toLowerCase() === to.requested.toLowerCase())
+    await bindCreatedAlias(from, to, from.created)
   if (
     from.link ||
     to.link ||
@@ -292,14 +338,7 @@ export async function openFile(target: LocalPath, mode: "read" | "write" | "appe
       // creation for follow-up operations such as streaming appends.
       if (mode === "write") {
         const expected = target.expectedWrite
-        if (
-          expected &&
-          (!same(info, expected) ||
-            info.ctimeNs !== expected.ctimeNs ||
-            info.mtimeNs !== expected.mtimeNs ||
-            info.size !== expected.size)
-        )
-          throw changed()
+        if (expected && !sameVersion(info, expected)) throw changed()
         await handle.truncate(0)
         target.expectedWrite = undefined
       }

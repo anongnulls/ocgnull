@@ -21,6 +21,7 @@ import { Info } from "@opencode/schema/config"
 import { Global } from "@opencode/util/global"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { FileAccess } from "../src/file-access"
+import { FileWrite } from "../src/file-write"
 import { Formatter } from "../src/formatter"
 import { Location } from "../src/location"
 import { tempGlobalLayer } from "./fixture/global"
@@ -228,6 +229,85 @@ describe("Formatter", () => {
       ),
     ),
   )
+
+  it.live("reports a missing output when a trusted formatter exits successfully after deleting the saved file", () =>
+    withFormatter(
+      {
+        remove: {
+          command: [process.execPath, "-e", "require('fs').unlinkSync(process.argv.at(-1))", "$FILE"],
+          extensions: [".remove"],
+        },
+      },
+      (formatter, directory) =>
+        Effect.gen(function* () {
+          const access = yield* FileAccess.Service
+          const writer = yield* FileWrite.Service
+          const saved = yield* access.resolve({ path: path.join(directory, "saved.remove") })
+          const result = yield* writer.commit(saved, "saved").pipe(Effect.result)
+          expect(result).toMatchObject({
+            _tag: "Failure",
+            failure: {
+              _tag: "FileWrite.PostSaveError",
+              operation: "formatting",
+              cause: { _tag: "Environment.Failed" },
+            },
+          })
+          const file = path.join(directory, "direct.remove")
+          yield* Effect.promise(() => fs.writeFile(file, "direct"))
+          expect(yield* format(formatter, file).pipe(Effect.result)).toMatchObject({
+            _tag: "Failure",
+            failure: { _tag: "Environment.Failed", path: file },
+          })
+        }),
+    ),
+  )
+
+  if (
+    process.env.OCGNULL_REQUIRE_OS_SANDBOX === "1" &&
+    (process.platform === "linux" || process.platform === "darwin")
+  ) {
+    it.live("selects the final extension for an approved case change while guarding the source", () =>
+      withFormatter({ trusted: { command: append("'trusted'"), extensions: [".CASE"] } }, (formatter, directory) =>
+        Effect.gen(function* () {
+          const access = yield* FileAccess.Service
+          const lower = path.join(directory, "doc.case")
+          const upper = path.join(directory, "doc.CASE")
+          yield* formatter.transform((editor) =>
+            editor.set({
+              name: "sandbox",
+              project: { tmp: directory, workspace: directory },
+              extensions: [".case"],
+              enabled: Effect.succeed([
+                "/bin/sh",
+                "-c",
+                'test "$(basename "$1")" = input.case && printf formatted > "$1"',
+                "test",
+                "$FILE",
+              ]),
+            }),
+          )
+          yield* Effect.promise(() => fs.writeFile(lower, "before"))
+          const source = yield* access.resolve({ path: lower })
+          const destination = yield* access.resolve({ path: upper })
+          // Patch has already checked the alias before it supplies the final name.
+          expect(yield* formatter.prepare(source, "draft", destination)).toBeUndefined()
+          yield* Effect.promise(() => fs.rename(lower, upper))
+          expect(yield* format(formatter, upper)).toBe(true)
+          expect(yield* Effect.promise(() => fs.readFile(upper, "utf8"))).toBe("beforetrusted")
+
+          const current = yield* access.resolve({ path: upper })
+          const future = yield* access.resolve({ path: lower })
+          expect(yield* formatter.prepare(current, "draft", future)).toBe("formatted")
+          yield* Effect.promise(() => fs.writeFile(upper, "intervening edit"))
+          expect(
+            (yield* current.environment.files.write(current.absolute, Buffer.from("formatted")).pipe(Effect.result))
+              ._tag,
+          ).toBe("Failure")
+          expect(yield* Effect.promise(() => fs.readFile(upper, "utf8"))).toBe("intervening edit")
+        }),
+      ),
+    )
+  }
 
   it.live("loads formatter state per directory", () =>
     withFormatter(false, (disabledFormatter, off) =>

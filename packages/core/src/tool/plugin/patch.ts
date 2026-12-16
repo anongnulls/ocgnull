@@ -9,7 +9,7 @@ import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
 import { localBinding } from "../../environment/local.js"
-import { sameLocalEntry } from "../../environment/secure-path.js"
+import { recordRecase, sameLocalEntry } from "../../environment/secure-path.js"
 import { Formatter } from "../../formatter.js"
 import { FileMutation } from "../../file-mutation.js"
 import { FileAccess } from "../../file-access.js"
@@ -262,7 +262,7 @@ export const Plugin = {
                       let content = change.content
                       if (update?.final === change) {
                         const output = yield* formatter
-                          .prepare(written, content)
+                          .prepare(written, content, recased ? target : undefined)
                           .pipe(Effect.mapError((error) => fail(`Failed to format ${target.resource}`, error)))
                         if (output !== undefined) {
                           content = output
@@ -273,10 +273,15 @@ export const Plugin = {
                         .write(written.absolute, new TextEncoder().encode(content))
                         .pipe(Effect.mapError((error) => fail(`Failed to write ${target.resource}`, error)))
                     }
-                    if (moveTarget && recased)
+                    if (moveTarget && recased) {
                       yield* change.target.environment.files
                         .move(change.target.absolute, moveTarget.absolute)
                         .pipe(Effect.mapError((error) => fail(`Failed to rename ${change.target.resource}`, error)))
+                      if (source && destination)
+                        yield* Effect.tryPromise(() => recordRecase(source, destination)).pipe(
+                          Effect.mapError((error) => fail(`Failed to verify ${target.resource}`, error)),
+                        )
+                    }
                     if (moveTarget && !recased)
                       yield* change.target.environment.files
                         .remove(change.target.absolute)

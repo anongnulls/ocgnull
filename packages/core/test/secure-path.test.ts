@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
-import { bindLocalPath, localFiles } from "@opencode/core/environment/local"
+import { bindLocalPath, localBinding, localFiles } from "@opencode/core/environment/local"
 import fs from "node:fs/promises"
 import path from "node:path"
 import {
@@ -9,6 +9,7 @@ import {
   openFile,
   readWorkspaceFile,
   resolveLocalPath,
+  sameLocalEntry,
 } from "@opencode/core/environment/secure-path"
 import { tmpdir } from "./fixture/tmpdir"
 
@@ -192,4 +193,16 @@ test("case-sensitive hard links do not count as one directory entry", async () =
   await fs.link(file, other)
   await expect(changeEntry(await resolveLocalPath(file), other)).rejects.toThrow("changed")
   expect((await fs.readdir(workspace.path)).sort()).toEqual(["Notes", "notes"])
+})
+
+test("a case alias cannot adopt an earlier creation modified by another writer", async () => {
+  await using workspace = await tmpdir()
+  const file = path.join(workspace.path, "notes")
+  const destination = await resolveLocalPath(path.join(workspace.path, "Notes"))
+  const { files } = await Effect.runPromise(bindLocalPath(localFiles, file))
+  await Effect.runPromise(files.write(file, Buffer.from("first")))
+  await fs.writeFile(file, "intervening content")
+  await expect(sameLocalEntry(localBinding(files)!, destination)).rejects.toThrow("changed")
+  expect(destination.file).toBeUndefined()
+  expect(await fs.readFile(file, "utf8")).toBe("intervening content")
 })

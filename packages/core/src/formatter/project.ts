@@ -69,7 +69,7 @@ function sandbox(directory: string, command: string[]) {
 const stage = Effect.fn("Formatter.stage")(
   function* (
     processes: Pick<AppProcess.Interface, "run">,
-    target: FileAccess.Target,
+    finalName: string,
     tmp: string,
     command: string[],
     content: string,
@@ -81,13 +81,12 @@ const stage = Effect.fn("Formatter.stage")(
       Object.keys(environment).some((key) => !["LANG", "LC_ALL", "NO_COLOR", "FORCE_COLOR"].includes(key))
     )
       return undefined
-    const files = target.environment.files
     if (Buffer.byteLength(content) > limit) return undefined
     return yield* Effect.acquireUseRelease(
       Effect.tryPromise(() => fs.mkdtemp(path.join(tmp, "format-"))),
       (directory) =>
         Effect.gen(function* () {
-          const file = path.join(directory, "input" + path.extname(localBinding(files)?.canonical ?? target.absolute))
+          const file = path.join(directory, "input" + path.extname(finalName))
           const argv = command.map((arg) => arg.replaceAll("$FILE", () => file))
           const cmd = sandbox(directory, argv)
           const env = {
@@ -126,6 +125,7 @@ export const formatProject = Effect.fn("Formatter.project")(function* (
   command: string[],
   content: string,
   environment?: Record<string, string>,
+  finalName?: string,
 ) {
   const local = localBinding(target.environment.files)
   if (!local || local.requested !== target.absolute) return undefined
@@ -138,7 +138,7 @@ export const formatProject = Effect.fn("Formatter.project")(function* (
       catch: (cause) => new Failed({ path: target.absolute, cause }),
     })
   const before = local.file ? yield* snapshot() : undefined
-  const prepared = yield* stage(processes, target, tmp, command, content, environment)
+  const prepared = yield* stage(processes, finalName ?? local.canonical, tmp, command, content, environment)
   if (before) {
     const after = yield* snapshot()
     if (before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs || before.size !== after.size) {

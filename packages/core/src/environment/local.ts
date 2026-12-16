@@ -77,9 +77,11 @@ const put = (value: string, bytes: Uint8Array, mode: "write" | "append") =>
         await fs.mkdir(path.dirname(value), { recursive: true })
         return fs.writeFile(value, bytes)
       }
+      const created = !target.file || target.created !== undefined
       const handle = await openFile(target, mode)
       try {
         await writeAll(handle, bytes)
+        if (created) target.created = await handle.stat({ bigint: true })
       } finally {
         await handle.close()
       }
