@@ -5,6 +5,8 @@ import { Effect, Fiber, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
+import { ConfigPolicyPlugin } from "@opencode/core/config/plugin/policy"
 import { ConsoleAccess } from "@opencode/core/console-access"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
@@ -14,6 +16,7 @@ import { Generate } from "@opencode/core/generate"
 import { Integration } from "@opencode/core/integration"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
 import { Global } from "@opencode/util/global"
+import { Hash } from "@opencode/util/hash"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Model } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
@@ -666,6 +669,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
 
   it.effect("expires device login even when /auth/device/token stalls past expires_in", () =>
     Effect.gen(function* () {
+      let tokenRequestStarted = false
       const handler = async (req: Request) => {
         const url = new URL(req.url)
         if (url.pathname === "/auth/device/code") {
@@ -673,11 +677,13 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             device_code: "dev_stall",
             user_code: "STAL-L001",
             verification_uri_complete: "/device?user_code=STAL-L001",
-            expires_in: 30,
-            interval: 5,
+            // Shorter than the 30-second OAuth attempt scrubber interval so this proves poll's timeout expires it.
+            expires_in: 12,
+            interval: 3,
           })
         }
         if (url.pathname === "/auth/device/token") {
+          tokenRequestStarted = true
           return await new Promise<Response>(() => {})
         }
         return new Response(null, { status: 404 })
@@ -691,8 +697,10 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           answer: { server: "http://127.0.0.1:19994" },
         })
         .pipe(inProcess(handler))
-      yield* TestClock.adjust("35 seconds")
+      // 15 seconds is past expires_in (12s) and strictly before the 30s scrubber pass.
+      yield* TestClock.adjust("15 seconds")
       yield* drain
+      expect(tokenRequestStarted).toBe(true)
       const status = yield* integrations.oauth.status({
         integrationID: Integration.ID.make("opencode"),
         attemptID: attempt.attemptID,
@@ -961,8 +969,176 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
 
       const models = yield* Model.Service
       expect((yield* models.available()).some((m) => m.id === "race-model-wrk_race_a")).toBe(false)
+      // Post-subscription reconciliation must immediately reload the new wrk_race_b workspace even with polling off.
+      expect((yield* models.available()).some((m) => m.id === "race-model-wrk_race_b")).toBe(true)
     }),
   )
+
+  it.effect("blocks stale Config.integration commit when org_id changes while waiting for config lock", () =>
+    Effect.gen(function* () {
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/v2/config") {
+          const org = req.headers.get("x-org-id")
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: `Go ${org}`,
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                models: { [`commit-model-${org}`]: { name: `Commit ${org}` } },
+              },
+            },
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const credentials = yield* Credential.Service
+      const innerConfig = yield* Config.Service
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_commit_race",
+          metadata: { server: "http://127.0.0.1:19990", orgID: "wrk_commit_a", orgName: "Commit A" },
+        }),
+      })
+
+      let swappedBeforeCommit = false
+      const raceConfig = Config.Service.of({
+        ...innerConfig,
+        integration: (integrationID, document, verify) =>
+          Effect.gen(function* () {
+            // Simulate an org change occurring AFTER load() returned and while waiting for Config's reload lock.
+            if (!swappedBeforeCommit && document?.organization === "Commit A") {
+              swappedBeforeCommit = true
+              yield* credentials.update(created.id, {
+                value: Credential.Key.make({
+                  type: "key",
+                  key: "sk_commit_race",
+                  metadata: { server: "http://127.0.0.1:19990", orgID: "wrk_commit_b", orgName: "Commit B" },
+                }),
+              })
+            }
+            return yield* innerConfig.integration!(integrationID, document, verify)
+          }),
+      })
+
+      yield* addPlugin().pipe(inProcess(handler), Effect.provideService(Config.Service, raceConfig))
+      yield* drain
+
+      expect(swappedBeforeCommit).toBe(true)
+      const models = yield* Model.Service
+      const available = yield* models.available()
+      expect(available.some((m) => m.id === "commit-model-wrk_commit_a")).toBe(false)
+      expect(available.some((m) => m.id === "commit-model-wrk_commit_b")).toBe(true)
+    }),
+  )
+
+  test("SharedCache.expire preserves provider.use deny policies on reload outage even when disk persistence fails", async () => {
+    const runScenario = async (blockDiskWrite: boolean) => {
+      let outage = false
+      const handler = async (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/v2/config") {
+          if (outage) return new Response("console outage", { status: 520 })
+          return Response.json({
+            policies: [{ action: "provider.use", resource: "openai", effect: "deny" }],
+            providers: {
+              "opencode-go": {
+                name: "OpenCode Go",
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                models: { "policy-go-model": { name: "Policy Go Model" } },
+              },
+            },
+          })
+        }
+        return new Response(null, { status: 404 })
+      }
+
+      const credID = Credential.ID.create()
+      const server = "http://127.0.0.1:19989"
+      const orgID = blockDiskWrite ? "wrk_disk_fail" : "wrk_disk_ok"
+      const workspace = JSON.stringify([server, `credential:${credID}`, orgID])
+      const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+      fs.rmSync(cacheFile, { recursive: true, force: true })
+      if (blockDiskWrite) {
+        // Place a directory at the exact target file path so persistRemote's atomic rename fails and is swallowed.
+        fs.mkdirSync(cacheFile, { recursive: true })
+      }
+
+      try {
+        return await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const bus = yield* Bus.Service
+              const credentials = yield* Credential.Service
+              const database = yield* Database.Service
+              const sharedCache = yield* SharedCache.Service
+              yield* credentials.create({
+                id: credID,
+                integrationID: Integration.ID.make("opencode"),
+                value: Credential.Key.make({
+                  type: "key",
+                  key: "sk_policy_reload",
+                  metadata: { server, orgID, orgName: orgID },
+                }),
+              })
+
+              // 1. Initial location loads Console deny policy for openai.
+              yield* addPlugin().pipe(inProcess(handler))
+              const diskPresent = fs.existsSync(cacheFile) && fs.statSync(cacheFile).isFile()
+              expect(diskPresent).toBe(!blockDiskWrite)
+
+              // 2. Simulate location.reload: expire SharedCache (preserving last-known-good) + rebuild location during 520 outage.
+              outage = true
+              yield* sharedCache.expire
+              const reloadedLayer = makePluginTestLayer(undefined, undefined, [
+                Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+                Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+                Database.node.replace(Layer.succeed(Database.Service, database)),
+                SharedCache.node.replace(Layer.succeed(SharedCache.Service, sharedCache)),
+              ])
+              return yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const catalog = yield* Provider.Service
+                  yield* catalog.transform((c) => c.update(Provider.ID.openai, () => {}))
+                  // Sanity check: openai is available before Console policy enforcement activates.
+                  expect(yield* catalog.get(Provider.ID.openai)).toBeDefined()
+                  const plugin = yield* Plugin.Service
+                  const policyHost = yield* PluginHost.make(plugin, "policy-test")
+                  yield* addPlugin().pipe(inProcess(handler))
+                  yield* ConfigPolicyPlugin.Plugin.effect(policyHost)
+                  const config = yield* Config.Service
+                  const entries = yield* config.entries()
+                  const policies = entries.flatMap((entry) => entry.info.policies ?? [])
+                  const deniesOpenai = policies.some(
+                    (p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny",
+                  )
+                  const openaiProvider = yield* catalog.get(Provider.ID.openai)
+                  return { deniesOpenai, openaiAvailable: openaiProvider !== undefined }
+                }).pipe(Effect.provide(reloadedLayer)),
+              )
+            }).pipe(Effect.provide(makePluginTestLayer())),
+          ),
+        )
+      } finally {
+        fs.rmSync(cacheFile, { recursive: true, force: true })
+      }
+    }
+
+    // Successful-write control
+    const okControl = await runScenario(false)
+    expect(okControl.deniesOpenai).toBe(true)
+    expect(okControl.openaiAvailable).toBe(false)
+
+    // Failed persistence write + SharedCache.expire + Console outage must still deny openai
+    const failedDisk = await runScenario(true)
+    expect(failedDisk.deniesOpenai).toBe(true)
+    expect(failedDisk.openaiAvailable).toBe(false)
+  })
 
   test("persists Console config across fresh-graph cold restart outages and isolates it per workspace", async () => {
     let outage = false

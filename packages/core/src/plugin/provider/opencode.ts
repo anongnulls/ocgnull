@@ -495,11 +495,26 @@ export const OpencodePlugin = define<
     // The Console document as config layered it. Its providers apply at this plugin's position in the provider chain,
     // while the rest of the document merges through config.
     let integrated: ConfigIntegration.Document | undefined
-    const integrate = Effect.fnUntraced(function* (document: ConfigIntegration.Document | undefined) {
-      const result = yield* config.integration?.(Integration.ID.make("opencode"), document) ??
-        Effect.succeed({ _tag: "Cleared" as const })
+    const integrate = Effect.fnUntraced(function* (
+      document: ConfigIntegration.Document | undefined,
+      verify: Effect.Effect<boolean>,
+    ) {
+      let committed = false
+      const checked = verify.pipe(
+        Effect.tap((ok) =>
+          Effect.sync(() => {
+            committed = ok
+          }),
+        ),
+      )
+      const result = config.integration
+        ? yield* config.integration(Integration.ID.make("opencode"), document, checked)
+        : (yield* checked)
+          ? ({ _tag: "Cleared" as const })
+          : ({ _tag: "Cleared" as const })
+      if (!committed) return { committed: false as const, result }
       integrated = result._tag === "Cleared" ? undefined : result.document
-      return result
+      return { committed: true as const, result }
     })
     // Policies and providers ride on the snapshot, so a credential switch, disconnect, or 404 replaces them too.
     const publish = Effect.fnUntraced(function* (next: typeof snapshot) {
@@ -517,9 +532,11 @@ export const OpencodePlugin = define<
           // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
           info: { ...next.remote, websearch: undefined },
         })
-      const result = yield* integrate(document)
+      const { committed, result } = yield* integrate(document, matchesActive(next))
+      if (!committed) return false
       const allowed = result._tag === "Applied"
       yield* syncInstructionsAndSkills(next, allowed)
+      return true
     })
     const syncInstructionsAndSkills = (next: typeof snapshot, allowed: boolean) => {
       const remote = allowed && process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1" ? next.remote : undefined
@@ -591,9 +608,8 @@ export const OpencodePlugin = define<
     })
 
     const initial = yield* load()
-    if (yield* matchesActive(initial)) {
+    if (yield* publish(initial)) {
       snapshot = initial
-      yield* publish(snapshot)
     }
     yield* ctx.provider.transform((providers) => {
       const speeds = Option.isSome(flags) ? flags.value.current().model_speeds.enabled : false
@@ -626,18 +642,17 @@ export const OpencodePlugin = define<
     })
 
     const apply = Effect.fn("OpencodePlugin.apply")(function* (next: typeof snapshot) {
-      // Re-verify both active connection and full workspace identity (server, connection, orgID) before
-      // publishing so a completed load for a previous account or org can never overwrite policies.
-      if (!(yield* matchesActive(next))) return
+      // Coordinate workspace identity validation with Config.integration's reload lock so a completed load
+      // for a previous account or org can never commit stale policies or providers.
+      if (!(yield* publish(next))) return
       snapshot = next
-      yield* publish(next)
       yield* guard(next)
       yield* Effect.all(
         [ctx.provider.reload(), ctx.mcp.reload(), discovery.reload(), skills.reload()],
         { concurrency: 4, discard: true },
       )
-      // If the active connection or org changed while Config/provider reload was committing, immediately
-      // queue a fresh load so the newly active workspace's policies replace the superseded state.
+      // If the active connection or org changed while downstream reloads ran, immediately queue a fresh load
+      // so the newly active workspace's policies replace the superseded state.
       if (!(yield* matchesActive(next))) {
         yield* scheduleWorkspaceRefresh()
       }
@@ -743,6 +758,12 @@ export const OpencodePlugin = define<
     )
     yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
     yield* ProviderRefresh.onSwitch("opencode-go", refresh().pipe(Effect.andThen(poll())))
+    // Reconcile once after subscriptions start in case another Location rotated org_id or switched
+    // credentials between initial load()/publish() and subscribing (critical when polling is disabled).
+    const postSubscribe = yield* storedWorkspace(yield* ctx.integration.connection.active("opencode"))
+    if (postSubscribe?.workspace !== snapshot.workspace) {
+      yield* scheduleWorkspaceRefresh()
+    }
     yield* poll()
   }),
 })

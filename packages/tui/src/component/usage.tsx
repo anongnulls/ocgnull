@@ -161,7 +161,7 @@ export function DialogUsage() {
       <Match when={limits.failed()}>
         <DialogLayout header={<DialogHeader title="Usage" />}>
           <text fg={theme.text.muted} wrapMode="word">
-            Unable to load usage data right now. Try again later.
+            Unable to load usage data right now. Reopen /usage to retry.
           </text>
         </DialogLayout>
       </Match>

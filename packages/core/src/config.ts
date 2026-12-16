@@ -72,6 +72,7 @@ export interface Interface {
   readonly integration?: (
     integrationID: ConfigIntegration.Document["integrationID"],
     document: ConfigIntegration.Document | undefined,
+    verify?: Effect.Effect<boolean>,
   ) => Effect.Effect<IntegrationResult>
 }
 
@@ -122,20 +123,28 @@ export const testLayer = (
         changes: () => Stream.fromPubSub(updates),
         setEntries: (next) => Ref.set(entries, next),
         emitChange: (update) => PubSub.publish(updates, update).pipe(Effect.asVoid),
-        integration: (integrationID, document) =>
-          Ref.update(integrations, (current) => {
-            // Like config, keeps the document it holds when handed a deep-equal one.
-            if (isDeepStrictEqual(current.get(integrationID), document)) return current
-            const next = new Map(current)
-            next.delete(integrationID)
-            return document ? next.set(integrationID, document) : next
-          }).pipe(
-            Effect.andThen(Ref.get(integrations)),
-            Effect.map((documents): IntegrationResult => {
-              const document = documents.get(integrationID)
-              return document ? { _tag: "Applied", document } : { _tag: "Cleared" }
-            }),
-          ),
+        integration: (integrationID, document, verify) =>
+          Effect.gen(function* () {
+            if (verify && !(yield* verify)) {
+              const documents = yield* Ref.get(integrations)
+              const existing = documents.get(integrationID)
+              return existing
+                ? ({ _tag: "Applied", document: existing } as const)
+                : ({ _tag: "Cleared" } as const)
+            }
+            yield* Ref.update(integrations, (current) => {
+              // Like config, keeps the document it holds when handed a deep-equal one.
+              if (isDeepStrictEqual(current.get(integrationID), document)) return current
+              const next = new Map(current)
+              next.delete(integrationID)
+              return document ? next.set(integrationID, document) : next
+            })
+            const documents = yield* Ref.get(integrations)
+            const stored = documents.get(integrationID)
+            return stored
+              ? ({ _tag: "Applied", document: stored } as const)
+              : ({ _tag: "Cleared" } as const)
+          }),
       })
       return Context.empty().pipe(Context.add(Service, service), Context.add(Test, service))
     }),
@@ -587,7 +596,12 @@ export const layer = (options?: Options) =>
         changes: () => Stream.fromPubSub(updates),
         update,
         integration: Effect.fn("Config.integration")(
-          function* (integrationID, document) {
+          function* (integrationID, document, verify) {
+            // Re-verify caller ownership inside the reload lock before mutating integration state so a
+            // credential or organization switch during the lock wait can never commit a stale document.
+            if (verify && !(yield* verify)) {
+              return integrationResults.get(integrationID) ?? { _tag: "Cleared" as const }
+            }
             if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
               const previous = integrations.get(integrationID)
               integrations.delete(integrationID)
