@@ -508,8 +508,10 @@ export const layer = (options?: Options) =>
           const compatibilityChanged =
             !isDeepStrictEqual(sources.claude, next.sources.claude) ||
             !isDeepStrictEqual(sources.agents, next.sources.agents)
-          if (isDeepStrictEqual(configs, next.configs) && !compatibilityChanged) return
+          const changed = !isDeepStrictEqual(configs, next.configs) || compatibilityChanged
+          // Commit the installed watch plan even when no config entry changed, so a later rollback restores it.
           sources = next.sources
+          if (!changed) return
           configs = next.configs
           yield* bus.publish(Event.Updated, {})
         }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Effect.uninterruptible(restore))))

@@ -774,6 +774,7 @@ export function installEgressFirewall(): void {
     buffer: string
     phase: "headers" | "fixed" | "chunk-size" | "chunk-data" | "chunk-data-crlf" | "chunk-trailers"
     remaining: number
+    failed?: unknown
   }
   const restrictedSockets = new WeakMap<object, RestrictedSocketState>()
   const restrictedSocketWriteDepth = { value: 0 }
@@ -996,10 +997,26 @@ export function installEgressFirewall(): void {
       if (this && typeof this === "object") {
         const state = restrictedSockets.get(this)
         if (state) {
+          if (state.failed !== undefined) throw state.failed
           const payload = args[0]
           if (restrictedSocketWriteDepth.value === 0 && payload !== undefined && payload !== null && payload !== "") {
             const encoding = method === "writev" || method === "_writev" ? undefined : args[1]
-            assertRestrictedSocketPayload(state, payload, encoding)
+            const draft: RestrictedSocketState = { ...state }
+            try {
+              assertRestrictedSocketPayload(draft, payload, encoding)
+              state.buffer = draft.buffer
+              state.phase = draft.phase
+              state.remaining = draft.remaining
+            } catch (error) {
+              state.failed = error
+              try {
+                const destroy = (this as { destroy?: unknown }).destroy
+                if (typeof destroy === "function") (destroy as () => void).call(this)
+              } catch {
+                // The validation error remains the failure reported to the caller.
+              }
+              throw error
+            }
           }
           restrictedSocketWriteDepth.value += 1
           try {
@@ -1234,6 +1251,10 @@ export function installEgressFirewall(): void {
           ) {
             throw new EgressBlockedError("https://opencode.ai/", "TLS server name does not match approved destination")
           }
+          if (optionsObj?.rejectUnauthorized === false)
+            throw new EgressBlockedError("https://opencode.ai/", "TLS peer verification cannot be disabled")
+          if (typeof optionsObj?.checkServerIdentity === "function")
+            throw new EgressBlockedError("https://opencode.ai/", "custom TLS server identity verification is blocked")
           if (optionsObj?.headers !== undefined) {
             assertApprovedHostHeaders("https://opencode.ai", "opencode.ai", optionsObj.headers)
           }
@@ -1380,6 +1401,8 @@ export function installEgressFirewall(): void {
           if (normalizeHost(String(opts.servername)) !== capabilityHost)
             throw new EgressBlockedError(`https://${capabilityHost}/`, "TLS server name does not match approved destination")
         }
+        if (capabilityHost && opts.rejectUnauthorized === false)
+          throw new EgressBlockedError(`https://${capabilityHost}/`, "TLS peer verification cannot be disabled")
         if (!opts.path && !opts.socket) {
           const host =
             typeof opts.host === "string"

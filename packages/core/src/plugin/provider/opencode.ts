@@ -284,6 +284,8 @@ export const OpencodePlugin = define<
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
     let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
     let skillRetry: { readonly owner: string; readonly slugs: ReadonlySet<string> } | undefined
+    let directGoInspected = false
+    let directGoConnectionInspected: ActiveConnection = undefined
     const owner = (from: typeof snapshot) => from.workspace ?? ""
     // A newer config's skill download replaces one still in flight.
     const skillDownload = yield* FiberHandle.make<void, never>()
@@ -341,6 +343,8 @@ export const OpencodePlugin = define<
       force: boolean,
     ): Effect.fn.Return<DirectGoCatalog | undefined> {
       const goConnection = yield* ctx.integration.connection.active("opencode-go")
+      directGoInspected = true
+      directGoConnectionInspected = goConnection
       if (!goConnection) return undefined
       const goCredential = yield* ctx.integration.connection
         .resolve(goConnection)
@@ -530,7 +534,7 @@ export const OpencodePlugin = define<
                       }
                     }
                   }
-                  if (!catalog["opencode-go"]) {
+                  if (!catalog["opencode-go"] && !remote?.providers?.["opencode-go"]) {
                     const directGo = yield* loadDirectGoCatalog(maxAge, force)
                     if (directGo) {
                       catalog["opencode-go"] = directGo.snapshot
@@ -593,7 +597,14 @@ export const OpencodePlugin = define<
               const catalog = { ...snapshot.catalog }
               const catalogSources = { ...(snapshot.catalogSources ?? {}) }
               let directGoConnection = snapshot.directGoConnection
-              if (directGoConnection) {
+              if (snapshot.remote?.providers?.["opencode-go"]) {
+                // The Console document owns the opencode-go provider; never merge a direct Go catalog into it.
+                if (directGoConnection) {
+                  delete catalog["opencode-go"]
+                  delete catalogSources["opencode-go"]
+                  directGoConnection = undefined
+                }
+              } else {
                 const directGo = yield* loadDirectGoCatalog(maxAge, force)
                 if (directGo) {
                   catalog["opencode-go"] = directGo.snapshot
@@ -623,7 +634,8 @@ export const OpencodePlugin = define<
                 { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
               >(`opencode-console:${resolvedWorkspace}`)
               if (cached && "remote" in cached && cached.remote && cached.auth === currentAuth) {
-                const directGo = yield* loadDirectGoCatalog(maxAge, force)
+                let directGo: DirectGoCatalog | undefined
+                if (!cached.remote.providers?.["opencode-go"]) directGo = yield* loadDirectGoCatalog(maxAge, force)
                 return {
                   remote: { ...cached.remote, instructions: [], skills: [] },
                   connection,
@@ -635,7 +647,8 @@ export const OpencodePlugin = define<
               }
               const persisted = yield* loadPersistedRemote(resolvedWorkspace)
               if (persisted) {
-                const directGo = yield* loadDirectGoCatalog(maxAge, force)
+                let directGo: DirectGoCatalog | undefined
+                if (!persisted.providers?.["opencode-go"]) directGo = yield* loadDirectGoCatalog(maxAge, force)
                 return {
                   remote: persisted,
                   connection,
@@ -761,12 +774,24 @@ export const OpencodePlugin = define<
         expectedWorkspace: string | undefined,
       ) {
         if (listed.length === 0 || !connection) return []
-        const credential = yield* ctx.integration.connection.resolve(connection)
-        if (!credential || credential.type === "external") return []
-        const server = yield* ConsoleAccess.validatedServer(credential)
+        const retryEntries = () =>
+          listed.map((item) => ({ slug: item.slug, skill: undefined as ConsoleSkill | undefined }))
+        const credential = yield* ctx.integration.connection
+          .resolve(connection)
+          .pipe(Effect.orElseSucceed(() => undefined))
+        if (!credential) {
+          const stored = yield* storedWorkspace(connection)
+          if (!expectedWorkspace || stored?.workspace !== expectedWorkspace) return undefined
+          return retryEntries()
+        }
+        if (credential.type === "external") return []
         const workspace = workspaceKey(connection, credential)
         // Bind downloads and cache entries to the same workspace and version as the listing.
         if (!expectedWorkspace || workspace !== expectedWorkspace) return undefined
+        const server = yield* ConsoleAccess.validatedServer(credential).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
+        if (!server) return retryEntries()
         const authToken = workspaceAuthToken(workspaceAuth.get(cache)?.get(workspace))
         const loaded = yield* Effect.forEach(
           listed,
@@ -1037,6 +1062,12 @@ export const OpencodePlugin = define<
     if (postSubscribe?.workspace !== snapshot.workspace || postAuth !== snapshot.auth) {
       yield* scheduleWorkspaceRefresh()
     }
+    if (directGoInspected) {
+      const activeGo = yield* ctx.integration.connection.active("opencode-go")
+      if (IntegrationConnection.key(activeGo) !== IntegrationConnection.key(directGoConnectionInspected)) {
+        yield* scheduleWorkspaceRefresh()
+      }
+    }
     yield* poll()
   }),
 })
@@ -1252,10 +1283,8 @@ function sanitizeLiveModelItem(
     for (const [protocol, raw] of Object.entries(item.api)) {
       if (!isLiveRecord(raw)) continue
       const entry = { ...raw }
-      if (entry.base_url !== undefined) {
-        if (typeof entry.base_url !== "string") continue
-        if (entry.base_url !== "" && !ConfigIntegration.baseUrlAllowed(entry.base_url, allowedOrigins)) continue
-      }
+      if (typeof entry.base_url !== "string" || entry.base_url === "") continue
+      if (!ConfigIntegration.baseUrlAllowed(entry.base_url, allowedOrigins)) continue
       if (entry.sdk !== undefined) {
         if (!isLiveRecord(entry.sdk)) continue
         const sdk = { ...entry.sdk }
@@ -1297,9 +1326,15 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 // Headers that name or authenticate the caller. They stay with the Console's origin when a redirect leaves it.
 const CREDENTIAL_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "x-org-id"])
 
+type RedirectPolicy = {
+  readonly allowedOrigins: ReadonlySet<string>
+  readonly allowLoopback: boolean
+}
+
 function follow(
   http: HttpClient.HttpClient,
   request: HttpClientRequest.HttpClientRequest,
+  policy: RedirectPolicy,
   redirects = 0,
 ): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError | Error, Scope.Scope> {
   return HttpClient.withScope(http)
@@ -1310,26 +1345,28 @@ function follow(
         const location = response.headers.location
         if (!REDIRECT_STATUSES.has(response.status) || !location) return HttpClientResponse.filterStatusOk(response)
         if (redirects >= MAX_REDIRECTS) return Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
-        return Effect.flatMap(redirectTarget(request, location), (target) =>
+        return Effect.flatMap(redirectTarget(request, location, policy), (target) =>
           HttpClientResponse.stream(Effect.succeed(response)).pipe(
             Stream.runDrain,
             Effect.ignore,
-            Effect.andThen(follow(http, redirected(request, target, response.status), redirects + 1)),
+            Effect.andThen(follow(http, redirected(request, target, response.status), policy, redirects + 1)),
           ),
         )
       }),
     )
 }
 
-function redirectTarget(request: HttpClientRequest.HttpClientRequest, location: string) {
+function redirectTarget(request: HttpClientRequest.HttpClientRequest, location: string, policy: RedirectPolicy) {
   return Effect.try({
     try: () => {
       const target = new URL(location, request.url)
-      if (
-        target.protocol !== "https:" &&
-        !(target.protocol === "http:" && isLoopbackHost(target.hostname))
-      )
+      const loopback = policy.allowLoopback && isLoopbackHost(target.hostname)
+      if (target.protocol !== "https:" && !(target.protocol === "http:" && loopback))
         throw new Error(`redirect to unsupported protocol ${target.protocol}`)
+      if (target.username !== "" || target.password !== "")
+        throw new Error("redirect to a URL with credentials")
+      if (!policy.allowedOrigins.has(target.origin) && !loopback)
+        throw new Error(`redirect to unapproved origin ${target.origin}`)
       return target
     },
     catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
@@ -1357,6 +1394,11 @@ function downloadSkill(
 ) {
   return Effect.gen(function* () {
     if (!SkillDiscovery.isSafeSegment(slug)) return yield* Effect.fail(new Error(`unsafe skill slug: ${slug}`))
+    const serverUrl = new URL(server)
+    const redirectPolicy: RedirectPolicy = {
+      allowedOrigins: new Set(consoleOrigins(server)),
+      allowLoopback: serverUrl.protocol === "http:" && isLoopbackHost(serverUrl.hostname),
+    }
     const bundle = yield* follow(
       http,
       HttpClientRequest.get(
@@ -1365,6 +1407,7 @@ function downloadSkill(
         HttpClientRequest.acceptJson,
         HttpClientRequest.setHeaders(headers),
       ),
+      redirectPolicy,
     ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(SkillBundle)), Effect.scoped, Effect.timeout("30 seconds"))
     if (bundle.slug !== slug) return yield* Effect.fail(new Error(`expected skill ${slug}, received ${bundle.slug}`))
     if (bundle.version !== undefined && bundle.version !== version)

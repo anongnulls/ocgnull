@@ -5,8 +5,10 @@ import { isAmbientAuthAllowed } from "@opencode/util/isolation"
 import { ai, LanguageModel, type DecisionModel, type ImageModel, type VideoModel, AIError } from "@opencode/ai/effect"
 import { Context, Effect, Layer, Schema, Struct } from "effect"
 import { AISDK } from "./aisdk.js"
+import { ConsoleAccess } from "./console-access.js"
 import { Credential } from "./credential.js"
 import { Identity } from "./identity.js"
+import { isLoopbackHost } from "@opencode/util/security/egress-firewall"
 import { Integration } from "./integration.js"
 import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./model.js"
 import type { RuntimeInfo } from "./model.js"
@@ -560,8 +562,49 @@ export const layer = Layer.effect(
           : undefined
       const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
       const selectedVariant = yield* withVariant(selected, variant)
-      const headers = yield* authorized(identities.headers(selectedVariant.headers))
       const settings = Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings))
+      if (provider?.integrationID === "opencode") {
+        const allowedOrigins = new Set<string>(["https://opencode.ai"])
+        if (credential && credential.type !== "external") {
+          try {
+            const server = new URL(ConsoleAccess.server(credential))
+            if (
+              server.username === "" &&
+              server.password === "" &&
+              (server.protocol === "https:" || (server.protocol === "http:" && isLoopbackHost(server.hostname)))
+            )
+              allowedOrigins.add(server.origin)
+          } catch {
+            // An invalid Console server grants no additional destination.
+          }
+        }
+        const configuredSettings = settings as Record<string, unknown> | undefined
+        const rawDestination =
+          configuredSettings && typeof configuredSettings.baseURL === "string"
+            ? configuredSettings.baseURL
+            : configuredSettings && typeof configuredSettings.endpoint === "string"
+              ? configuredSettings.endpoint
+              : undefined
+        let destinationAllowed = false
+        if (typeof rawDestination === "string" && rawDestination.trim() !== "") {
+          try {
+            const destination = new URL(rawDestination)
+            destinationAllowed =
+              destination.username === "" &&
+              destination.password === "" &&
+              allowedOrigins.has(destination.origin)
+          } catch {
+            destinationAllowed = false
+          }
+        }
+        if (!destinationAllowed)
+          return yield* Effect.fail(
+            new Integration.AuthorizationError({
+              cause: new Error("OpenCode Console provider destination is not an approved origin"),
+            }),
+          )
+      }
+      const headers = yield* authorized(identities.headers(selectedVariant.headers))
       const runtimeInfo: RuntimeInfo =
         token === undefined
           ? { ...selectedVariant, headers, settings }

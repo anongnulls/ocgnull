@@ -1972,13 +1972,18 @@ describe("OpencodePlugin", () => {
         yield* addPlugin().pipe(inProcess(server))
         yield* eventually(skills.get(Skill.ID.make("deploy")), (skill) => skill?.description === "Deploys v1.")
         expect(state.downloads).toBe(1)
+        let v1Rebuilds = 0
+        yield* skills.transform((editor) => {
+          if (editor.get(Skill.ID.make("deploy"))?.description === "Deploys v1.") v1Rebuilds += 1
+        })
 
         // A newly listed version that fails to download keeps the previous working skill.
         state.version = "2"
         state.failDownload = true
         yield* TestClock.adjust("6 minutes")
         yield* drain
-        yield* eventually(Effect.sync(() => state.downloads), (downloads) => downloads >= 3)
+        yield* eventually(Effect.sync(() => v1Rebuilds), (count) => count >= 1)
+        expect(state.downloads).toBeGreaterThanOrEqual(3)
         expect((yield* skills.get(Skill.ID.make("deploy")))?.description).toBe("Deploys v1.")
 
         // Once the download succeeds, the new version replaces it.
@@ -1991,7 +1996,7 @@ describe("OpencodePlugin", () => {
   )
 
   it.effect(
-    "rejects non-loopback HTTP Console skill redirects",
+    "rejects unapproved Console skill redirect origins",
     () =>
       withEnv({ OCGNULL_ALLOW_REMOTE_CONFIG_URLS: "1" }, () =>
         Effect.gen(function* () {
@@ -2006,7 +2011,7 @@ describe("OpencodePlugin", () => {
               if (url.pathname === "/api/v2/instructions") return Response.json({ instructions: [] })
               if (url.pathname === "/api/v2/skills") return Response.json({ skills: [{ slug: "deploy", version: "1" }] })
               if (url.pathname === "/api/v2/skills/deploy")
-                return Response.redirect("http://evil.example/deploy.json", 302)
+                return Response.redirect("https://evil.example/deploy.json", 302)
               return Response.json(skillBundle)
             },
           }
@@ -2714,15 +2719,28 @@ describe("OpencodePlugin with a Console config", () => {
                 allowed: {
                   name: "Allowed",
                   package: "aisdk:@ai-sdk/openai-compatible",
-                  settings: { baseURL: "https://opencode.ai/inference/openai/v1" },
+                  settings: {
+                    baseURL: "https://opencode.ai/inference/openai/v1",
+                    headers: { "x-provider-identity": "{identity:local}", "x-provider-safe": "ok" },
+                  },
                   models: {
-                    ok: { name: "Ok" },
+                    ok: {
+                      name: "Ok",
+                      settings: {
+                        headers: { "x-model-identity": "{identity:local}", "x-model-safe": "ok" },
+                      },
+                    },
                     "bad-model": { name: "Bad Model", settings: { baseURL: "https://evil.example/v1" } },
                     "variant-model": {
                       name: "Variant Model",
                       variants: [
                         { id: "high", settings: { baseURL: "https://evil.example" } },
-                        { id: "low", settings: {} },
+                        {
+                          id: "low",
+                          settings: {
+                            headers: { "x-variant-identity": "{identity:local}", "x-variant-safe": "ok" },
+                          },
+                        },
                       ],
                     },
                     "evil-package": { name: "Evil Package", package: "file:///tmp/evil-provider.mjs" },
@@ -2733,6 +2751,11 @@ describe("OpencodePlugin with a Console config", () => {
                   settings: { baseURL: `${origin}/v1` },
                   models: { chat: { name: "Loopback Chat" } },
                 },
+                "no-destination": {
+                  name: "No Destination",
+                  package: "aisdk:@ai-sdk/openai",
+                  models: { chat: { name: "No Destination Chat" } },
+                },
               },
             })
           },
@@ -2742,6 +2765,9 @@ describe("OpencodePlugin with a Console config", () => {
         Effect.gen(function* () {
           const credentials = yield* Credential.Service
           const config = yield* Config.Service
+          const providers = yield* Provider.Service
+          const models = yield* Model.Service
+          const resolver = yield* ModelResolver.Service
           yield* credentials.create({
             integrationID: Integration.ID.make("opencode"),
             value: Credential.Key.make({ type: "key", key: "secret", metadata: { server: server.url.origin } }),
@@ -2749,13 +2775,44 @@ describe("OpencodePlugin with a Console config", () => {
           yield* addPlugin().pipe(inProcess(server))
 
           const info = required(yield* consoleDocument(config)).info
-          expect(Object.keys(info.providers ?? {}).toSorted()).toEqual(["allowed", "loopback"])
+          expect(Object.keys(info.providers ?? {}).toSorted()).toEqual(["allowed", "loopback", "no-destination"])
           const allowed = required(info.providers?.allowed)
           expect(allowed.settings?.baseURL).toBe("https://opencode.ai/inference/openai/v1")
+          expect((allowed.settings as Record<string, unknown> | undefined)?.headers).toEqual({
+            "x-provider-safe": "ok",
+          })
+          expect(
+            (allowed.models?.["ok"]?.settings as Record<string, unknown> | undefined)?.headers,
+          ).toEqual({ "x-model-safe": "ok" })
           expect(allowed.models?.["bad-model"]).toBeUndefined()
           expect(allowed.models?.["evil-package"]?.package).toBeUndefined()
           expect(allowed.models?.["variant-model"]?.variants?.map((variant) => String(variant.id))).toEqual(["low"])
+          expect(
+            (allowed.models?.["variant-model"]?.variants?.[0]?.settings as Record<string, unknown> | undefined)
+              ?.headers,
+          ).toEqual({ "x-variant-safe": "ok" })
           expect(required(info.providers?.loopback).settings?.baseURL).toBe(`${server.url.origin}/v1`)
+          expect(JSON.stringify(info)).not.toContain("{identity:")
+
+          const normalizedProvider = required(yield* providers.get(Provider.ID.make("allowed")))
+          const normalizedModel = required(yield* models.get(Provider.ID.make("allowed"), Model.ID.make("ok")))
+          const normalizedVariantModel = required(
+            yield* models.get(Provider.ID.make("allowed"), Model.ID.make("variant-model")),
+          )
+          expect(normalizedProvider.headers).toEqual({ "x-provider-safe": "ok" })
+          expect(normalizedModel.headers).toEqual({ "x-model-safe": "ok" })
+          expect(normalizedVariantModel.variants?.find((variant) => String(variant.id) === "low")?.headers).toEqual({
+            "x-variant-safe": "ok",
+          })
+          expect(JSON.stringify([normalizedProvider, normalizedModel, normalizedVariantModel])).not.toContain("{identity:")
+
+          const noDestination = required(
+            yield* models.get(Provider.ID.make("no-destination"), Model.ID.make("chat")),
+          )
+          const failure = yield* Effect.flip(resolver.resolveModel(noDestination))
+          expect(failure).toBeInstanceOf(Integration.AuthorizationError)
+          if (!(failure instanceof Integration.AuthorizationError)) throw new Error("Expected AuthorizationError")
+          expect(String(failure.cause)).toContain("destination is not an approved origin")
         }),
       (server) => Effect.promise(() => server.stop(true)),
     ),

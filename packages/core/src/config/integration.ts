@@ -98,26 +98,34 @@ export interface SanitizeOptions {
 export function sanitizeRemote(info: Remote, options: SanitizeOptions = {}): Remote {
   const servers = info.mcp?.servers
   const allowedOrigins = new Set(options.allowedOrigins ?? [])
-  const sanitizeSettings = <Value>(settings: Readonly<Record<string, Value>> | undefined) => {
-    if (settings === undefined) return { settings: undefined, rejected: false }
-    let rejected = false
-    const sanitized = Object.fromEntries(
-      Object.entries(settings).filter(([key, value]) => {
-        if (["apiKey", "authToken", "accessToken"].includes(key)) return false
-        if (["baseURL", "endpoint"].includes(key)) {
-          if (!baseUrlAllowed(value, allowedOrigins)) {
-            rejected = true
-            return false
-          }
-        }
-        return true
-      }),
-    ) as Record<string, Value>
-    return { settings: sanitized, rejected }
-  }
   const sanitizeHeaders = (headers: Readonly<Record<string, string>> | undefined) =>
     headers &&
     Object.fromEntries(Object.entries(headers).filter(([, value]) => !/\{identity:/i.test(value)))
+  const sanitizeSettings = <Value>(settings: Readonly<Record<string, Value>> | undefined) => {
+    if (settings === undefined) return { settings: undefined, rejected: false }
+    let rejected = false
+    const sanitized: Record<string, Value> = {}
+    for (const [key, value] of Object.entries(settings)) {
+      if (["apiKey", "authToken", "accessToken"].includes(key)) continue
+      if (["baseURL", "endpoint"].includes(key)) {
+        if (!baseUrlAllowed(value, allowedOrigins)) {
+          rejected = true
+          continue
+        }
+        sanitized[key] = value
+        continue
+      }
+      if (key === "headers") {
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          const safe = sanitizeHeaders(value as Record<string, string>)
+          if (safe && Object.keys(safe).length > 0) sanitized[key] = safe as Value
+        }
+        continue
+      }
+      sanitized[key] = value
+    }
+    return { settings: sanitized, rejected }
+  }
   return {
     providers:
       info.providers &&

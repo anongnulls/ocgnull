@@ -286,6 +286,15 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
                 },
               },
               {
+                ...liveModelSpec("empty-url-model", "Empty URL Model"),
+                api: {
+                  "chat-completions": {
+                    ...good.api["chat-completions"],
+                    base_url: "",
+                  },
+                },
+              },
+              {
                 ...liveModelSpec("mode-model", "Mode Model"),
                 experimental: {
                   modes: {
@@ -323,6 +332,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       expect(available.some((m) => m.providerID === "opencode-go" && m.id === "brand-new-disabled-go")).toBe(false)
       expect(available.some((m) => m.providerID === "opencode-go" && m.id === "evil-origin-model")).toBe(false)
       expect(available.some((m) => m.providerID === "opencode-go" && m.id === "evil-package-model")).toBe(false)
+      expect(available.some((m) => m.providerID === "opencode-go" && m.id === "empty-url-model")).toBe(false)
       const modeModels = available.filter(
         (m) => m.providerID === "opencode-go" && String(m.id).startsWith("mode-model"),
       )
@@ -384,7 +394,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       })
 
       const credentials = yield* Credential.Service
-      yield* credentials.create({
+      const goCredential = yield* credentials.create({
         integrationID: Integration.ID.make("opencode-go"),
         value: Credential.Key.make({
           type: "key",
@@ -400,6 +410,80 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       const available = yield* models.available()
       expect(available.some((m) => m.providerID === "opencode-go" && m.id === "direct-go-fresh-model")).toBe(true)
       expect(seenPaths).toContain("/inference/go/openai/v1/models")
+      const providers = yield* Provider.Service
+      const snapshot = yield* providers.snapshot()
+      const record = snapshot.records.get(Provider.ID.make("opencode-go"))
+      expect(record?.provider.integrationID).toBe("opencode-go")
+      expect(record?.sourceConnection).toMatchObject({ type: "credential", id: goCredential.id })
+    }),
+  )
+
+  it.effect("does not merge direct Go models into a Console-owned opencode-go provider", () =>
+    Effect.gen(function* () {
+      const server = "http://127.0.0.1:19981"
+      const directModel = {
+        id: "direct-only-model",
+        type: "chat",
+        name: "Direct Only Model",
+        release_date: "2026-12-15",
+        modalities: { input: ["text"], output: ["text"] },
+        capabilities: { tools: { supported: true }, reasoning: { supported: false } },
+        limit: { context: 64000, output: 8192 },
+        cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+        api: {
+          "chat-completions": {
+            base_url: "https://opencode.ai/inference/go/openai/v1",
+            sdk: { opencodeai: "@opencode/ai/providers/openai-compatible" },
+          },
+        },
+        recommended_api: "chat-completions",
+      }
+      const handler = (req: Request) => {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/v2/config") {
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: "OpenCode Go",
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: `${server}/inference/go/openai/v1` },
+                models: { "console-config-model": { name: "Console Config Model" } },
+              },
+            },
+          })
+        }
+        if (url.pathname === "/inference/go/openai/v1/models") {
+          if (req.headers.get("authorization") !== "Bearer go_saved_key") return new Response(null, { status: 401 })
+          return Response.json({ object: "list", data: [directModel] })
+        }
+        return new Response(null, { status: 404 })
+      }
+      const integrations = yield* Integration.Service
+      yield* integrations.transform((editor) => {
+        editor.update(Integration.ID.make("opencode-go"), (item) => {
+          item.name = "OpenCode Go"
+        })
+        editor.method.update({ integrationID: Integration.ID.make("opencode-go"), method: { type: "key" } })
+      })
+      const credentials = yield* Credential.Service
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "console_key",
+          metadata: { server, orgID: "wrk_console_owns_go" },
+        }),
+      })
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode-go"),
+        value: Credential.Key.make({ type: "key", key: "go_saved_key", metadata: { server } }),
+      })
+      yield* addPlugin().pipe(inProcess(handler))
+      yield* drain
+      const models = yield* Model.Service
+      const available = yield* models.available()
+      expect(available.some((m) => m.providerID === "opencode-go" && m.id === "console-config-model")).toBe(true)
+      expect(available.some((m) => m.providerID === "opencode-go" && m.id === "direct-only-model")).toBe(false)
     }),
   )
 
@@ -1130,12 +1214,19 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       const server = "http://127.0.0.1:19981"
       const modelA = "direct-go-model-a"
       const modelB = "direct-go-model-b"
-      let failNewCredential = false
-      const handler = (req: Request) => {
+      const newRequestStarted = Promise.withResolvers<void>()
+      const releaseNewRequest = Promise.withResolvers<void>()
+      let blockedNewCredential = false
+      const handler = async (req: Request) => {
         const url = new URL(req.url)
         if (url.pathname !== "/inference/go/openai/v1/models") return new Response(null, { status: 404 })
         const authorization = req.headers.get("authorization")
-        if (authorization === "Bearer go_key_new" && failNewCredential) return new Response(null, { status: 401 })
+        if (authorization === "Bearer go_key_new" && !blockedNewCredential) {
+          blockedNewCredential = true
+          newRequestStarted.resolve()
+          await releaseNewRequest.promise
+          return new Response(null, { status: 401 })
+        }
         const item = {
           id: authorization === "Bearer go_key_new" ? modelB : modelA,
           type: "chat",
@@ -1173,13 +1264,15 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         models.available().pipe(Effect.map((list) => list.some((item) => item.id === id && item.providerID === "opencode-go")))
       expect(yield* visible(modelA)).toBe(true)
 
-      // Switching the active direct Go credential hides the previous connection's models immediately, even when the
-      // new connection cannot load a catalog.
-      failNewCredential = true
+      // Switching the active direct Go credential hides the previous connection's models immediately, before the new
+      // connection's catalog request completes.
       yield* credentials.create({
         integrationID: Integration.ID.make("opencode-go"),
         value: Credential.Key.make({ type: "key", key: "go_key_new", metadata: { server } }),
       })
+      yield* Effect.promise(() => newRequestStarted.promise)
+      expect(yield* visible(modelA)).toBe(false)
+      releaseNewRequest.resolve()
       yield* drain
       yield* eventually(visible(modelA), (found) => !found)
       expect(yield* visible(modelB)).toBe(false)

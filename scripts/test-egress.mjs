@@ -30,12 +30,17 @@ if (!fs.existsSync(BIN)) {
 const TMP = fs.mkdtempSync(path.join(IS_DARWIN ? "/tmp" : os.tmpdir(), "ocgnull-egress-test-"))
 const EGRESS_TEST_TLS_KEY = path.join(TMP, "tls-key.pem")
 const EGRESS_TEST_TLS_CERT = path.join(TMP, "tls-cert.pem")
+const EGRESS_TEST_TLS_CONFIG = path.join(TMP, "openssl.cnf")
+fs.writeFileSync(
+  EGRESS_TEST_TLS_CONFIG,
+  "[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nsubjectAltName=DNS:opencode.ai\n",
+)
 const tlsCertResult = spawnSync(
   "openssl",
   [
     "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
     "-keyout", EGRESS_TEST_TLS_KEY, "-out", EGRESS_TEST_TLS_CERT,
-    "-days", "1", "-subj", "/CN=opencode.ai",
+    "-days", "1", "-subj", "/CN=opencode.ai", "-config", EGRESS_TEST_TLS_CONFIG,
   ],
   { encoding: "utf-8" },
 )
@@ -374,28 +379,42 @@ function fail(msg) {
       {
         const key = fs.readFileSync(process.env.EGRESS_TEST_TLS_KEY, "utf8");
         const cert = fs.readFileSync(process.env.EGRESS_TEST_TLS_CERT, "utf8");
+        const expectedPostBody = "safe body Host: evil.example\\r\\nGET /update HTTP/1.1\\r\\n\\r\\n";
         const server = Bun.serve({
           hostname: "127.0.0.1",
           port: 0,
           tls: { key, cert },
-          fetch(req) { return new Response("ok:" + new URL(req.url).pathname); },
+          async fetch(req) {
+            const url = new URL(req.url);
+            const body = await req.text();
+            if (req.method === "POST" && url.pathname === "/inference/openai/v1/responses") {
+              return new Response(body === expectedPostBody ? "ok-post" : "bad-body");
+            }
+            return new Response("ok:" + url.pathname);
+          },
         });
         // Redirect the TCP connection after the real TLS guard validated opencode.ai:443, servername, and capability.
         const seenConnectTargets = [];
+        let capabilitySymbol;
+        let capabilityValue;
         const originalConnect = net.Socket.prototype.connect;
         net.Socket.prototype.connect = function (...connectArgs) {
           const first = connectArgs[0];
           if (Array.isArray(first) && first[0] && typeof first[0] === "object") {
             const options = first[0];
+            const capabilityEntry = Object.getOwnPropertySymbols(options)
+              .map((symbol) => [symbol, options[symbol]])
+              .find(([, value]) => value && typeof value === "object" && value.host === "opencode.ai" && value.port === 443);
+            if (capabilityEntry) {
+              capabilitySymbol = capabilityEntry[0];
+              capabilityValue = capabilityEntry[1];
+            }
             seenConnectTargets.push({
               host: options.host,
               hostname: options.hostname,
               port: options.port,
               servername: options.servername,
-              capability: Object.getOwnPropertySymbols(options).some((symbol) => {
-                const value = options[symbol];
-                return value && typeof value === "object" && value.host === "opencode.ai" && value.port === 443;
-              }),
+              capability: Boolean(capabilityEntry),
             });
             const redirected = { ...options, host: "127.0.0.1", hostname: "127.0.0.1", port: server.port };
             for (const symbol of Object.getOwnPropertySymbols(options)) redirected[symbol] = options[symbol];
@@ -405,7 +424,11 @@ function fail(msg) {
           }
           return originalConnect.apply(this, connectArgs);
         };
-        const loopbackLookup = (_hostname, _options, callback) => callback(null, "127.0.0.1", 4);
+        const loopbackLookup = (_hostname, options, callback) => {
+          if (options && typeof options === "object" && options.all)
+            callback(null, [{ address: "127.0.0.1", family: 4 }]);
+          else callback(null, "127.0.0.1", 4);
+        };
         const requestOk = (requestPath) =>
           new Promise((resolve, reject) => {
             let requestSocket;
@@ -415,7 +438,7 @@ function fail(msg) {
                 path: requestPath,
                 headers: {},
                 lookup: loopbackLookup,
-                rejectUnauthorized: false,
+                ca: cert,
               },
               (res) => {
                 let data = "";
@@ -450,12 +473,16 @@ function fail(msg) {
                 method: "POST",
                 headers: {},
                 lookup: loopbackLookup,
-                rejectUnauthorized: false,
+                ca: cert,
               },
               (res) => {
                 if (res.statusCode !== 200) return reject(new Error("POST with HTTP-looking body failed: " + res.statusCode));
-                res.resume();
-                res.on("end", resolve);
+                let data = "";
+                res.on("data", (chunk) => (data += chunk));
+                res.on("end", () => {
+                  if (data !== "ok-post") reject(new Error("POST body was not forwarded intact: " + JSON.stringify(data)));
+                  else resolve();
+                });
               },
             );
             req.once("error", reject);
@@ -490,29 +517,61 @@ function fail(msg) {
               servername: "evil.example",
             }),
           );
-          await new Promise((resolve, reject) => {
-            const req = https.request(
-              { hostname: "opencode.ai", path: "/console/auth/device/code", headers: {}, lookup: loopbackLookup, rejectUnauthorized: false },
-              () => {},
-            );
-            req.once("socket", (socket) => {
-              try {
-                assertThrowsBlocked("https.request opencode.ai raw socket write", () => {
-                  socket.write("GET /update HTTP/1.1\\r\\nHost: opencode.ai\\r\\n\\r\\n");
-                });
-                assertThrowsBlocked("https.request opencode.ai raw socket Host override", () => {
-                  socket.write("GET /console/auth/device/code HTTP/1.1\\r\\nHost: evil.example\\r\\n\\r\\n");
-                });
-                resolve();
-              } catch (error) {
-                reject(error);
-              } finally {
-                req.destroy?.();
-              }
+          assertThrowsBlocked("https.request opencode.ai disables TLS verification", () =>
+            https.request({
+              hostname: "opencode.ai",
+              path: "/console/auth/device/code",
+              headers: {},
+              rejectUnauthorized: false,
+            }),
+          );
+          assertThrowsBlocked("https.request opencode.ai custom TLS identity verifier", () =>
+            https.request({
+              hostname: "opencode.ai",
+              path: "/console/auth/device/code",
+              headers: {},
+              checkServerIdentity: () => undefined,
+            }),
+          );
+          if (!capabilitySymbol || !capabilityValue) throw new Error("OpenCode HTTPS request lacked a capability symbol");
+          try {
+            const probe = net.connect({
+              host: "opencode.ai",
+              port: 443,
+              lookup: loopbackLookup,
+              [capabilitySymbol]: capabilityValue,
             });
-            req.once("error", () => {});
-            req.end();
-          });
+            probe.once("error", () => {});
+            probe.destroy();
+          } catch (error) {
+            throw new Error("TCP guard rejected the approved opencode.ai:443 capability: " + error);
+          }
+          const rawWriteBlocked = (payload, label) =>
+            new Promise((resolve, reject) => {
+              const req = https.request(
+                { hostname: "opencode.ai", path: "/console/auth/device/code", headers: {}, lookup: loopbackLookup, ca: cert },
+                () => {},
+              );
+              req.once("socket", (socket) => {
+                try {
+                  assertThrowsBlocked(label, () => {
+                    socket.write(payload);
+                  });
+                  resolve();
+                } catch (error) {
+                  reject(error);
+                } finally {
+                  req.destroy?.();
+                }
+              });
+              req.once("error", reject);
+              req.end();
+            });
+          await rawWriteBlocked("GET /update HTTP/1.1\\r\\nHost: opencode.ai\\r\\n\\r\\n", "https.request opencode.ai raw socket write");
+          await rawWriteBlocked(
+            "GET /console/auth/device/code HTTP/1.1\\r\\nHost: evil.example\\r\\n\\r\\n",
+            "https.request opencode.ai raw socket Host override",
+          );
           assertThrowsBlocked("https.request opencode.ai path mutation", () => {
             const req = https.request({ hostname: "opencode.ai", path: "/console/auth/device/code", headers: {} });
             req.once("error", () => {});
