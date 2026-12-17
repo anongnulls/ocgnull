@@ -149,6 +149,7 @@ type State = {
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
   skillMessages: Set<string>
+  runningShells: Set<string>
   shellCommands: Map<string, string>
   shellStarted: Set<string>
   shellEnded: Set<string>
@@ -505,6 +506,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     toolMessages: new Set(),
     quietText: new Map(),
     skillMessages: new Set(),
+    runningShells: new Set(),
     shellCommands: new Map(),
     shellStarted: new Set(),
     shellEnded: new Set(),
@@ -583,6 +585,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.rootActive ||
       state.wait !== undefined ||
       state.shellWait !== undefined ||
+      state.runningShells.size > 0 ||
       state.pending.size > 0 ||
       descendant.tabs.some((tab) => tab.status === "running")
     input.onProgramStatus(busy ? [{ id: input.sessionID, title, state: "working" }] : [])
@@ -837,6 +840,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.shellCommands.set(message.shellID, message.command)
       if (state.shellWait?.messageID === message.id) state.shellWait.id = message.shellID
       const completed = message.time.completed !== undefined
+      if (completed) state.runningShells.delete(message.shellID)
+      else if (!state.shellEnded.has(message.shellID)) state.runningShells.add(message.shellID)
       if (!render) {
         // Suppressed history: mark settled shells rendered so live redelivery
         // stays silent. A still-running shell stays unmarked and renders in
@@ -1203,6 +1208,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (wait?.eventID === event.id) wait.id = event.data.shell.id
       if (state.shellStarted.has(event.data.shell.id)) return
       state.shellStarted.add(event.data.shell.id)
+      state.runningShells.add(event.data.shell.id)
       write(
         [
           shellCommit(event.data.shell.id, event.data.shell.command, {
@@ -1219,6 +1225,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     if (event.type === "session.shell.ended") {
+      state.runningShells.delete(event.data.shell.id)
       const command = state.shellCommands.get(event.data.shell.id) ?? event.data.shell.command
       const commits: StreamCommit[] = []
       if (!state.shellStarted.has(event.data.shell.id)) {

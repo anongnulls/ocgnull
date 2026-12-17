@@ -643,9 +643,90 @@ describe("V2 mini transport", () => {
     })
     while ((updates.at(-1) ?? []).length > 0) await Bun.sleep(0)
     expect(updates.at(-1)).toEqual([])
-
     await transport.close()
-    expect(updates.at(-1)).toEqual([])
+  })
+
+  test("reports a shell started by another client as working until it ends", async () => {
+    const events = feed()
+    events.push(connected())
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events] }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    const shell = {
+      id: "sh_external",
+      command: "ls",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      file: "/tmp/opencode-shell",
+      metadata: {},
+    }
+    try {
+      expect(updates.at(-1)).toEqual([])
+      events.push({
+        id: "evt_shell_start",
+        created: 1,
+        type: "session.shell.started",
+        durable: durable("ses_1", 1),
+        data: { sessionID: "ses_1", shell: { ...shell, status: "running", time: { started: 1 } } },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+
+      events.push({
+        id: "evt_shell_end",
+        created: 2,
+        type: "session.shell.ended",
+        durable: durable("ses_1", 2),
+        data: {
+          sessionID: "ses_1",
+          shell: { ...shell, status: "exited", exit: 0, time: { started: 1, completed: 2 } },
+          output: { output: "", cursor: 0, size: 0, truncated: false },
+        },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([])
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test("attaching to a running shell reports working and closing publishes a fresh reset", async () => {
+    const events = feed()
+    events.push(connected())
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        streams: [events],
+        messages: {
+          ses_1: [
+            {
+              id: "msg_shell",
+              type: "shell",
+              shellID: "sh_external",
+              status: "running",
+              command: "ls",
+              time: { created: 1 },
+            },
+          ],
+        },
+      }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    const beforeClose = updates.length
+    try {
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    } finally {
+      await transport.close()
+    }
+    expect(updates.slice(beforeClose)).toEqual([[]])
   })
 
   test("reports session title changes", async () => {
