@@ -33,6 +33,7 @@ import { Global } from "@opencode/util/global"
 import { FSUtil } from "@opencode/util/fs-util"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { SharedCache } from "@opencode/core/shared-cache"
 import { LocationActivity } from "@opencode/core/location-activity"
 import { Identity } from "@opencode/core/machine/identity"
 import { Machines } from "@opencode/core/machine/machines"
@@ -109,6 +110,7 @@ const applicationServiceNodes = [
   ServerPairing.node,
   SpaceStore.node,
   LocationServiceMap.node,
+  SharedCache.node,
   LocationActivity.node,
   SessionRestart.node,
   Automation.node,

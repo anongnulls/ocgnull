@@ -1,11 +1,1388 @@
+import fs from "node:fs"
+import path from "node:path"
+import { Cause, Clock, Duration, Effect, Equal, FiberHandle, Option, Random, Schema, Scope, Semaphore, Stream } from "effect"
+import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
-import { Effect } from "effect"
+import type { SessionHttpResponse } from "@opencode/plugin/effect/session"
+import { Global } from "@opencode/util/global"
+import { Hash } from "@opencode/util/hash"
+import { isLoopbackHost } from "@opencode/util/security/egress-firewall"
+import {
+  FetchHttpClient,
+  HttpBody,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpClientResponse,
+  HttpMethod,
+} from "effect/http"
+import { App } from "../../app.js"
+import { Bus } from "../../bus.js"
+import { Config } from "../../config.js"
+import { ConfigIntegration } from "../../config/integration.js"
+import { ConfigProviderPlugin } from "../../config/plugin/provider.js"
+import { SkillFile } from "../../config/plugin/skill-file.js"
+import { ConsoleAccess } from "../../console-access.js"
+import { Credential } from "../../credential.js"
+import { Flag } from "../../flag.js"
+import { InstructionDiscovery } from "../../instruction-discovery.js"
+import { Integration } from "../../integration.js"
+import { IntegrationConnection } from "../../integration/connection.js"
+import { Model } from "../../model.js"
+import { ModelsDev } from "../../models-dev.js"
+import { Provider } from "../../provider.js"
+import { AbsolutePath } from "../../schema.js"
+import { SharedCache } from "../../shared-cache.js"
+import { Skill } from "../../skill.js"
+import { SkillDiscovery } from "../../skill/discovery.js"
+import { ProviderRefresh } from "./refresh.js"
+
+const defaultClientID = "opencode-cli"
+const clientID = () => process.env.OCGNULL_OPENCODE_OAUTH_CLIENT_ID?.trim() || defaultClientID
+const methodID = Integration.MethodID.make("device")
+const pollInterval = Duration.minutes(5)
+const pollJitter = Duration.minutes(1)
+const Device = Schema.Struct({
+  device_code: Schema.String,
+  user_code: Schema.String,
+  verification_uri_complete: Schema.String,
+  expires_in: Schema.Number,
+  interval: Schema.Number,
+})
+const Token = Schema.Struct({
+  access_token: Schema.String,
+  refresh_token: Schema.String,
+  expires_in: Schema.Number,
+  org_id: Schema.optional(Schema.NullOr(Schema.String)),
+})
+const TokenPending = Schema.Struct({ error: Schema.String })
+const DeviceToken = Schema.Union([Token, TokenPending])
+const User = Schema.Struct({ id: Schema.String, email: Schema.String })
+const Org = Schema.Struct({ id: Schema.String, name: Schema.String })
+// Console's 403 when the organization enforces SSO and the user's SSO proof is missing or expired.
+const SsoRequired = Schema.Struct({
+  _tag: Schema.Literal("SsoRequired"),
+  orgId: Schema.String,
+  connectionId: Schema.String,
+})
+const InvalidGrant = Schema.Struct({ error: Schema.Literal("invalid_grant") })
+// Console's 401 when the session behind the access token was revoked or expired.
+const Unauthorized = Schema.Struct({ _tag: Schema.Literal("Unauthorized") })
+// The workspace's instructions arrive whole, its skills as versions whose files download separately.
+const ConsoleInstructions = Schema.Struct({
+  instructions: Schema.Array(Schema.Struct({ id: Schema.String, content: Schema.String })),
+})
+/** The `GET /api/v2/config` response header Console sends while the caller has workspace instructions and skills. */
+const listsHeader = "x-opencode-instructions-skills"
+const ConsoleSkills = Schema.Struct({
+  skills: Schema.Array(Schema.Struct({ slug: Schema.String, version: Schema.String })),
+})
+const SkillBundle = Schema.Struct({
+  slug: Schema.String,
+  files: Schema.Array(Schema.Struct({ path: Schema.String, content: Schema.String })),
+})
+const LiveModelsResponse = Schema.Struct({
+  data: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+})
+type DiscoveredCatalog = Readonly<Record<string, ModelsDev.Snapshot>>
+type ConsoleSkill = { readonly skill: Skill.Info; readonly files: Record<string, string> }
+type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>> & {
+  readonly instructions: (typeof ConsoleInstructions.Type)["instructions"]
+  readonly skills: (typeof ConsoleSkills.Type)["skills"]
+}
+// Each Location has its own snapshot, but explicit sign-out is shared for that workspace.
+type WorkspaceAuth = { readonly signedOut: boolean }
+type ConsoleCacheResult =
+  | { readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>; readonly auth: WorkspaceAuth | undefined }
+  | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
+const workspaceAuth = new WeakMap<SharedCache.Interface, Map<string, WorkspaceAuth>>()
+const staleConsoleConfig = Symbol("stale Console config")
+type PublishOutcome = "published" | "stale" | "retry"
+const ConsoleEvent = {
+  SignedOut: Bus.ephemeral({ type: "opencode.console.signed-out", schema: { workspace: Schema.String } }),
+}
+
+const signedOutMessage = "Reconnect OpenCode Console to continue"
+const ssoMessage = (organization: string | undefined) =>
+  `Sign in with SSO again to use ${organization ?? "your OpenCode Console organization"}`
+
+class SsoRequiredError extends Schema.TaggedError<SsoRequiredError>()("OpencodeConsole.SsoRequired", {
+  organization: Schema.optional(Schema.String),
+  url: Schema.String,
+}) {
+  override get message() {
+    return `${ssoMessage(this.organization)}.`
+  }
+}
+
+// The Console session or refresh token was revoked or expired; only a new device login recovers.
+class SignedOutError extends Schema.TaggedError<SignedOutError>()("OpencodeConsole.SignedOut", {}) {
+  override get message() {
+    return `${signedOutMessage}.`
+  }
+}
+
+function oauth(http: HttpClient.HttpClient) {
+  return {
+    integrationID: Integration.ID.make("opencode"),
+    method: {
+      id: methodID,
+      type: "oauth",
+      label: "OpenCode account",
+      form: [
+        {
+          key: "server",
+          type: "string",
+          format: "uri",
+          hidden: true,
+          default: ConsoleAccess.defaultServer,
+        },
+      ],
+    },
+    authorize: (answer) =>
+      Effect.gen(function* () {
+        const server = yield* ConsoleAccess.normalizeServer(answer.server ?? ConsoleAccess.defaultServer)
+        const activeClientID = clientID()
+        const device = yield* post(
+          http,
+          `${server}/auth/device/code`,
+          { client_id: activeClientID, supports_org_scope: true },
+          Device,
+        )
+        const verification = yield* Effect.try({
+          try: () => {
+            const url = new URL(device.verification_uri_complete, `${server}/`)
+            if (url.protocol === "https:") return url
+            if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return url
+            throw new Error("expected HTTPS (HTTP is only permitted for loopback)")
+          },
+          catch: (cause) =>
+            new Error(`Invalid device verification URL: ${cause instanceof Error ? cause.message : String(cause)}`),
+        })
+        const now = yield* Clock.currentTimeMillis
+        const expiresAt = now + Math.max(0, device.expires_in) * 1000
+        return {
+          mode: "auto" as const,
+          url: verification.href,
+          instructions: `Enter code: ${device.user_code}`,
+          expiresAt,
+          callback: poll(http, server, device.device_code, activeClientID, Duration.seconds(device.interval), expiresAt),
+        }
+      }),
+    refresh: (credential) =>
+      Effect.gen(function* () {
+        const server = yield* ConsoleAccess.validatedServer(credential)
+        const response = yield* send(http, `${server}/auth/device/token`, {
+          grant_type: "refresh_token",
+          refresh_token: credential.refresh,
+          client_id: clientID(),
+        })
+        if (response.status === 400) {
+          const body = yield* HttpClientResponse.schemaBodyJson(InvalidGrant)(response).pipe(Effect.option)
+          if (Option.isSome(body)) return yield* new SignedOutError()
+        }
+        const token = yield* HttpClientResponse.filterStatusOk(response).pipe(
+          Effect.flatMap(HttpClientResponse.schemaBodyJson(Token)),
+        )
+        // Persist rotated tokens without depending on discovery requests.
+        // Credential.Service.refresh persists the updated row and broadcasts global Credential.Event.Updated,
+        // which reloads every active Location whose workspace identity changed.
+        return {
+          ...credential,
+          access: token.access_token,
+          refresh: token.refresh_token,
+          expires: Date.now() + token.expires_in * 1000,
+          metadata:
+            token.org_id == null
+              ? credential.metadata
+              : {
+                  ...credential.metadata,
+                  orgID: token.org_id,
+                  orgName:
+                    credential.metadata?.orgID === token.org_id && typeof credential.metadata.orgName === "string"
+                      ? credential.metadata.orgName
+                      : token.org_id,
+                },
+        }
+      }),
+    label: (credential) => (typeof credential.metadata?.orgName === "string" ? credential.metadata.orgName : undefined),
+  } satisfies IntegrationOAuthMethodRegistration
+}
 
 /**
- * Zero-egress stub in ocgnull: OpenCode hosted Console/Zen/Go free-tier provider
- * is permanently disabled so unauthenticated inference requests can never phone home.
+ * Authenticated OpenCode account & subscription provider plugin for ocgnull.
+ *
+ * Security & privacy invariants:
+ * - Zero unauthenticated free-tier activation (`apiKey: "public"` is never set).
+ * - Zero network requests or timers when no OpenCode connection is configured.
+ * - Periodic background config polling is disabled unless OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH=1.
+ * - Remote workspace instructions/skills are disabled unless OCGNULL_ALLOW_REMOTE_CONFIG_URLS=1.
+ * - Background event watches, cloud artifact uploads, and hosted Console websearch remain disabled.
  */
-export const OpencodePlugin = define({
+export const OpencodePlugin = define<
+  | HttpClient.HttpClient
+  | Bus.Service
+  | Config.Service
+  | Credential.Service
+  | InstructionDiscovery.Service
+  | SharedCache.Service
+  | Skill.Service
+  | Scope.Scope
+>({
   id: "opencode.provider.opencode",
-  effect: Effect.fn(function* () {}),
+  effect: Effect.fn(function* (ctx) {
+    const client = yield* HttpClient.HttpClient
+    const http = HttpClient.mapRequest(client, HttpClientRequest.setHeader("User-Agent", App.useragent(ctx.app)))
+    const bus = yield* Bus.Service
+    const config = yield* Config.Service
+    const credentials = yield* Credential.Service
+    const flags = yield* Effect.serviceOption(Flag.Service)
+    const discovery = yield* InstructionDiscovery.Service
+    const skills = yield* Skill.Service
+    const cache = yield* SharedCache.Service
+    const auth = workspaceAuth.get(cache) ?? new Map<string, WorkspaceAuth>()
+    workspaceAuth.set(cache, auth)
+    const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
+      if (auth.get(workspace) !== previous || previous?.signedOut) return
+      auth.set(workspace, { signedOut: true })
+      persistSignedOut(workspace)
+      clearPersistedRemote(workspace)
+      yield* cache.evict(`opencode-console:${workspace}`)
+      yield* bus.publish(ConsoleEvent.SignedOut, { workspace }, { global: true })
+    })
+    const scope = yield* Scope.Scope
+    const loading = Semaphore.makeUnsafe(1)
+    type ActiveConnection = Effect.Success<ReturnType<typeof ctx.integration.connection.active>>
+    let snapshot: {
+      // The Console's regular OpenCode config, merged as an integration config layer.
+      remote: ConsoleConfig | undefined
+      connection: ActiveConnection
+      organization: string | undefined
+      workspace: string | undefined
+      auth?: WorkspaceAuth
+      // Live v2 model definitions fetched from authenticated opencode.ai/inference/{go/,}openai/v1/models
+      // so newly released OpenCode & OpenCode Go models appear without querying models.dev.
+      catalog: DiscoveredCatalog
+    } = { remote: undefined, connection: undefined, organization: undefined, workspace: undefined, catalog: {} }
+    let instructions: InstructionDiscovery.File[] = []
+    // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
+    let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
+    const owner = (from: typeof snapshot) =>
+      `${IntegrationConnection.key(from.connection) ?? ""}:${from.organization ?? ""}`
+    // A newer config's skill download replaces one still in flight.
+    const skillDownload = yield* FiberHandle.make<void, never>()
+    // Status last reported, scoped to its connection key so switching connections never leaks a prior SSO error.
+    let reported: { readonly key: string; readonly status: IntegrationConnection.Status } | undefined
+    // When the last Go-active refusal forced a config refresh; later refusals inside the window reuse its answer.
+    let goActiveCheck: number | undefined
+    let explainers: Effect.Success<ReturnType<typeof ctx.session.hook>>[] = []
+    // Deferred refresh triggered when a workspace identity changes (e.g. OAuth rotation into a new org
+    // or a credential switch during an in-flight Config reload).
+    const orgRefresh = yield* FiberHandle.make<void, never>()
+    const integrationRetry = yield* FiberHandle.make<void, never>()
+    let integrationRetryAttempt = 0
+    let scheduleWorkspaceRefresh: () => Effect.Effect<void> = () => Effect.void
+    let scheduleIntegrationRetry: () => Effect.Effect<void> = () => Effect.void
+
+    // Reads the stored workspace identity (server, connection key, orgID) without triggering OAuth token refresh.
+    const storedWorkspace = Effect.fnUntraced(function* (connection: ActiveConnection) {
+      if (!connection) return undefined
+      if (connection.type === "credential") {
+        const stored = yield* credentials.get(connection.id)
+        if (!stored || stored.value.type === "external") return undefined
+        return {
+          workspace: workspaceKey(connection, stored.value),
+          organization: organizationName(stored.value),
+        }
+      }
+      const envKey = process.env[connection.name]
+      if (!envKey) return undefined
+      const envCred = Credential.Key.make({ type: "key", key: envKey })
+      return {
+        workspace: workspaceKey(connection, envCred),
+        organization: undefined,
+      }
+    })
+
+    const matchesActive = Effect.fnUntraced(function* (next: typeof snapshot) {
+      const currentActive = yield* ctx.integration.connection.active("opencode")
+      if (IntegrationConnection.key(currentActive) !== IntegrationConnection.key(next.connection)) return false
+      if (!currentActive) return next.workspace === undefined
+      const current = yield* storedWorkspace(currentActive)
+      return current?.workspace === next.workspace
+    })
+
+    const loadDirectGoCatalog = Effect.fnUntraced(function* (
+      maxAge: Duration.Input,
+      force: boolean,
+    ): Effect.fn.Return<ModelsDev.Snapshot | undefined> {
+      const goConnection = yield* ctx.integration.connection.active("opencode-go")
+      if (!goConnection) return undefined
+      const goCredential = yield* ctx.integration.connection
+        .resolve(goConnection)
+        .pipe(Effect.orElseSucceed(() => undefined))
+      if (!goCredential || goCredential.type === "external") return undefined
+      const secret = goCredential.type === "oauth" ? goCredential.access : goCredential.key
+      const origin = inferenceOrigin(ConsoleAccess.server(goCredential))
+      if (!origin) return undefined
+      return yield* cache
+        .get({
+          key: `opencode-models:opencode-go:direct:${origin}:${SharedCache.fingerprint(secret)}`,
+          interval: maxAge,
+          force,
+          load: fetchLiveModels(http, origin, "opencode-go", goCredential),
+        })
+        .pipe(Effect.orElseSucceed(() => undefined))
+    })
+
+    // Every project signed in to the same workspace shares one fetch, reused while it is younger than `maxAge`.
+    const load = Effect.fn("OpencodePlugin.load")(function* (maxAge: Duration.Input = pollInterval, force = false) {
+      const connection = yield* ctx.integration.connection.active("opencode")
+      if (!connection) {
+        if (snapshot.workspace) clearPersistedRemote(snapshot.workspace)
+        reported = undefined
+        const directGo = yield* loadDirectGoCatalog(maxAge, force)
+        const catalog: DiscoveredCatalog = directGo ? { "opencode-go": directGo } : {}
+        return {
+          remote: undefined,
+          connection,
+          organization: undefined,
+          workspace: undefined,
+          catalog,
+        }
+      }
+      const connKey = IntegrationConnection.key(connection) ?? ""
+      const status = (status: IntegrationConnection.Status | undefined) => {
+        reported = status ? { key: connKey, status } : undefined
+        return ctx.integration.connection.status({ integrationID: "opencode", connection, status })
+      }
+      const allowRemoteLists = process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1"
+      // Determine stored workspace identity before token refresh so a transient refresh transport error
+      // still preserves same-workspace policies (never falling back to connection-only matching).
+      const preResolved = yield* storedWorkspace(connection)
+      const authAtCredentialResolution = preResolved ? auth.get(preResolved.workspace) : undefined
+      let resolvedWorkspace: string | undefined = preResolved?.workspace
+      let resolvedOrg: string | undefined = preResolved?.organization
+      return yield* ctx.integration.connection.resolve(connection).pipe(
+        Effect.flatMap((credential): Effect.Effect<typeof snapshot, unknown> => {
+          if (!credential || credential.type === "external")
+            return Effect.succeed({
+              remote: undefined,
+              connection,
+              organization: undefined,
+              workspace: undefined,
+              catalog: {},
+            })
+          const workspace = workspaceKey(connection, credential)
+          resolvedWorkspace = workspace
+          resolvedOrg = organizationName(credential)
+          let configAuth = auth.get(workspace)
+          if (!configAuth && isPersistedSignedOut(workspace)) {
+            configAuth = { signedOut: true }
+            auth.set(workspace, configAuth)
+            clearPersistedRemote(workspace)
+          }
+          // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
+          // holds back the config and its policies. `SharedCache` already logs the failure.
+          const list = <A>(name: string, load: Effect.Effect<ReadonlyArray<A>, unknown>) =>
+            cache
+              .get({ key: `opencode-console-${name}:${workspace}`, interval: maxAge, load })
+              .pipe(Effect.orElseSucceed((): ReadonlyArray<A> => []))
+          return cache
+            .get({
+              key: `opencode-console:${workspace}`,
+              interval: maxAge,
+              force,
+              // A sign-in error is Console's answer for this sign-in, so it is shared like a config rather than
+              // replaced by the last config, as a network failure is.
+              load: Effect.suspend(() => {
+                const atStart = auth.get(workspace)
+                return fetchConfig(http, credential).pipe(
+                  Effect.map((remote) => {
+                    // A request started before a sign-out cannot republish its result.
+                    if (auth.get(workspace) !== atStart) return { failed: staleConsoleConfig }
+                    if (atStart?.signedOut) {
+                      auth.set(workspace, { signedOut: false })
+                      clearPersistedSignedOut(workspace)
+                    }
+                    return { remote, auth: auth.get(workspace) }
+                  }),
+                  Effect.catch((cause): Effect.Effect<ConsoleCacheResult, unknown> => {
+                    if (auth.get(workspace) !== atStart) return Effect.fail(staleConsoleConfig)
+                    if (isSignedOutCause(cause))
+                      return markSignedOut(workspace, atStart).pipe(
+                        Effect.map(() => ({ failed: cause, auth: auth.get(workspace) })),
+                      )
+                    return connectionStatus(cause)
+                      ? Effect.succeed({ failed: cause, auth: atStart })
+                      : Effect.fail(cause)
+                  }),
+                )
+              }),
+            })
+            .pipe(
+              Effect.flatMap((result) => {
+                if (auth.get(workspace) !== result.auth) return Effect.fail(staleConsoleConfig)
+                if ("failed" in result) return Effect.fail(result.failed)
+                if (result.auth?.signedOut) return Effect.fail(staleConsoleConfig)
+                configAuth = result.auth
+                return Effect.succeed(result.remote)
+              }),
+              Effect.flatMap((remote) =>
+                // Re-check the authorization generation synchronously at the disk write itself so a sign-out
+                // cannot delete the cache and then let a waiter that passed an earlier check restore it.
+                Effect.sync(() => {
+                  if (auth.get(workspace) !== configAuth) return false
+                  if (remote) persistRemote(workspace, remote)
+                  else clearPersistedRemote(workspace)
+                  return true
+                }).pipe(Effect.flatMap((written) => (written ? Effect.succeed(remote) : Effect.fail(staleConsoleConfig)))),
+              ),
+              Effect.flatMap((remote) =>
+                remote?.lists && allowRemoteLists
+                  ? Effect.all(
+                      {
+                        instructions: list(
+                          "instructions",
+                          fetchList(http, credential, "/api/v2/instructions", ConsoleInstructions).pipe(
+                            Effect.map((body) => body?.instructions ?? []),
+                          ),
+                        ),
+                        skills: list(
+                          "skills",
+                          fetchList(http, credential, "/api/v2/skills", ConsoleSkills).pipe(
+                            Effect.map((body) => body?.skills ?? []),
+                          ),
+                        ),
+                      },
+                      { concurrency: 2 },
+                    ).pipe(Effect.map((lists): ConsoleConfig => ({ ...remote, ...lists })))
+                  : Effect.succeed(remote && { ...remote, instructions: [], skills: [] }),
+              ),
+              Effect.flatMap((remote) =>
+                Effect.gen(function* () {
+                  const catalog: Record<string, ModelsDev.Snapshot> = {}
+                  const origin = inferenceOrigin(ConsoleAccess.server(credential))
+                  const targets = origin
+                    ? (["opencode-go", "opencode"] as const).filter((id) => Boolean(remote?.providers?.[id]))
+                    : []
+                  if (origin && targets.length > 0) {
+                    const loaded = yield* Effect.forEach(
+                      targets,
+                      (providerID) =>
+                        cache
+                          .get({
+                            key: `opencode-models:${providerID}:${workspace}`,
+                            interval: maxAge,
+                            force,
+                            load: fetchLiveModels(http, origin, providerID, credential),
+                          })
+                          .pipe(
+                            Effect.orElseSucceed(() => undefined),
+                            Effect.map((snap) => [providerID, snap] as const),
+                          ),
+                      { concurrency: 2 },
+                    )
+                    for (const [providerID, snap] of loaded) {
+                      if (snap) catalog[providerID] = snap
+                    }
+                  }
+                  if (!catalog["opencode-go"]) {
+                    const directGo = yield* loadDirectGoCatalog(maxAge, force)
+                    if (directGo) catalog["opencode-go"] = directGo
+                  }
+                  if (auth.get(workspace) !== configAuth) return yield* Effect.fail(staleConsoleConfig)
+                  return {
+                    remote,
+                    auth: configAuth,
+                    connection,
+                    organization: organizationName(credential),
+                    workspace,
+                    catalog,
+                  }
+                }),
+              ),
+            )
+        }),
+        Effect.tap(() => status(undefined)),
+        Effect.catch((cause) =>
+          Effect.gen(function* () {
+            // Only well-formed Console errors change the connection status; anything else may be transient.
+            const explicitSignOut = isSignedOutCause(cause)
+            // OAuth refresh can fail before the Console config loader runs. Config HTTP sign-out is
+            // recorded once by the loader itself, not by each of its shared-cache callers.
+            if (explicitSignOut && cause instanceof Integration.AuthorizationError && resolvedWorkspace)
+              yield* markSignedOut(resolvedWorkspace, authAtCredentialResolution)
+            const currentAuth = resolvedWorkspace ? auth.get(resolvedWorkspace) : undefined
+            const workspaceSignedOut = currentAuth?.signedOut === true
+            if (!workspaceSignedOut && (explicitSignOut || cause === staleConsoleConfig)) return snapshot
+            const next = workspaceSignedOut ? connectionStatus(new SignedOutError()) : connectionStatus(cause)
+            if (next) yield* status(next)
+            yield* Effect.logWarning("failed to load OpenCode provider config", { cause })
+            // Never reuse cached/snapshot Console config or policies after an explicit sign-out (including
+            // `invalid_grant` refresh errors wrapped in `Integration.AuthorizationError`).
+            if (workspaceSignedOut) {
+              return {
+                remote: undefined,
+                connection,
+                organization: undefined,
+                workspace: resolvedWorkspace,
+                auth: currentAuth,
+                catalog: {},
+              }
+            }
+            // A load that fails for the exact same workspace keeps its last config (in memory, in SharedCache,
+            // or persisted across restarts) so a transient outage cannot silently drop organization policies.
+            // Never reuse a different workspace's Console document after an account or org switch.
+            const sameWorkspace =
+              IntegrationConnection.key(connection) === IntegrationConnection.key(snapshot.connection) &&
+              resolvedWorkspace !== undefined &&
+              resolvedWorkspace === snapshot.workspace &&
+              currentAuth === snapshot.auth
+            if (sameWorkspace) {
+              return {
+                remote: snapshot.remote,
+                connection,
+                organization: snapshot.organization,
+                workspace: snapshot.workspace,
+                auth: snapshot.auth,
+                catalog: snapshot.catalog,
+              }
+            }
+            if (resolvedWorkspace) {
+              // First check SharedCache for the exact stored workspace (covers transient OAuth refresh failures
+              // in a fresh location graph even when disk persistence is unavailable), then fall back to disk.
+              const cached = yield* cache.peek<
+                { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
+              >(`opencode-console:${resolvedWorkspace}`)
+              if (cached && "remote" in cached && cached.remote && cached.auth === currentAuth) {
+                return {
+                  remote: { ...cached.remote, instructions: [], skills: [] },
+                  connection,
+                  organization: resolvedOrg,
+                  workspace: resolvedWorkspace,
+                  auth: currentAuth,
+                  catalog: {},
+                }
+              }
+              const persisted = yield* loadPersistedRemote(resolvedWorkspace)
+              if (persisted) {
+                return {
+                  remote: persisted,
+                  connection,
+                  organization: resolvedOrg,
+                  workspace: resolvedWorkspace,
+                  auth: currentAuth,
+                  catalog: {},
+                }
+              }
+            }
+            return {
+              remote: undefined,
+              connection,
+              organization: undefined,
+              workspace: resolvedWorkspace,
+              auth: currentAuth,
+              catalog: {},
+            }
+          }),
+        ),
+      )
+    })
+    // The Console document as config layered it. Its providers apply at this plugin's position in the provider chain,
+    // while the rest of the document merges through config.
+    let integrated: ConfigIntegration.Document | undefined
+    const integrate = Effect.fnUntraced(function* (
+      document: ConfigIntegration.Document | undefined,
+      verify: Effect.Effect<boolean>,
+    ) {
+      let committed = false
+      const checked = verify.pipe(
+        Effect.tap((ok) =>
+          Effect.sync(() => {
+            committed = ok
+          }),
+        ),
+      )
+      const result = config.integration
+        ? yield* config.integration(Integration.ID.make("opencode"), document, checked)
+        : (yield* checked)
+          ? ({ _tag: "Cleared" as const })
+          : ({ _tag: "Failed" as const })
+      if (!committed || result._tag === "Failed") return { committed: false as const, result }
+      integrated = result._tag === "Cleared" ? undefined : result.document
+      return { committed: true as const, result }
+    })
+    const owns = (next: typeof snapshot) =>
+      matchesActive(next).pipe(
+        Effect.map((active) => {
+          if (!active || !next.workspace) return active
+          const currentAuth = auth.get(next.workspace)
+          return currentAuth === next.auth && !(next.remote && currentAuth?.signedOut)
+        }),
+      )
+    // Policies and providers ride on the snapshot, so a credential switch, disconnect, or 404 replaces them too.
+    const publish = Effect.fnUntraced(function* (next: typeof snapshot): Effect.fn.Return<PublishOutcome> {
+      // The config merges as one integration document, which config loads right after managed policies.
+      const document =
+        next.remote &&
+        next.connection &&
+        ConfigIntegration.make({
+          integrationID: Integration.ID.make("opencode"),
+          connection:
+            next.connection.type === "credential"
+              ? { ...next.connection, id: Credential.ID.make(next.connection.id) }
+              : next.connection,
+          organization: next.organization,
+          // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
+          info: { ...next.remote, websearch: undefined },
+        })
+      const { committed, result } = yield* integrate(document, owns(next))
+      if (!committed || result._tag === "Failed") {
+        // A superseded workspace or authorization generation should reload the active state; a reload failure
+        // while this snapshot is still current is retried so newly fetched policies cannot remain unapplied.
+        return (yield* owns(next)) ? "retry" : "stale"
+      }
+      integrationRetryAttempt = 0
+      const allowed = result._tag === "Applied"
+      yield* syncInstructionsAndSkills(next, allowed)
+      return "published"
+    })
+    const syncInstructionsAndSkills = (next: typeof snapshot, allowed: boolean) => {
+      const remote = allowed && process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1" ? next.remote : undefined
+      instructions = (remote?.instructions ?? []).map(
+        (item) =>
+          new InstructionDiscovery.File({ path: `OpenCode Console instruction ${item.id}`, content: item.content }),
+      )
+      if (!remote) consoleSkills = { owner: "", items: [] }
+      // Skills download in the background, so startup and config changes never wait on them. The current ones stay
+      // until the download replaces them.
+      return FiberHandle.run(
+        skillDownload,
+        loadSkills(next.connection, remote?.skills ?? []).pipe(
+          Effect.flatMap((loaded) => {
+            // A failed load keeps the skills already shown.
+            if (!loaded) return Effect.void
+            consoleSkills = { owner: owner(next), items: loaded }
+            return skills.reload()
+          }),
+        ),
+      )
+    }
+    const loadSkills = Effect.fnUntraced(
+      function* (
+        connection: ActiveConnection,
+        listed: ReadonlyArray<{ readonly slug: string; readonly version: string }>,
+      ) {
+        if (listed.length === 0 || !connection) return []
+        const credential = yield* ctx.integration.connection.resolve(connection)
+        if (!credential || credential.type === "external") return []
+        const server = yield* ConsoleAccess.validatedServer(credential)
+        const workspace = workspaceKey(connection, credential)
+        const loaded = yield* Effect.forEach(
+          listed,
+          (item) => {
+            const input = {
+              key: `opencode-console-skill:${workspace}:${item.slug}`,
+              interval: Duration.infinity,
+              load: downloadSkill(http, server, item.slug, ConsoleAccess.headers(credential)).pipe(
+                Effect.map((skill) => ({ version: item.version, skill })),
+              ),
+            }
+            // Every project shares one download per skill. Any other version, or a failure, downloads again; a failed
+            // download keeps the last copy that loaded.
+            return cache.get(input).pipe(
+              Effect.filterOrFail((cached) => cached.version === item.version),
+              Effect.catch(() => cache.get({ ...input, force: true })),
+              Effect.map((cached) => cached.skill),
+              Effect.catch((cause) =>
+                Effect.logWarning("failed to load Console skill", { slug: item.slug, cause }).pipe(
+                  Effect.as(undefined),
+                ),
+              ),
+            )
+          },
+          { concurrency: 8 },
+        )
+        return loaded.filter((item) => item !== undefined)
+      },
+      Effect.catch((cause) => Effect.logWarning("failed to load Console skills", { cause }).pipe(Effect.as(undefined))),
+    )
+
+    yield* ctx.integration.transform((editor) => {
+      editor.update("opencode", (integration) => {
+        integration.name = "OpenCode"
+      })
+      editor.method.update(oauth(http))
+      editor.method.update({ integrationID: "opencode", method: { type: "key", label: "API key (service account)" } })
+    })
+
+    const initial = yield* load()
+    const initialOutcome = yield* publish(initial)
+    if (initialOutcome === "published") {
+      snapshot = initial
+    }
+    yield* ctx.provider.transform((providers) => {
+      const speeds = Option.isSome(flags) ? flags.value.current().model_speeds.enabled : false
+      const promotions = Option.isSome(flags) ? flags.value.current().model_promotions.enabled : false
+      for (const [providerID, discovered] of Object.entries(snapshot.catalog)) {
+        const viewed = ModelsDev.view([discovered], speeds, promotions)[0]
+        if (!viewed) continue
+        const models = viewed.models.filter(
+          (model) => model.status !== "deprecated" && ((model.type ?? "chat") !== "chat" || Model.supportsText(model)),
+        )
+        if (!providers.get(providerID)) {
+          providers.add({
+            info: { ...viewed.info, integrationID: Integration.ID.make(providerID) },
+            models,
+          })
+          continue
+        }
+        for (const model of models) {
+          providers.models.update(providerID, model.id, (target) => {
+            Object.assign(target, structuredClone(model))
+          })
+        }
+      }
+      if (integrated) ConfigProviderPlugin.integrate(providers, integrated)
+    })
+    yield* discovery.transform((editor) => instructions.forEach((file) => editor.add(file)))
+    yield* skills.transform((editor) => {
+      if (consoleSkills.owner !== owner(snapshot)) return
+      consoleSkills.items.forEach((item) => editor.add(item.skill, item.files))
+    })
+
+    const apply = Effect.fn("OpencodePlugin.apply")(function* (next: typeof snapshot) {
+      // Coordinate workspace identity validation with Config.integration's reload lock so a completed load
+      // for a previous account or org can never commit stale policies or providers.
+      const outcome = yield* publish(next)
+      if (outcome === "stale") {
+        yield* scheduleWorkspaceRefresh()
+        return outcome
+      }
+      if (outcome === "retry") {
+        yield* scheduleIntegrationRetry()
+        return outcome
+      }
+      snapshot = next
+      yield* guard(next)
+      yield* Effect.all(
+        [ctx.provider.reload(), ctx.mcp.reload(), discovery.reload(), skills.reload()],
+        { concurrency: 4, discard: true },
+      )
+      // If the active connection or org changed while downstream reloads ran, immediately queue a fresh load
+      // so the newly active workspace's policies replace the superseded state.
+      if (!(yield* matchesActive(next))) {
+        yield* scheduleWorkspaceRefresh()
+      }
+      return outcome
+    })
+    const refresh = () => loading.withPermit(load().pipe(Effect.andThen(apply)))
+    // Annotated: `apply` re-registers the hooks that call `check`, which would otherwise make inference circular.
+    const check = (maxAge?: Duration.Input): Effect.Effect<void> =>
+      loading.withPermit(
+        Effect.gen(function* () {
+          const next = yield* load(maxAge)
+          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
+        }),
+      )
+    // Annotated for the same reason `check` is: `apply` re-registers the hooks that call this.
+    const refreshGoActive = (): Effect.Effect<void, unknown> =>
+      loading.withPermit(
+        Effect.gen(function* () {
+          const next = yield* load(Duration.seconds(30), true).pipe(Effect.timeout(Duration.seconds(8)))
+          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
+        }),
+      )
+    scheduleIntegrationRetry = () =>
+      FiberHandle.run(
+        integrationRetry,
+        Effect.gen(function* () {
+          while (true) {
+            const attempt = integrationRetryAttempt
+            integrationRetryAttempt += 1
+            const delay = Math.min(60_000, 1_000 * 2 ** Math.min(attempt, 6))
+            yield* Effect.sleep(Duration.millis(delay))
+            const done = yield* loading.withPermit(
+              Effect.gen(function* () {
+                const next = yield* load()
+                if (snapshot.auth === next.auth && Equal.equals(snapshot, next)) return true
+                return (yield* apply(next)) !== "retry"
+              }),
+            )
+            if (done) return
+          }
+        }),
+        { onlyIfMissing: true },
+      ).pipe(Effect.asVoid)
+
+    // Console inference rejects a missing SSO sign-in with a generic 401/403. Re-check the Console config, which
+    // reports the reason, and replace the response with instructions when the connection needs the user.
+    const explain = Effect.fnUntraced(function* (event: SessionHttpResponse) {
+      if (event.response.status === 429) {
+        const body = yield* Effect.tryPromise({
+          try: () => event.response.clone().text(),
+          catch: () => "",
+        }).pipe(
+          Effect.timeout(Duration.seconds(2)),
+          Effect.orElseSucceed(() => ""),
+        )
+        if (!body.includes("FreeLimitGoActiveError")) return
+        const now = yield* Clock.currentTimeMillis
+        if (goActiveCheck !== undefined && now - goActiveCheck < Duration.toMillis(Duration.seconds(30))) return
+        goActiveCheck = now
+        yield* refreshGoActive().pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("failed to refresh Console config after a Go-active refusal", { cause }),
+          ),
+        )
+        return
+      }
+      if (event.response.status !== 401 && event.response.status !== 403) return
+      yield* check(Duration.seconds(30))
+      const activeKey = IntegrationConnection.key(snapshot.connection) ?? ""
+      const status = reported && reported.key === activeKey ? reported.status : undefined
+      if (!status) return
+      void event.response.body?.cancel()
+      event.response = Response.json(
+        {
+          error: {
+            type: "authentication_error",
+            message: `${status.message}.`,
+          },
+        },
+        { status: event.response.status },
+      )
+    })
+    // Hooks are scoped per provider so requests to unrelated providers skip the HTTP hook path.
+    const guard = Effect.fn("OpencodePlugin.guard")(function* (next: typeof snapshot) {
+      yield* Effect.forEach(explainers, (registration) => registration.dispose, { discard: true })
+      explainers = yield* Effect.forEach(
+        next.connection ? new Set([Provider.ID.opencode, ...Object.keys(next.remote?.providers ?? {})]) : [],
+        (providerID) => ctx.session.hook("http.response", explain, { providerID }).pipe(Scope.provide(scope)),
+      )
+    })
+    yield* guard(snapshot)
+
+    // Periodic Console config polling is disabled by default in ocgnull so idle sessions remain quiet;
+    // set OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH=1 to opt into periodic polling while connected.
+    const polling = yield* FiberHandle.make<void, never>()
+    const nextPoll = Effect.gen(function* () {
+      const jitter = yield* Random.nextIntBetween(0, Duration.toMillis(pollJitter))
+      return Duration.millis(Duration.toMillis(pollInterval) + jitter)
+    })
+    const poll = Effect.fnUntraced(function* () {
+      if (!snapshot.connection || process.env.OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH !== "1")
+        return yield* FiberHandle.clear(polling)
+      yield* FiberHandle.run(
+        polling,
+        nextPoll.pipe(Effect.flatMap(Effect.sleep), Effect.andThen(check()), Effect.forever),
+        { onlyIfMissing: true },
+      )
+    })
+    scheduleWorkspaceRefresh = () =>
+      FiberHandle.run(orgRefresh, refresh().pipe(Effect.andThen(poll()))).pipe(Effect.asVoid)
+    if (initialOutcome === "retry") {
+      yield* scheduleIntegrationRetry()
+    } else if (initialOutcome === "stale") {
+      yield* scheduleWorkspaceRefresh()
+    }
+    yield* bus.subscribe(ConsoleEvent.SignedOut).pipe(
+      Stream.filter((event) => event.data.workspace === snapshot.workspace),
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          const workspace = event.data.workspace
+          const currentAuth = auth.get(workspace)
+          if (!currentAuth?.signedOut || snapshot.workspace !== workspace || snapshot.auth === currentAuth) return
+          yield* loading.withPermit(
+            Effect.gen(function* () {
+              const connection = yield* ctx.integration.connection.active("opencode")
+              const stored = yield* storedWorkspace(connection)
+              if (!stored || stored.workspace !== workspace || auth.get(workspace)?.signedOut !== true) return
+              yield* apply({
+                remote: undefined,
+                connection,
+                organization: undefined,
+                workspace,
+                auth: auth.get(workspace),
+                catalog: {},
+              })
+            }),
+          )
+        }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    yield* bus.subscribe(Credential.Event.Updated).pipe(
+      Stream.filter((event) => event.data.integrationID === "opencode"),
+      Stream.runForEach(() =>
+        Effect.gen(function* () {
+          const active = yield* ctx.integration.connection.active("opencode")
+          const current = yield* storedWorkspace(active)
+          // Reload only when the full workspace identity changed (e.g. OAuth refresh moved the credential
+          // to another org); same-org token rotations keep the current Console config.
+          if (current?.workspace !== snapshot.workspace) {
+            yield* scheduleWorkspaceRefresh()
+          }
+        }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
+    yield* ProviderRefresh.onSwitch("opencode-go", refresh().pipe(Effect.andThen(poll())))
+    // Reconcile once after subscriptions start in case another Location rotated org_id, switched credentials
+    // or recorded a sign-out between initial load()/publish() and subscribing (critical when polling is disabled).
+    const postSubscribe = yield* storedWorkspace(yield* ctx.integration.connection.active("opencode"))
+    const postAuth = postSubscribe ? auth.get(postSubscribe.workspace) : undefined
+    if (postSubscribe?.workspace !== snapshot.workspace || postAuth !== snapshot.auth) {
+      yield* scheduleWorkspaceRefresh()
+    }
+    yield* poll()
+  }),
 })
+
+function inferenceOrigin(server: string): string | undefined {
+  try {
+    const parsed = new URL(server)
+    if (parsed.username !== "" || parsed.password !== "") return undefined
+    if (parsed.protocol === "https:") return parsed.origin
+    if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) return parsed.origin
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function fetchLiveModels(
+  http: HttpClient.HttpClient,
+  origin: string,
+  providerID: "opencode" | "opencode-go",
+  value: Credential.Key | Credential.OAuth,
+): Effect.Effect<ModelsDev.Snapshot | undefined, unknown> {
+  const path = providerID === "opencode-go" ? "/inference/go/openai/v1/models" : "/inference/openai/v1/models"
+  const orgID = value.metadata?.orgID
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${value.type === "oauth" ? value.access : value.key}`,
+    ...(typeof orgID === "string" ? { "x-opencode-org-id": orgID } : {}),
+  }
+  return ConsoleAccess.request(http, {
+    url: `${origin}${path}`,
+    headers,
+  }).pipe(
+    Effect.flatMap((response) => {
+      if (response.status === 401 || response.status === 403 || response.status === 404) {
+        return Effect.succeed(undefined)
+      }
+      return HttpClientResponse.filterStatusOk(response).pipe(
+        Effect.flatMap(HttpClientResponse.schemaBodyJson(LiveModelsResponse)),
+        Effect.flatMap((body) => {
+          const models: Record<string, unknown> = {}
+          for (const item of body.data) {
+            if (typeof item.id === "string" && item.id.length > 0) models[item.id] = item
+          }
+          if (Object.keys(models).length === 0) return Effect.succeed(undefined)
+          return ModelsDev.decodeCatalogObject({
+            [providerID]: {
+              id: providerID,
+              name: providerID === "opencode-go" ? "OpenCode Go" : "OpenCode",
+              env: ["OPENCODE_API_KEY"],
+              models,
+            },
+          }).pipe(Effect.map((snapshots) => snapshots[0]))
+        }),
+      )
+    }),
+    Effect.scoped,
+    Effect.timeout(Duration.seconds(5)),
+  )
+}
+
+function fetchConfig(http: HttpClient.HttpClient, value: Credential.Key | Credential.OAuth) {
+  return ConsoleAccess.validatedServer(value).pipe(
+    Effect.flatMap((server) =>
+      ConsoleAccess.request(http, {
+        url: `${server}/api/v2/config`,
+        headers: ConsoleAccess.headers(value),
+      }).pipe(
+        Effect.flatMap((response) =>
+          Effect.gen(function* () {
+            if (response.status === 404) return undefined
+            if (response.status === 401) {
+              const body = yield* HttpClientResponse.schemaBodyJson(Unauthorized)(response).pipe(Effect.option)
+              if (Option.isSome(body)) return yield* new SignedOutError()
+            }
+            if (response.status === 403) {
+              const body = yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option)
+              if (Option.isSome(body))
+                return yield* new SsoRequiredError({
+                  organization: organizationName(value),
+                  url: yield* ssoUrl(server, body.value.connectionId),
+                })
+            }
+            const lists = response.headers[listsHeader] !== undefined
+            const body = yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap((ok) => ok.json))
+            return { ...(yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)), lists }
+          }),
+        ),
+        Effect.scoped,
+        Effect.timeout(Duration.seconds(5)),
+      ),
+    ),
+  )
+}
+
+// A 404 (none in the workspace) or a 403 other than SSO (the sign-in may not read them) is an empty list. Any other
+// error, including a malformed body, fails so the caller keeps the last list.
+function fetchList<A>(
+  http: HttpClient.HttpClient,
+  value: Credential.Key | Credential.OAuth,
+  path: string,
+  schema: Schema.Decoder<A>,
+) {
+  return ConsoleAccess.validatedServer(value).pipe(
+    Effect.flatMap((server) =>
+      ConsoleAccess.request(http, {
+        url: `${server}${path}`,
+        headers: ConsoleAccess.headers(value),
+      }).pipe(
+        Effect.flatMap((response) =>
+          Effect.gen(function* () {
+            if (response.status === 404) return undefined
+            if (
+              response.status === 403 &&
+              Option.isNone(yield* HttpClientResponse.schemaBodyJson(SsoRequired)(response).pipe(Effect.option))
+            )
+              return undefined
+            return yield* HttpClientResponse.schemaBodyJson(schema)(yield* HttpClientResponse.filterStatusOk(response))
+          }),
+        ),
+        Effect.scoped,
+        Effect.timeout(Duration.seconds(5)),
+      ),
+    ),
+  )
+}
+
+function ssoUrl(server: string, connectionID: string) {
+  return ConsoleAccess.normalizeServer(server).pipe(
+    Effect.map((base) => {
+      // Console only redirects to paths under its own base path after SSO.
+      const redirectTo = `${new URL(base).pathname.replace(/\/+$/, "")}/`
+      return `${base}/auth/sso/${encodeURIComponent(connectionID)}/start?redirectTo=${encodeURIComponent(redirectTo)}`
+    }),
+  )
+}
+
+function isSignedOutCause(cause: unknown): boolean {
+  return (
+    cause instanceof SignedOutError ||
+    (cause instanceof Integration.AuthorizationError && cause.cause instanceof SignedOutError)
+  )
+}
+
+function connectionStatus(cause: unknown): IntegrationConnection.Status | undefined {
+  if (cause instanceof SsoRequiredError)
+    return {
+      status: "needs_auth",
+      message: ssoMessage(cause.organization),
+      url: cause.url,
+    }
+  if (isSignedOutCause(cause)) return { status: "needs_auth", message: signedOutMessage }
+  return undefined
+}
+
+// API keys carry no account or org, so the sign-in itself identifies the workspace.
+function workspaceKey(
+  connection: NonNullable<Parameters<typeof IntegrationConnection.key>[0]>,
+  credential: Credential.Key | Credential.OAuth,
+) {
+  return JSON.stringify([
+    ConsoleAccess.server(credential),
+    IntegrationConnection.key(connection),
+    credential.metadata?.orgID,
+  ])
+}
+
+function organizationName(credential: Credential.Value) {
+  return typeof credential.metadata?.orgName === "string" ? credential.metadata.orgName : undefined
+}
+
+const MAX_REDIRECTS = 5
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+// Headers that name or authenticate the caller. They stay with the Console's origin when a redirect leaves it.
+const CREDENTIAL_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "x-org-id"])
+
+function follow(
+  http: HttpClient.HttpClient,
+  request: HttpClientRequest.HttpClientRequest,
+  redirects = 0,
+): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError | Error, Scope.Scope> {
+  return HttpClient.withScope(http)
+    .execute(request)
+    .pipe(
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+      Effect.flatMap((response) => {
+        const location = response.headers.location
+        if (!REDIRECT_STATUSES.has(response.status) || !location) return HttpClientResponse.filterStatusOk(response)
+        if (redirects >= MAX_REDIRECTS) return Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
+        return Effect.flatMap(redirectTarget(request, location), (target) =>
+          HttpClientResponse.stream(Effect.succeed(response)).pipe(
+            Stream.runDrain,
+            Effect.ignore,
+            Effect.andThen(follow(http, redirected(request, target, response.status), redirects + 1)),
+          ),
+        )
+      }),
+    )
+}
+
+function redirectTarget(request: HttpClientRequest.HttpClientRequest, location: string) {
+  return Effect.try({
+    try: () => {
+      const target = new URL(location, request.url)
+      if (target.protocol !== "http:" && target.protocol !== "https:")
+        throw new Error(`redirect to unsupported protocol ${target.protocol}`)
+      return target
+    },
+    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+  })
+}
+
+function redirected(request: HttpClientRequest.HttpClientRequest, target: URL, status: number) {
+  const get = status === 303 || ((status === 301 || status === 302) && request.method === "POST")
+  const headers =
+    target.origin === new URL(request.url).origin
+      ? request.headers
+      : Object.fromEntries(Object.entries(request.headers).filter(([name]) => !CREDENTIAL_HEADERS.has(name)))
+  return HttpClientRequest.make(get ? "GET" : (request.method as HttpMethod.HttpMethod))(target.href, {
+    headers,
+    body: get ? HttpBody.empty : request.body,
+  })
+}
+
+function downloadSkill(http: HttpClient.HttpClient, server: string, slug: string, headers: Record<string, string>) {
+  return Effect.gen(function* () {
+    if (!SkillDiscovery.isSafeSegment(slug)) return yield* Effect.fail(new Error(`unsafe skill slug: ${slug}`))
+    const bundle = yield* follow(
+      http,
+      HttpClientRequest.get(`${server}/api/v2/skills/${encodeURIComponent(slug)}`).pipe(
+        HttpClientRequest.acceptJson,
+        HttpClientRequest.setHeaders(headers),
+      ),
+    ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(SkillBundle)), Effect.scoped, Effect.timeout("30 seconds"))
+    if (bundle.slug !== slug) return yield* Effect.fail(new Error(`expected skill ${slug}, received ${bundle.slug}`))
+    const unsafe = bundle.files.find((file) => !SkillDiscovery.isSafeRelativePath(file.path))
+    if (unsafe) return yield* Effect.fail(new Error(`unsafe skill file path: ${unsafe.path}`))
+    const main = bundle.files.find((file) => file.path === "SKILL.md")
+    if (!main) return yield* Effect.fail(new Error(`skill ${slug} has no SKILL.md`))
+    const parsed = SkillFile.parse(`/${slug}`, `/${slug}/SKILL.md`, main.content)
+    if (parsed._tag !== "Parsed") return yield* Effect.fail(new Error(`skill ${slug} has an invalid SKILL.md`))
+    return {
+      skill: { ...parsed.skill, path: AbsolutePath.make(Skill.uri(slug, "SKILL.md")) },
+      files: Object.fromEntries(
+        bundle.files.filter((file) => file.path !== "SKILL.md").map((file) => [file.path, file.content]),
+      ),
+    } satisfies ConsoleSkill
+  })
+}
+
+function persistedRemotePath(workspace: string): string {
+  const cacheRoot = path.resolve(Global.Path.cache, "opencode-console")
+  const digest = Hash.sha256(workspace)
+  if (!/^[0-9a-f]{64}$/.test(digest)) {
+    throw new Error("Invalid workspace cache digest")
+  }
+  const file = path.resolve(cacheRoot, `${digest}.json`)
+  if (path.dirname(file) !== cacheRoot) {
+    throw new Error("Persisted cache path escapes cache directory")
+  }
+  return file
+}
+
+function persistRemote(workspace: string, remote: ConfigIntegration.Remote): void {
+  const file = persistedRemotePath(workspace)
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    const sanitized = ConfigIntegration.sanitizeRemote({
+      providers: remote.providers,
+      mcp: remote.mcp,
+      policies: remote.policies,
+      websearch: remote.websearch,
+    })
+    const encoded = Schema.encodeSync(ConfigIntegration.Remote)(sanitized)
+    fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
+    fs.renameSync(tmp, file)
+  } catch {
+    try {
+      fs.rmSync(tmp, { force: true })
+    } catch {
+      // ignore
+    }
+    // Best-effort cache persistence; never fail active session loads on read-only cache roots.
+  }
+}
+
+function persistedSignedOutPath(workspace: string): string {
+  const file = persistedRemotePath(workspace)
+  return file.slice(0, -".json".length) + ".signed-out"
+}
+
+function persistSignedOut(workspace: string): void {
+  try {
+    const file = persistedSignedOutPath(workspace)
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(file, JSON.stringify({ signedOut: true }), { encoding: "utf8", mode: 0o600 })
+  } catch {
+    // Best-effort durable revocation; in-process generation checks still block stale writes.
+  }
+}
+
+function clearPersistedSignedOut(workspace: string): void {
+  try {
+    fs.rmSync(persistedSignedOutPath(workspace), { force: true })
+  } catch {
+    // ignore
+  }
+}
+
+function isPersistedSignedOut(workspace: string): boolean {
+  try {
+    return fs.existsSync(persistedSignedOutPath(workspace))
+  } catch {
+    return false
+  }
+}
+
+function clearPersistedRemote(workspace: string): void {
+  try {
+    fs.rmSync(persistedRemotePath(workspace), { force: true })
+  } catch {
+    // ignore
+  }
+}
+
+function loadPersistedRemote(workspace: string): Effect.Effect<ConsoleConfig | undefined> {
+  if (isPersistedSignedOut(workspace)) return Effect.succeed(undefined)
+  return Effect.try({
+    try: () => JSON.parse(fs.readFileSync(persistedRemotePath(workspace), "utf8")),
+    catch: () => undefined,
+  }).pipe(
+    Effect.flatMap((raw) =>
+      raw === undefined
+        ? Effect.succeed(undefined)
+        : Schema.decodeUnknownEffect(ConfigIntegration.Remote)(raw).pipe(
+            Effect.map((remote): ConsoleConfig => ({ ...remote, lists: false, instructions: [], skills: [] })),
+            Effect.orElseSucceed(() => undefined),
+          ),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  )
+}
+
+function poll(
+  http: HttpClient.HttpClient,
+  server: string,
+  deviceCode: string,
+  activeClientID: string,
+  interval: Duration.Duration,
+  expiresAt: number,
+) {
+  const loop = (wait: Duration.Duration): Effect.Effect<Credential.OAuth, unknown> =>
+    Effect.gen(function* () {
+      const beforeSleep = yield* Clock.currentTimeMillis
+      if (beforeSleep >= expiresAt) {
+        return yield* Effect.fail(new Error("Device authorization expired"))
+      }
+      const waitMs = Math.min(Duration.toMillis(wait), Math.max(0, expiresAt - beforeSleep))
+      yield* Effect.sleep(Duration.millis(waitMs))
+      const afterSleep = yield* Clock.currentTimeMillis
+      if (afterSleep >= expiresAt) {
+        return yield* Effect.fail(new Error("Device authorization expired"))
+      }
+      const remainingMs = Math.max(1, expiresAt - afterSleep)
+      const result = yield* post(
+        http,
+        `${server}/auth/device/token`,
+        {
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          device_code: deviceCode,
+          client_id: activeClientID,
+        },
+        DeviceToken,
+        false,
+      ).pipe(
+        Effect.timeout(Duration.millis(remainingMs)),
+        Effect.mapError((cause) =>
+          Cause.isTimeoutError(cause) ? new Error("Device authorization expired") : cause,
+        ),
+      )
+      if ("access_token" in result) return yield* credential(http, server, result)
+      if (result.error === "authorization_pending") return yield* loop(wait)
+      if (result.error === "slow_down") {
+        return yield* loop(Duration.sum(wait, Duration.seconds(5)))
+      }
+      return yield* Effect.fail(new Error(`Device authorization failed: ${result.error}`))
+    })
+  return loop(interval)
+}
+
+function credential(http: HttpClient.HttpClient, server: string, token: typeof Token.Type) {
+  return Effect.gen(function* () {
+    const [user, orgs] = yield* Effect.all(
+      [
+        get(http, `${server}/api/user`, token.access_token, User),
+        get(http, `${server}/api/orgs`, token.access_token, Schema.Array(Org)),
+      ],
+      { concurrency: 2 },
+    )
+    const org =
+      token.org_id == null
+        ? orgs.toSorted((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))[0]
+        : orgs.find((org) => org.id === token.org_id)
+    if (token.org_id != null && !org) {
+      return yield* Effect.fail(new Error(`OpenCode organization not found: ${token.org_id}`))
+    }
+    return Credential.OAuth.make({
+      type: "oauth" as const,
+      methodID,
+      access: token.access_token,
+      refresh: token.refresh_token,
+      expires: Date.now() + token.expires_in * 1000,
+      metadata: {
+        server,
+        accountID: user.id,
+        email: user.email,
+        orgID: org?.id,
+        orgName: org?.name,
+      },
+    })
+  })
+}
+
+function get<S extends Schema.Top>(http: HttpClient.HttpClient, url: string, token: string, schema: S) {
+  return HttpClient.filterStatusOk(http)
+    .execute(HttpClientRequest.get(url).pipe(HttpClientRequest.acceptJson, HttpClientRequest.bearerToken(token)))
+    .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)))
+}
+
+function post<S extends Schema.Top>(
+  http: HttpClient.HttpClient,
+  url: string,
+  body: Record<string, string | boolean>,
+  schema: S,
+  statusOk = true,
+) {
+  return send(http, url, body).pipe(
+    Effect.flatMap((response) => (statusOk ? HttpClientResponse.filterStatusOk(response) : Effect.succeed(response))),
+    Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
+  )
+}
+
+function send(http: HttpClient.HttpClient, url: string, body: Record<string, string | boolean>) {
+  return HttpClientRequest.post(url).pipe(
+    HttpClientRequest.acceptJson,
+    HttpClientRequest.schemaBodyJson(Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean])))(body),
+    Effect.flatMap((request) => http.execute(request)),
+  )
+}

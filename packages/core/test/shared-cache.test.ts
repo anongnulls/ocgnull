@@ -179,4 +179,47 @@ describe("SharedCache", () => {
       expect(loads.slow).toBe(1)
     }),
   )
+
+  it.effect("expire preserves fallback without marking pre-expiration in-flight loads fresh, and evict removes one key", () =>
+    Effect.gen(function* () {
+      const cache = yield* SharedCache.Service
+      const gate = yield* Deferred.make<void>()
+      let calls = 0
+
+      const slow = yield* cache
+        .get({
+          key: "k",
+          load: Effect.gen(function* () {
+            calls += 1
+            if (calls === 1) yield* Deferred.await(gate)
+            return `v${calls}`
+          }),
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.yieldNow
+      yield* Effect.yieldNow
+
+      // Expiring while the first load is still in flight keeps it joinable as fallback,
+      // but prevents its completion from marking the entry fresh for subsequent callers.
+      yield* cache.expire
+      yield* Deferred.succeed(gate, undefined)
+      expect(yield* Fiber.join(slow)).toBe("v1")
+      expect(yield* cache.peek<string>("k")).toBe("v1")
+
+      // Next get() must re-fetch v2 rather than treating v1 as fresh.
+      expect(yield* cache.get({ key: "k", load: Effect.sync(() => `v${++calls}`) })).toBe("v2")
+      expect(calls).toBe(2)
+
+      // Expiring again keeps v2 as fallback when the next fetch fails.
+      yield* cache.expire
+      expect(yield* cache.get({ key: "k", load: Effect.fail("offline") })).toBe("v2")
+      expect(yield* cache.peek<string>("k")).toBe("v2")
+
+      // Evicting removes only that key without affecting unrelated keys.
+      expect(yield* cache.get({ key: "other", load: Effect.succeed("keep") })).toBe("keep")
+      yield* cache.evict("k")
+      expect(yield* cache.peek<string>("k")).toBeUndefined()
+      expect(yield* cache.peek<string>("other")).toBe("keep")
+    }),
+  )
 })

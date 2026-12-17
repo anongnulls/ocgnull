@@ -82,5 +82,7 @@ export function planName(product: string | undefined) {
 
 /** The workspace's Go page in OpenCode Console, or Console's own Go page when the refusal names no workspace. */
 export function goPage(workspace: string | undefined) {
-  return ""
+  return workspace
+    ? `https://opencode.ai/console/${encodeURIComponent(workspace)}/go`
+    : "https://opencode.ai/console/go"
 }

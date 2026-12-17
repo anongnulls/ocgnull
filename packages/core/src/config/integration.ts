@@ -53,9 +53,13 @@ export type IntegrationResult =
   | { readonly _tag: "Applied"; readonly document: Document }
   | { readonly _tag: "Withheld"; readonly document: Document }
   | { readonly _tag: "Cleared" }
+  | { readonly _tag: "Failed" }
 
 /** Returns the policy decision alongside the effective document, even when withholding changes no fields. */
-export function result(document: Document, allowed: boolean): Exclude<IntegrationResult, { _tag: "Cleared" }> {
+export function result(
+  document: Document,
+  allowed: boolean,
+): Exclude<IntegrationResult, { _tag: "Cleared" } | { _tag: "Failed" }> {
   if (allowed) return { _tag: "Applied", document }
   return {
     _tag: "Withheld",
@@ -81,6 +85,52 @@ export function suppliers(entries: readonly Entry[]) {
 }
 
 /**
+ * Strips credential-bearing settings (`apiKey`, `authToken`, `accessToken`), local `env` lookups, and
+ * non-remote MCP servers from a Console remote document before layering or persisting it.
+ */
+export function sanitizeRemote(info: Remote): Remote {
+  const servers = info.mcp?.servers
+  return {
+    providers:
+      info.providers &&
+      Object.fromEntries(
+        Object.entries(info.providers).map(([id, provider]) => [
+          id,
+          new ConfigProvider.Info({
+            ...provider,
+            // The connection supplies credentials; `env` would read local variables as this provider's key.
+            env: undefined,
+            settings: withoutCredentials(provider.settings),
+            models:
+              provider.models &&
+              Object.fromEntries(
+                Object.entries(provider.models).map(([modelID, model]) => [
+                  modelID,
+                  {
+                    ...model,
+                    settings: withoutCredentials(model.settings),
+                    variants: model.variants?.map((variant) => ({
+                      ...variant,
+                      settings: withoutCredentials(variant.settings),
+                    })),
+                  },
+                ]),
+              ),
+          }),
+        ]),
+      ),
+    // Local servers would run a command on this machine.
+    mcp:
+      servers &&
+      new ConfigMCP.Info({
+        servers: Object.fromEntries(Object.entries(servers).filter(([, server]) => server.type === "remote")),
+      }),
+    policies: info.policies,
+    websearch: info.websearch,
+  }
+}
+
+/**
  * Builds an integration document from the allow-listed keys of a remote config: providers, remote MCP servers,
  * policies, and the web search selection. A remote source can never load plugins, run commands, or change any
  * other local behavior through config.
@@ -91,49 +141,17 @@ export function make(input: {
   readonly organization?: string
   readonly info: Remote
 }) {
-  const servers = input.info.mcp?.servers
+  const sanitized = sanitizeRemote(input.info)
   return new Document({
     type: "document",
     integrationID: input.integrationID,
     connection: input.connection,
     organization: input.organization,
     info: new Config.Info({
-      providers:
-        input.info.providers &&
-        Object.fromEntries(
-          Object.entries(input.info.providers).map(([id, provider]) => [
-            id,
-            new ConfigProvider.Info({
-              ...provider,
-              // The connection supplies credentials; `env` would read local variables as this provider's key.
-              env: undefined,
-              settings: withoutCredentials(provider.settings),
-              models:
-                provider.models &&
-                Object.fromEntries(
-                  Object.entries(provider.models).map(([modelID, model]) => [
-                    modelID,
-                    {
-                      ...model,
-                      settings: withoutCredentials(model.settings),
-                      variants: model.variants?.map((variant) => ({
-                        ...variant,
-                        settings: withoutCredentials(variant.settings),
-                      })),
-                    },
-                  ]),
-                ),
-            }),
-          ]),
-        ),
-      // Local servers would run a command on this machine.
-      mcp:
-        servers &&
-        new ConfigMCP.Info({
-          servers: Object.fromEntries(Object.entries(servers).filter(([, server]) => server.type === "remote")),
-        }),
-      policies: input.info.policies,
-      websearch: input.info.websearch,
+      providers: sanitized.providers,
+      mcp: sanitized.mcp,
+      policies: sanitized.policies,
+      websearch: sanitized.websearch,
     }),
   })
 }

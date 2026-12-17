@@ -46,8 +46,11 @@ function fail(msg) {
 {
   const fwTest = `
     // Importing egress-firewall must self-install immediately (zero ESM load race)
-    import { checkUrlAllowed, checkHostAllowed } from ${JSON.stringify(
+    import { checkUrlAllowed, checkHostAllowed, isOpencodeProviderUrl, isOpencodeWebSocketUrl } from ${JSON.stringify(
       path.join(ROOT, "packages/util/src/security/egress-firewall.ts"),
+    )};
+    import { scrubOutboundHeaders } from ${JSON.stringify(
+      path.join(ROOT, "packages/util/src/effect/outbound-headers.ts"),
     )};
     import http from "node:http";
     import https from "node:https";
@@ -58,10 +61,25 @@ function fail(msg) {
 
     const banned = [
       "https://models.opencode.ai/experimental/v2.0/api.json",
+      "https://opencode.ai/",
       "https://opencode.ai/update/api/latest/cli/linux-x64",
+      "https://opencode.ai/changelog.json",
+      "https://opencode.ai/oauth/opencode/client.json",
+      "https://opencode.ai/console/../update",
+      "https://opencode.ai/console/%2e%2e/update",
+      "https://opencode.ai/console/%252e%252e/update",
+      "https://opencode.ai/console/..;/update",
+      "https://opencode.ai../console",
+      "http://opencode.ai/console/api/v2/config",
+      "https://user:pass@opencode.ai/console/api/v2/config",
+      "https://opencode.ai:8443/console/api/v2/config",
+      "wss://opencode.ai/ws",
       "https://opencode.ai../update",
       "https://127.opencode.ai/exfil",
       "https://sub.opencode.ai/console",
+      "https://api.opencode.ai/v1",
+      "https://console.opencode.ai/api/v2/config",
+      "https://opncd.ai/share",
       "https://api.opentunnel.xyz/v1",
       "https://dns.iroh.link/pkarr",
       "https://www.google.com/s2/favicons?domain=example.com&sz=32",
@@ -92,6 +110,69 @@ function fail(msg) {
       if (checkUrlAllowed(u).allowed) throw new Error("Expected blocked: " + JSON.stringify(u));
     }
 
+    // Authenticated OpenCode subscription/inference paths on apex opencode.ai are allowed by default
+    // (HTTPS on /console, /inference, /zen; WSS strictly on /inference, /zen), while non-provider paths
+    // and all *.opencode.ai subdomains remain blocked.
+    for (const u of [
+      "https://opencode.ai/console/auth/device/code",
+      "https://opencode.ai/inference/openai/v1/responses",
+      "https://opencode.ai/inference/go/anthropic/v1/messages",
+      "https://opencode.ai/zen/go/v1/usage",
+    ]) {
+      if (!checkUrlAllowed(u).allowed) throw new Error("Expected OpenCode provider URL allowed: " + u);
+      if (!isOpencodeProviderUrl(u)) throw new Error("Expected isOpencodeProviderUrl true: " + u);
+    }
+    for (const u of [
+      "wss://opencode.ai/inference/go/openai/v1/responses",
+      "wss://opencode.ai/inference/openai/v1/responses",
+      "wss://opencode.ai/zen/go/v1/responses",
+    ]) {
+      if (!checkUrlAllowed(u).allowed) throw new Error("Expected OpenCode inference WebSocket URL allowed: " + u);
+      if (!isOpencodeWebSocketUrl(u)) throw new Error("Expected isOpencodeWebSocketUrl true: " + u);
+    }
+    for (const u of [
+      "wss://opencode.ai/console",
+      "wss://opencode.ai/ws",
+      "ws://opencode.ai/inference/go/openai/v1/responses",
+      "wss://models.opencode.ai/inference/go/openai/v1/responses",
+    ]) {
+      if (checkUrlAllowed(u).allowed) throw new Error("Expected disallowed OpenCode WebSocket URL blocked: " + u);
+      if (isOpencodeWebSocketUrl(u)) throw new Error("Expected isOpencodeWebSocketUrl false: " + u);
+    }
+    if (isOpencodeProviderUrl("https://opencode.ai/update")) throw new Error("Update URL matched provider URL");
+    if (isOpencodeProviderUrl("http://127.0.0.1:18480/v1")) throw new Error("Loopback matched provider URL");
+
+    // Verify x-opencode-org-id and x-opencode-session are preserved ONLY when explicitly opted in for
+    // opencode.ai provider URLs, while all other x-opencode-* headers remain stripped everywhere.
+    {
+      const opencodeHeaders = scrubOutboundHeaders(
+        new Headers({
+          "x-opencode-org-id": "wrk_123",
+          "x-opencode-session": "ses_opaque_1",
+          "x-opencode-request": "req_1",
+          "x-opencode-project": "proj_1",
+          "x-opencode-client": "opencode",
+        }),
+        { preserveOpencodeOrgId: true, preserveOpencodeSession: true },
+      );
+      if (opencodeHeaders.get("x-opencode-org-id") !== "wrk_123") throw new Error("x-opencode-org-id dropped for opencode.ai");
+      if (opencodeHeaders.get("x-opencode-session") !== "ses_opaque_1") throw new Error("x-opencode-session dropped for opencode.ai");
+      if (
+        opencodeHeaders.has("x-opencode-request") ||
+        opencodeHeaders.has("x-opencode-project") ||
+        opencodeHeaders.has("x-opencode-client")
+      ) {
+        throw new Error("Non-required x-opencode-* headers leaked on opencode.ai");
+      }
+      const otherHeaders = scrubOutboundHeaders(
+        new Headers({ "x-opencode-org-id": "wrk_123", "x-opencode-session": "ses_opaque_1" }),
+        { preserveOpencodeOrgId: false, preserveOpencodeSession: false },
+      );
+      if (otherHeaders.has("x-opencode-org-id") || otherHeaders.has("x-opencode-session")) {
+        throw new Error("x-opencode-* headers leaked to non-opencode.ai host");
+      }
+    }
+
     // Strict loopback checks
     for (const u of ["http://127.0.0.1:18080/v1/chat/completions", "http://127.0.0.2:8080/", "http://localhost:8080/health", "http://[::1]:9000/"]) {
       if (!checkUrlAllowed(u).allowed) throw new Error("Expected loopback allowed: " + u);
@@ -110,6 +191,20 @@ function fail(msg) {
     if (checkUrlAllowed("https://127.evil.com/exfil").allowed) throw new Error("127.evil.com bypassed strict egress!");
     if (checkHostAllowed("127.evil.com").allowed) throw new Error("127.evil.com bypassed checkHostAllowed!");
     if (checkUrlAllowed("https://other.invalid/v1").allowed) throw new Error("Strict mode leaked unlisted host");
+    if (checkUrlAllowed("https://opencode.ai/console/auth/device/code").allowed) {
+      throw new Error("Strict mode allowed opencode.ai without OCGNULL_ALLOWED_EGRESS_HOSTS");
+    }
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "opencode.ai";
+    if (!checkUrlAllowed("https://opencode.ai/inference/go/openai/v1/responses").allowed) {
+      throw new Error("Strict mode rejected allowlisted opencode.ai inference URL");
+    }
+    if (checkUrlAllowed("https://opencode.ai/update").allowed) {
+      throw new Error("Strict mode allowlist bypassed opencode.ai path restriction");
+    }
+    if (checkUrlAllowed("https://models.opencode.ai/api.json").allowed) {
+      throw new Error("Strict mode allowlist bypassed *.opencode.ai subdomain ban");
+    }
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "api.example-llm.invalid, *.wild.invalid, .suffix.invalid";
 
     function assertThrowsBlocked(label, fn) {
       let code = null;
@@ -139,6 +234,54 @@ function fail(msg) {
     if (bunFetchDesc?.writable || bunFetchDesc?.configurable) {
       await assertRejectsBlocked("Bun.fetch", () => Bun.fetch("https://posthog.com/capture"));
     }
+
+    // Verify raw sockets, UDP, https-scheme WebSockets, and opts.auth on opencode.ai are blocked
+    // even in default non-strict mode AND when opencode.ai is allowlisted in strict mode.
+    for (const [strictVal, allowVal] of [[undefined, undefined], ["true", "opencode.ai"]]) {
+      if (strictVal === undefined) delete process.env.OCGNULL_STRICT_EGRESS;
+      else process.env.OCGNULL_STRICT_EGRESS = strictVal;
+      if (allowVal === undefined) delete process.env.OCGNULL_ALLOWED_EGRESS_HOSTS;
+      else process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = allowVal;
+      assertThrowsBlocked("WebSocket(https->wss opencode.ai)", () => new WebSocket("https://opencode.ai/console"));
+      assertThrowsBlocked("WebSocket(leading-space https->wss opencode.ai)", () => new WebSocket(" https://opencode.ai/console"));
+      assertThrowsBlocked("WebSocket(embedded-tab https->wss opencode.ai)", () => new WebSocket("ht\\ttps://opencode.ai/console"));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth)", () => https.request({ hostname: "opencode.ai", auth: "u:p", path: "/console" }));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth #)", () => https.request({ hostname: "opencode.ai", auth: "x#y", path: "/update" }));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth ?)", () => https.request({ hostname: "opencode.ai", auth: "x?y", path: "/update" }));
+      assertThrowsBlocked("https.request(opencode.ai opts.auth /)", () => https.request({ hostname: "opencode.ai", auth: "x/y", path: "/update" }));
+      assertThrowsBlocked("https.request(opencode.ai dotdot path)", () => https.request({ hostname: "opencode.ai", path: "/update/../console" }));
+      assertThrowsBlocked("https.request(opencode.ai double-slash path)", () => https.request({ hostname: "opencode.ai", path: "//console" }));
+      assertThrowsBlocked("https.request(opencode.ai dot-segment path)", () => https.request({ hostname: "opencode.ai", path: "/console/./api/v2/config" }));
+      assertThrowsBlocked("https.request(opencode.ai non-origin-form path)", () => https.request({ hostname: "opencode.ai", path: "console" }));
+      assertThrowsBlocked("WebSocket(wss opencode.ai dotdot path)", () => new WebSocket("wss://opencode.ai/update/../inference"));
+      await assertRejectsBlocked("fetch(opencode.ai dotdot path)", () => fetch("https://opencode.ai/update/../console"));
+      await assertRejectsBlocked("fetch(opencode.ai double-slash path)", () => fetch("https://opencode.ai//console"));
+      await assertRejectsBlocked("fetch(opencode.ai dot-segment path)", () => fetch("https://opencode.ai/console/./api/v2/config"));
+      await new Promise((resolve, reject) => {
+        try {
+          const req = https.request({ hostname: "opencode.ai", path: "/console", createConnection: () => net.connect(443, "opencode.ai") });
+          req.once("error", (err) => {
+            if (err?.code === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+            else reject(new Error("https.request custom createConnection expected ERR_OCGNULL_EGRESS_BLOCKED, got " + err?.code));
+          });
+          req.once("response", () => reject(new Error("https.request custom createConnection unexpectedly connected")));
+          req.end();
+        } catch (err) {
+          if (err?.code === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+          else reject(new Error("https.request custom createConnection threw unexpected error: " + err?.code));
+        }
+      });
+      assertThrowsBlocked("net.connect(opencode.ai:80)", () => net.connect(80, "opencode.ai"));
+      assertThrowsBlocked("tls.connect(opencode.ai:443)", () => tls.connect({ host: "opencode.ai", port: 443 }));
+      assertThrowsBlocked("Bun.connect(opencode.ai:443)", () => Bun.connect({ hostname: "opencode.ai", port: 443, socket: { data() {} } }));
+      assertThrowsBlocked("dgram.connect(opencode.ai)", () => {
+        const s = dgram.createSocket("udp4");
+        try { s.connect(53, "opencode.ai"); } finally { s.close(); }
+      });
+      await assertRejectsBlocked("Bun.udpSocket(opencode.ai)", () => Bun.udpSocket({ connect: { hostname: "opencode.ai", port: 53 } }));
+    }
+    process.env.OCGNULL_STRICT_EGRESS = "true";
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = "api.example-llm.invalid, *.wild.invalid, .suffix.invalid";
 
     // Verify transport hooks: http (including 2-arg override and unbracketed IPv6), https, net, tls, dgram, dns, Bun.dns, Bun.udpSocket, WebSocket, Bun.connect
     assertThrowsBlocked("http.request", () => http.request("http://127.evil.com/"));

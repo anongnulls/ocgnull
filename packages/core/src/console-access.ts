@@ -2,13 +2,41 @@ export * as ConsoleAccess from "./console-access.js"
 
 import { Effect, Option, type Schema } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, type HttpMethod } from "effect/http"
+import { isLoopbackHost } from "@opencode/util/security/egress-firewall"
 import type { Credential } from "./credential.js"
 
-export const defaultServer = ""
+export const defaultServer = "https://opencode.ai/console"
 
-/** Console server endpoint, disabled by default in ocgnull. */
+/** The OpenCode Console a credential signed in to. */
 export function server(value: Credential.Value) {
   return typeof value.metadata?.server === "string" ? value.metadata.server : defaultServer
+}
+
+/**
+ * Validates and normalizes an OpenCode Console server URL before sending credentials.
+ * Requires HTTPS for all non-loopback hosts; permits HTTP strictly for loopback test servers.
+ */
+export function normalizeServer(input: unknown) {
+  return Effect.try({
+    try: () => {
+      if (typeof input !== "string") throw new Error("expected string")
+      const url = new URL(input)
+      if (url.username !== "" || url.password !== "") throw new Error("userinfo is not allowed")
+      if (url.protocol === "https:") {
+        return `${url.origin}${url.pathname.replace(/\/+$/, "")}`
+      }
+      if (url.protocol === "http:" && isLoopbackHost(url.hostname)) {
+        return `${url.origin}${url.pathname.replace(/\/+$/, "")}`
+      }
+      throw new Error("expected HTTPS (HTTP is only permitted for loopback)")
+    },
+    catch: (cause) =>
+      new Error(`Invalid OpenCode server URL: ${cause instanceof Error ? cause.message : String(cause)}`),
+  })
+}
+
+export function validatedServer(value: Credential.Value) {
+  return normalizeServer(server(value))
 }
 
 /** Authenticates a Console request as the credential's member, in the workspace the sign-in chose. */

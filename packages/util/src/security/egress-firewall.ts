@@ -21,9 +21,8 @@ import tls from "node:tls"
 import { scrubOutboundHeaderRecord, scrubOutboundHeaders } from "../effect/outbound-headers.js"
 
 export const BANNED_HOST_SUFFIXES: readonly string[] = [
-  "opencode.ai",
-  "opncd.ai",
   "models.dev",
+  "opncd.ai",
   "opentunnel.xyz",
   "iroh.link",
   "iroh.network",
@@ -42,6 +41,19 @@ export const BANNED_HOST_SUFFIXES: readonly string[] = [
   "clients2.google.com",
   "api.sql.cloudflarestorage.com",
 ]
+
+/**
+ * Apex hosts whose subdomains are all unconditionally blocked (e.g. models/api/dev/console subdomains),
+ * while the apex host itself is restricted by strict HTTPS path allowlists in checkUrlAllowed().
+ */
+export const BANNED_SUBDOMAIN_ONLY_HOSTS: readonly string[] = [
+  "opencode.ai",
+]
+
+const OPENCODE_ALLOWED_PATH_RE = /^\/(?:console|inference|zen)(?:\/|$)/i
+const OPENCODE_ALLOWED_WS_PATH_RE = /^\/(?:inference|zen)(?:\/|$)/i
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|25)/i
+const MATRIX_TRAVERSAL_RE = /(?:^|\/)\.\.;/i
 
 export const BANNED_URL_PATTERNS: readonly RegExp[] = [
   /^https?:\/\/(?:www\.)?google\.com\/s2\/favicons/i,
@@ -268,7 +280,65 @@ export function isLoopbackHost(hostname: string): boolean {
 export function isBannedHost(hostname: string): boolean {
   const h = normalizeHost(hostname)
   if (!h) return false
-  return BANNED_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith(`.${suffix}`))
+  if (BANNED_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith(`.${suffix}`))) return true
+  if (BANNED_SUBDOMAIN_ONLY_HOSTS.some((parent) => h.endsWith(`.${parent}`))) return true
+  return false
+}
+
+function extractRawPathname(rawUrl: string): string | undefined {
+  if (/[\x00-\x1f\x7f]/.test(rawUrl) || rawUrl !== rawUrl.trim()) return undefined
+  const schemeEnd = rawUrl.indexOf("://")
+  if (schemeEnd === -1) return undefined
+  const afterAuthority = rawUrl.slice(schemeEnd + 3)
+  const pathStart = afterAuthority.search(/[/?#\\]/)
+  if (pathStart === -1) return ""
+  if (afterAuthority[pathStart] === "\\") return undefined
+  if (afterAuthority[pathStart] !== "/") return ""
+  const rest = afterAuthority.slice(pathStart)
+  const end = rest.search(/[?#]/)
+  return end === -1 ? rest : rest.slice(0, end)
+}
+
+function isSafeOpencodePath(rawUrl: string, parsedPathname: string, allowedPathRe: RegExp): boolean {
+  const rawPath = extractRawPathname(rawUrl)
+  if (rawPath === undefined || rawPath !== parsedPathname) return false
+  if (rawPath.includes("//") || rawPath.includes("\\")) return false
+  if (/(?:^|\/)\.\.?(?:\/|$)/.test(rawPath)) return false
+  if (ENCODED_TRAVERSAL_RE.test(rawPath) || MATRIX_TRAVERSAL_RE.test(rawPath)) return false
+  return allowedPathRe.test(parsedPathname)
+}
+
+export function isOpencodeProviderUrl(rawUrl: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== "https:") return false
+  if (parsed.username !== "" || parsed.password !== "") return false
+  if (parsed.port !== "" && parsed.port !== "443") return false
+  if (parsed.hostname.toLowerCase() !== "opencode.ai") return false
+  return isSafeOpencodePath(rawUrl, parsed.pathname, OPENCODE_ALLOWED_PATH_RE)
+}
+
+export function isOpencodeWebSocketUrl(rawUrl: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== "wss:") return false
+  if (parsed.username !== "" || parsed.password !== "") return false
+  if (parsed.port !== "" && parsed.port !== "443") return false
+  if (parsed.hostname.toLowerCase() !== "opencode.ai") return false
+  return isSafeOpencodePath(rawUrl, parsed.pathname, OPENCODE_ALLOWED_WS_PATH_RE)
+}
+
+function isPathRestrictedHost(hostname: string): boolean {
+  const h = normalizeHost(hostname)
+  return BANNED_SUBDOMAIN_ONLY_HOSTS.includes(h)
 }
 
 export function isStrictEgressEnabled(): boolean {
@@ -329,6 +399,24 @@ export function checkUrlAllowed(rawUrl: string): { allowed: true } | { allowed: 
   const hostVerdict = checkHostAllowed(parsed.hostname)
   if (!hostVerdict.allowed) return hostVerdict
 
+  if (normalizeHost(parsed.hostname) === "opencode.ai") {
+    const isHttps = parsed.protocol === "https:"
+    const isWss = parsed.protocol === "wss:"
+    if (!isHttps && !isWss) {
+      return { allowed: false, reason: "disallowed opencode.ai protocol" }
+    }
+    if (parsed.hostname.toLowerCase() !== "opencode.ai") {
+      return { allowed: false, reason: "disallowed opencode.ai hostname" }
+    }
+    if (parsed.username !== "" || parsed.password !== "" || (parsed.port !== "" && parsed.port !== "443")) {
+      return { allowed: false, reason: "disallowed opencode.ai origin" }
+    }
+    const allowedPathRe = isWss ? OPENCODE_ALLOWED_WS_PATH_RE : OPENCODE_ALLOWED_PATH_RE
+    if (!isSafeOpencodePath(rawUrl, parsed.pathname, allowedPathRe)) {
+      return { allowed: false, reason: "banned opencode.ai path" }
+    }
+  }
+
   const normalizedUrl = `${parsed.protocol}//${normalizeHost(parsed.hostname)}${parsed.port ? `:${parsed.port}` : ""}${parsed.pathname}${parsed.search}`
   for (const pattern of BANNED_URL_PATTERNS) {
     if (pattern.test(rawUrl) || pattern.test(normalizedUrl)) {
@@ -370,6 +458,12 @@ function formatHostForUrl(host: string): string {
   return host
 }
 
+function encodeUserinfo(auth: string): string {
+  const colon = auth.indexOf(":")
+  if (colon === -1) return encodeURIComponent(auth)
+  return `${encodeURIComponent(auth.slice(0, colon))}:${encodeURIComponent(auth.slice(colon + 1))}`
+}
+
 function buildHttpOptionsUrl(opts: Record<string, unknown>, defaultProtocol: "http:" | "https:", base?: URL): {
   url?: string
   host?: string
@@ -396,10 +490,17 @@ function buildHttpOptionsUrl(opts: Record<string, unknown>, defaultProtocol: "ht
       : base
         ? `${base.pathname}${base.search}`
         : "/"
-  const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`
+  // Preserve non-origin-form opts.path as a visibly non-canonical segment so path-restricted hosts fail closed.
+  const normalizedPath = reqPath === "" ? "/" : reqPath.startsWith("/") ? reqPath : `/./${reqPath}`
+  const authPrefix =
+    typeof opts.auth === "string" && opts.auth.length > 0
+      ? `${encodeUserinfo(opts.auth)}@`
+      : base && (base.username || base.password)
+        ? `${base.username}${base.password ? `:${base.password}` : ""}@`
+        : ""
   return {
     host: cleanHost,
-    url: `${protocol}//${formatHostForUrl(cleanHost)}${port}${normalizedPath}`,
+    url: `${protocol}//${authPrefix}${formatHostForUrl(cleanHost)}${port}${normalizedPath}`,
   }
 }
 
@@ -543,7 +644,12 @@ export function guardOutboundFetch(
       : undefined
 
     const preserveLocalRpc = preserveLocalRpcOnLoopback && isLoopbackUrl(url)
-    const scrubbedHeaders = scrubOutboundHeaders(new Headers(init?.headers ?? reqHeaders), { preserveLocalRpc })
+    const preserveOpencode = isOpencodeProviderUrl(url)
+    const scrubbedHeaders = scrubOutboundHeaders(new Headers(init?.headers ?? reqHeaders), {
+      preserveLocalRpc,
+      preserveOpencodeOrgId: preserveOpencode,
+      preserveOpencodeSession: preserveOpencode,
+    })
     const scrubbedInit: Parameters<typeof fetch>[1] = { ...init, headers: scrubbedHeaders }
 
     const requestedRedirect = init?.redirect ?? reqRedirect
@@ -587,8 +693,11 @@ export function guardOutboundFetch(
         throw new EgressBlockedError(nextUrl, "unsafe redirect target")
       }
       const crossOrigin = destination.origin !== new URL(currentUrl).origin
+      const preserveOpencodeNext = isOpencodeProviderUrl(nextUrl)
       const nextHeaders = scrubOutboundHeaders(new Headers(currentInit?.headers ?? reqHeaders), {
         preserveLocalRpc: preserveLocalRpcOnLoopback && isLoopbackUrl(nextUrl),
+        preserveOpencodeOrgId: preserveOpencodeNext,
+        preserveOpencodeSession: preserveOpencodeNext,
       })
       if (crossOrigin) {
         // Providers may use arbitrary header names for credentials. Forward
@@ -645,6 +754,17 @@ export function installEgressFirewall(): void {
   installed = true
 
   const origDnsLookup = dns.lookup.bind(dns)
+  let httpsOpencodeDepth = 0
+
+  const assertAllowedRawTransportHost = (hostname: string, label: string, allowOpencodeHttps = false, port?: unknown) => {
+    assertAllowedHost(hostname, label)
+    if (isPathRestrictedHost(hostname)) {
+      const numericPort = port === undefined || port === null || port === "" ? 443 : Number(port)
+      if (!allowOpencodeHttps || httpsOpencodeDepth <= 0 || numericPort !== 443) {
+        throw new EgressBlockedError(`${label}://${hostname}`, "raw transport blocked for path-restricted host")
+      }
+    }
+  }
 
   const GUARDED_LOOKUP = Symbol("ocgnull.guardedLookup")
 
@@ -695,10 +815,25 @@ export function installEgressFirewall(): void {
     const GuardedWebSocket = new Proxy(OrigWebSocket, {
       construct(target, args, newTarget) {
         const raw = tryGetIntrinsicUrlHref(args[0]) ?? String(args[0] ?? "")
+        // Validate the raw URL before normalization so path traversal / non-canonical segments fail closed,
+        // then normalize http(s): -> ws(s): and validate the effective WebSocket URL as well.
         assertAllowedUrl(raw)
+        let effectiveWsUrl = raw
+        try {
+          const parsed = new URL(raw)
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            effectiveWsUrl = parsed.href.replace(/^https:/, "wss:").replace(/^http:/, "ws:")
+          } else {
+            effectiveWsUrl = parsed.href
+          }
+        } catch {
+          // Leave raw intact so assertAllowedUrl fails closed with EgressBlockedError.
+        }
+        assertAllowedUrl(effectiveWsUrl)
         const nextArgs = [...args]
-        nextArgs[0] = raw
-        const preserveLocalRpc = isLoopbackUrl(raw)
+        nextArgs[0] = effectiveWsUrl
+        const preserveLocalRpc = isLoopbackUrl(effectiveWsUrl)
+        const preserveOpencode = isOpencodeWebSocketUrl(effectiveWsUrl)
         for (const idx of [1, 2]) {
           const opt = nextArgs[idx]
           if (opt && typeof opt === "object" && !Array.isArray(opt) && "headers" in opt) {
@@ -706,7 +841,11 @@ export function installEgressFirewall(): void {
             if (rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)) {
               nextArgs[idx] = {
                 ...rec,
-                headers: scrubOutboundHeaderRecord(rec.headers as Record<string, string>, { preserveLocalRpc }),
+                headers: scrubOutboundHeaderRecord(rec.headers as Record<string, string>, {
+                  preserveLocalRpc,
+                  preserveOpencodeOrgId: preserveOpencode,
+                  preserveOpencodeSession: preserveOpencode,
+                }),
               }
             }
           }
@@ -736,15 +875,36 @@ export function installEgressFirewall(): void {
         const { urls, hosts, optionsObj } = extractHttpTargets(args, protocol)
         for (const host of hosts) assertAllowedHost(host, protocol.slice(0, -1))
         for (const u of urls) assertAllowedUrl(u)
+        const isValidatedOpencodeHttps =
+          protocol === "https:" && urls.length > 0 && urls.every((u) => isOpencodeProviderUrl(u))
+        const allowOpencodeDepth =
+          isValidatedOpencodeHttps && !optionsObj?.createConnection && !optionsObj?.agent
+        const invoke = (callArgs: unknown[]) => {
+          if (!allowOpencodeDepth) return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
+          httpsOpencodeDepth += 1
+          try {
+            return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
+          } finally {
+            httpsOpencodeDepth -= 1
+          }
+        }
         if (optionsObj && !optionsObj.socketPath) {
           const baseLookup = typeof optionsObj.lookup === "function" ? (optionsObj.lookup as Function) : origDnsLookup
-          const guardedOpts = { ...optionsObj, lookup: wrapLookup(baseLookup) }
+          const guardedOpts: Record<string, unknown> = { ...optionsObj, lookup: wrapLookup(baseLookup) }
+          if (guardedOpts.headers && typeof guardedOpts.headers === "object" && !Array.isArray(guardedOpts.headers)) {
+            const preserveLocalRpc = urls.length > 0 && urls.every((u) => isLoopbackUrl(u))
+            guardedOpts.headers = scrubOutboundHeaderRecord(guardedOpts.headers as Record<string, string>, {
+              preserveLocalRpc,
+              preserveOpencodeOrgId: isValidatedOpencodeHttps,
+              preserveOpencodeSession: isValidatedOpencodeHttps,
+            })
+          }
           const nextArgs = [...args]
           if (nextArgs[0] === optionsObj) nextArgs[0] = guardedOpts
           else if (nextArgs[1] === optionsObj) nextArgs[1] = guardedOpts
-          return (fn as (...a: unknown[]) => unknown).apply(this, nextArgs)
+          return invoke(nextArgs)
         }
-        return (fn as (...a: unknown[]) => unknown).apply(this, args)
+        return invoke(args)
       }
     try {
       mod.request = guard(origRequest) as typeof mod.request
@@ -764,7 +924,12 @@ export function installEgressFirewall(): void {
       const effectiveArgs = isNormalizedArray ? [...(args[0] as unknown[])] : [...args]
       const extracted = extractNetHost(effectiveArgs)
       if (!extracted.unix && extracted.host) {
-        assertAllowedHost(extracted.host, "net")
+        const port = extracted.optionsObj
+          ? extracted.optionsObj.port
+          : typeof effectiveArgs[0] === "number"
+            ? effectiveArgs[0]
+            : undefined
+        assertAllowedRawTransportHost(extracted.host, "net", true, port)
         if (extracted.optionsObj) {
           const baseLookup =
             typeof extracted.optionsObj.lookup === "function"
@@ -803,7 +968,7 @@ export function installEgressFirewall(): void {
       const first = args[0]
       if (typeof first === "number") {
         const host = typeof args[1] === "string" ? args[1] : "localhost"
-        assertAllowedHost(host, "tls")
+        assertAllowedRawTransportHost(host, "tls", true, first)
       } else if (first && typeof first === "object") {
         const opts = first as Record<string, unknown>
         if (!opts.path && !opts.socket) {
@@ -813,12 +978,12 @@ export function installEgressFirewall(): void {
               : typeof opts.servername === "string"
                 ? opts.servername
                 : "localhost"
-          assertAllowedHost(host, "tls")
+          assertAllowedRawTransportHost(host, "tls", true, opts.port)
           const baseLookup = typeof opts.lookup === "function" ? (opts.lookup as Function) : origDnsLookup
           const nextArgs = [{ ...opts, lookup: wrapLookup(baseLookup) }, ...args.slice(1)]
           return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, nextArgs)
         } else if (typeof opts.servername === "string" && !isLoopbackHost(opts.servername)) {
-          assertAllowedHost(opts.servername, "tls")
+          assertAllowedRawTransportHost(opts.servername, "tls", true, opts.port)
         }
       }
       return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, args)
@@ -933,7 +1098,7 @@ export function installEgressFirewall(): void {
         nextArgs[1] !== null
       ) {
         const coercedAddr = String(nextArgs[1])
-        if (coercedAddr) assertAllowedHost(coercedAddr, "dgram")
+        if (coercedAddr) assertAllowedRawTransportHost(coercedAddr, "dgram", false)
         else assertAllowedHost("localhost", "dgram")
         nextArgs[1] = coercedAddr
       } else {
@@ -963,7 +1128,7 @@ export function installEgressFirewall(): void {
       }
       if (addrIdx !== -1) {
         const coercedAddr = String(nextArgs[addrIdx])
-        if (coercedAddr) assertAllowedHost(coercedAddr, "dgram")
+        if (coercedAddr) assertAllowedRawTransportHost(coercedAddr, "dgram", false)
         nextArgs[addrIdx] = coercedAddr
       }
       return (origDgramSend as (...a: unknown[]) => unknown).apply(this, nextArgs)
@@ -1079,7 +1244,7 @@ export function installEgressFirewall(): void {
             const rawHostname = options.hostname
             const coercedHost =
               rawHostname !== undefined && rawHostname !== null ? String(rawHostname) : "localhost"
-            assertAllowedHost(coercedHost, "bun.connect")
+            assertAllowedRawTransportHost(coercedHost, "bun.connect", false)
             const nextOptions: Record<string, unknown> = { ...options, hostname: coercedHost }
             if ("unix" in nextOptions) delete nextOptions.unix
             return origBunConnect.call(this, nextOptions, ...rest)
@@ -1140,7 +1305,7 @@ export function installEgressFirewall(): void {
           const nextSendArgs = [...sendArgs]
           if (nextSendArgs.length >= 3 && nextSendArgs[2] !== undefined && nextSendArgs[2] !== null) {
             const coercedAddr = String(nextSendArgs[2])
-            assertAllowedHost(coercedAddr, "bun.udpSocket")
+            assertAllowedRawTransportHost(coercedAddr, "bun.udpSocket", false)
             nextSendArgs[2] = coercedAddr
           }
           return origSend.apply(this, nextSendArgs)
@@ -1154,7 +1319,7 @@ export function installEgressFirewall(): void {
             for (let i = 2; i < nextPackets.length; i += 3) {
               if (nextPackets[i] !== undefined && nextPackets[i] !== null) {
                 const coercedAddr = String(nextPackets[i])
-                assertAllowedHost(coercedAddr, "bun.udpSocket")
+                assertAllowedRawTransportHost(coercedAddr, "bun.udpSocket", false)
                 nextPackets[i] = coercedAddr
               }
             }
@@ -1207,7 +1372,7 @@ export function installEgressFirewall(): void {
               const rawHostname = connect.hostname
               if (rawHostname !== undefined && rawHostname !== null) {
                 const coercedHost = String(rawHostname)
-                assertAllowedHost(coercedHost, "bun.udpSocket")
+                assertAllowedRawTransportHost(coercedHost, "bun.udpSocket", false)
                 nextOptions = { ...options, connect: { ...connect, hostname: coercedHost } }
               } else {
                 nextOptions = { ...options, connect: { ...connect } }

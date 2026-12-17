@@ -38,6 +38,7 @@ export function useUsageLimits() {
   const ref = () => location.ref ?? data.location.default()
   const providers = createMemo(() => new Map((data.location.provider.list(ref()) ?? []).map((item) => [item.id, item])))
   const info = () => data.location.usage.limits(ref())
+  const [failed, setFailed] = createSignal(false)
   const usage = (model: ModelInfo) => {
     const value = info()
     return value ? modelUsage(value, model, providers().get(model.providerID)) : undefined
@@ -45,9 +46,14 @@ export function useUsageLimits() {
   return {
     /** Undefined until loaded, and null when the location isn't signed in to OpenCode Console. */
     info,
+    failed,
     load: (refresh = false) => {
+      setFailed(false)
       if (refresh) data.location.usage.invalidate(ref())
-      void data.location.usage.sync(ref()).catch(() => undefined)
+      void data.location.usage
+        .sync(ref())
+        .then(() => setFailed(false))
+        .catch(() => setFailed(true))
     },
     models: () => data.location.model.list(ref()) ?? [],
     usage,
@@ -106,8 +112,9 @@ export function DialogUsage() {
       <Match when={limits.info()}>
         {(info) => (
           <DialogSelect
-            title="Usage"
+            title={limits.failed() ? "Usage (cached — refresh failed, reopen /usage to retry)" : "Usage"}
             description={[
+              limits.failed() ? "Refresh failed (showing cached data) · Reopen /usage to retry" : undefined,
               info().workspace.name ? `Workspace: ${info().workspace.name}` : undefined,
               rows().length > 0
                 ? `${go().length > 0 ? "Model limits reset" : "Resets"} ${formatReset(resets())}`
@@ -145,6 +152,13 @@ export function DialogUsage() {
             }
           />
         )}
+      </Match>
+      <Match when={limits.failed()}>
+        <DialogLayout header={<DialogHeader title="Usage" />}>
+          <text fg={theme.text.muted} wrapMode="word">
+            Unable to load usage data right now. Reopen /usage to retry.
+          </text>
+        </DialogLayout>
       </Match>
       <Match when={limits.info() === null}>
         <DialogLayout header={<DialogHeader title="Usage" />}>
