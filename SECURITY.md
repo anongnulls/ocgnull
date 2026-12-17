@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability or unexpected network activity
 
-Report security issues, unintended data disclosure, or unexpected outbound connections privately via GitHub's [Private Vulnerability Reporting (PVR)](https://github.com/tenignull/ocgnull/security/advisories/new) form. Public issues and pull requests are disabled on this repository.
+Report security issues, unintended data disclosure, or unexpected outbound connections privately via GitHub's [Private Vulnerability Reporting (PVR)](https://github.com/heuraxiom/ocgnull/security/advisories/new) form. Public issues and pull requests are disabled on this repository.
 
 **Text-only reporting rule:** Submit plain text only. Reports containing external links, images, file attachments, or binaries will not be opened.
 
@@ -15,7 +15,7 @@ Omit real API keys, session transcripts, personal filesystem paths, or raw packe
 
 ## Source verification
 
-`ocgnull` is distributed strictly as source code from `https://github.com/tenignull/ocgnull`. Always verify commits and tags with `git verify-commit` / `git verify-tag` against `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs` rather than downloading unsigned `/archive/*.tar.gz` tarballs.
+`ocgnull` is distributed strictly as source code from `https://github.com/heuraxiom/ocgnull`. Always verify commits and tags with `git verify-commit` / `git verify-tag` against `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs` rather than downloading unsigned `/archive/*.tar.gz` tarballs.
 
 ### Verify a fresh clone
 

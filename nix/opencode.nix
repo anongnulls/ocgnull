@@ -104,7 +104,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
   meta = {
     description = "Isolated coding agent CLI and local web interface";
-    homepage = "https://github.com/tenignull/ocgnull";
+    homepage = "https://github.com/heuraxiom/ocgnull";
     license = [
       lib.licenses.mit
       lib.licenses.lgpl21Plus

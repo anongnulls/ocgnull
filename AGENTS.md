@@ -7,7 +7,7 @@ macOS 14+ requires Xcode Command Line Tools and `sandbox-exec`.
 Linux verification requires GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), and user/network namespaces.
 
 ```sh
-git clone https://github.com/tenignull/ocgnull.git
+git clone https://github.com/heuraxiom/ocgnull.git
 cd ocgnull
 just install
 just build

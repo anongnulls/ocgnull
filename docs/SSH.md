@@ -33,7 +33,7 @@ Because the compiled executable is self-contained, neither `bun` nor `node` need
 Run these steps on the remote host. Keep the cloned directory in place while the `~/.local/bin/ocgnull` symlink points into `packages/cli/dist/`.
 
 ```sh
-git clone https://github.com/tenignull/ocgnull.git
+git clone https://github.com/heuraxiom/ocgnull.git
 cd ocgnull
 OCGNULL_BIN_DIR="$HOME/.local/bin" just install
 ```

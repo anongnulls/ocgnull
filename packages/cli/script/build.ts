@@ -284,7 +284,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
         version: Script.version,
         private: true,
         license: "MIT AND LGPL-2.1-or-later",
-        repository: { type: "git", url: "git+https://github.com/tenignull/ocgnull.git" },
+        repository: { type: "git", url: "git+https://github.com/heuraxiom/ocgnull.git" },
         os: [item.os],
         cpu: [item.arch],
       },

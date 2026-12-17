@@ -92,7 +92,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tenignull/ocgnull.git",
+    "url": "git+https://github.com/heuraxiom/ocgnull.git",
     "directory": "packages/plugin"
   }
 }

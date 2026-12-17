@@ -150,7 +150,7 @@ for (const target of targets) {
         version: Script.version,
         private: true,
         license: "MIT AND LGPL-2.1-or-later",
-        repository: { type: "git", url: "git+https://github.com/tenignull/ocgnull.git" },
+        repository: { type: "git", url: "git+https://github.com/heuraxiom/ocgnull.git" },
         os: [target.platform],
         cpu: [target.arch],
       },

@@ -6,7 +6,7 @@ rust-version = "1.90"
 description = "Persistent PTY service for ocgnull"
 license = "MIT"
 publish = false
-repository = "https://github.com/tenignull/ocgnull"
+repository = "https://github.com/heuraxiom/ocgnull"
 links = "ghostty-vt"
 
 [dependencies]
