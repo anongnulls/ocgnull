@@ -157,7 +157,7 @@ static BOOL ocgnullRunSelfTest(void) {
   if (ocgnullIsLoopbackURL([NSURL URLWithString:@"https://example.invalid/update"])) return NO;
   if (ocgnullIsLoopbackURL([NSURL URLWithString:@"https://127.evil.com/exfil"])) return NO;
   if (ocgnullIsLoopbackURL([NSURL URLWithString:@"http://169.254.169.254/latest/meta-data/"])) return NO;
-  if (!ocgnullIsSafeExternalURL([NSURL URLWithString:@"https://github.com/tenignull/ocgnull"])) return NO;
+  if (!ocgnullIsSafeExternalURL([NSURL URLWithString:@"https://github.com/heuraxiom/ocgnull"])) return NO;
   if (!ocgnullIsSafeExternalURL([NSURL URLWithString:@"https://auth.x.ai/oauth/authorize"])) return NO;
   if (!ocgnullIsSafeExternalURL([NSURL URLWithString:@"https://auth.openai.com/oauth/authorize"])) return NO;
   if (ocgnullIsSafeExternalURL([NSURL URLWithString:@"file:///etc/passwd"])) return NO;

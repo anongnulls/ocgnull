@@ -36,7 +36,7 @@ Install the toolchain below before cloning the repository. The CLI and macOS app
 Clone the repository and run the install, build, and check recipes from the repository root:
 
 ```sh
-git clone https://github.com/tenignull/ocgnull.git
+git clone https://github.com/heuraxiom/ocgnull.git
 cd ocgnull
 just install
 just check

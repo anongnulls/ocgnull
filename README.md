@@ -2,7 +2,7 @@
 
 > **Independent Fork:** `ocgnull` is an independent, community-maintained MIT fork of [anomalyco/opencode](https://github.com/anomalyco/opencode). It is **not** affiliated with, endorsed by, or sponsored by Anomaly Innovations, Inc. or any third-party AI provider.
 >
-> **100% Source-Only — Zero Prebuilt Binaries · No Official npm, PyPI, crates.io, or Homebrew Packages:** The sole canonical source repository is `https://github.com/tenignull/ocgnull`. Treat any prebuilt executable, installer, Homebrew tap/cask, or registry package bearing this name as unofficial and untrusted.
+> **100% Source-Only — Zero Prebuilt Binaries · No Official npm, PyPI, crates.io, or Homebrew Packages:** The sole canonical source repository is `https://github.com/heuraxiom/ocgnull`. Treat any prebuilt executable, installer, Homebrew tap/cask, or registry package bearing this name as unofficial and untrusted.
 
 A local-first coding agent with terminal and browser interfaces. A single compiled executable bundles the CLI, OpenTUI terminal client, HTTP/WebSocket server, and web UI; on macOS, `just build` also compiles a native Cocoa/WKWebView `.app` wrapper.
 
@@ -19,7 +19,7 @@ Requires a local macOS or Linux build toolchain:
 - On Linux: GCC, `iproute2`, `util-linux`, `strace`, `unzip` (Debian/Ubuntu), `bubblewrap` with `--ro-bind-fd` for local agent searches, and user/network namespace support.
 
 ```sh
-git clone https://github.com/tenignull/ocgnull.git
+git clone https://github.com/heuraxiom/ocgnull.git
 cd ocgnull
 just install
 just build
