@@ -265,6 +265,7 @@ export const OpencodePlugin = define<
     const scope = yield* Scope.Scope
     const loading = Semaphore.makeUnsafe(1)
     type ActiveConnection = Effect.Success<ReturnType<typeof ctx.integration.connection.active>>
+    type DirectGoCatalog = { readonly connection: NonNullable<ActiveConnection>; readonly snapshot: ModelsDev.Snapshot }
     let snapshot: {
       // The Console's regular OpenCode config, merged as an integration config layer.
       remote: ConsoleConfig | undefined
@@ -275,6 +276,9 @@ export const OpencodePlugin = define<
       // Live v2 model definitions fetched from authenticated opencode.ai/inference/{go/,}openai/v1/models
       // so newly released OpenCode & OpenCode Go models appear without querying models.dev.
       catalog: DiscoveredCatalog
+      // Connection that supplied each catalog provider's definitions, so switches hide stale endpoints immediately.
+      catalogSources?: Readonly<Record<string, ActiveConnection>>
+      directGoConnection?: ActiveConnection
     } = { remote: undefined, connection: undefined, organization: undefined, workspace: undefined, catalog: {} }
     let instructions: InstructionDiscovery.File[] = []
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
@@ -319,15 +323,23 @@ export const OpencodePlugin = define<
     const matchesActive = Effect.fnUntraced(function* (next: typeof snapshot) {
       const currentActive = yield* ctx.integration.connection.active("opencode")
       if (IntegrationConnection.key(currentActive) !== IntegrationConnection.key(next.connection)) return false
-      if (!currentActive) return next.workspace === undefined
-      const current = yield* storedWorkspace(currentActive)
-      return current?.workspace === next.workspace
+      if (!currentActive) {
+        if (next.workspace !== undefined) return false
+      } else {
+        const current = yield* storedWorkspace(currentActive)
+        if (current?.workspace !== next.workspace) return false
+      }
+      if (next.directGoConnection) {
+        const currentGo = yield* ctx.integration.connection.active("opencode-go")
+        if (IntegrationConnection.key(currentGo) !== IntegrationConnection.key(next.directGoConnection)) return false
+      }
+      return true
     })
 
     const loadDirectGoCatalog = Effect.fnUntraced(function* (
       maxAge: Duration.Input,
       force: boolean,
-    ): Effect.fn.Return<ModelsDev.Snapshot | undefined> {
+    ): Effect.fn.Return<DirectGoCatalog | undefined> {
       const goConnection = yield* ctx.integration.connection.active("opencode-go")
       if (!goConnection) return undefined
       const goCredential = yield* ctx.integration.connection
@@ -337,7 +349,7 @@ export const OpencodePlugin = define<
       const secret = goCredential.type === "oauth" ? goCredential.access : goCredential.key
       const origin = inferenceOrigin(ConsoleAccess.server(goCredential))
       if (!origin) return undefined
-      return yield* cache
+      const snapshot = yield* cache
         .get({
           key: `opencode-models:opencode-go:direct:${origin}:${SharedCache.fingerprint(secret)}`,
           interval: maxAge,
@@ -345,6 +357,15 @@ export const OpencodePlugin = define<
           load: fetchLiveModels(http, origin, "opencode-go", goCredential),
         })
         .pipe(Effect.orElseSucceed(() => undefined))
+      if (!snapshot) return undefined
+      return { connection: goConnection, snapshot }
+    })
+    const directGoFields = (directGo: DirectGoCatalog | undefined) => ({
+      catalog: (directGo ? { "opencode-go": directGo.snapshot } : {}) as DiscoveredCatalog,
+      catalogSources: (directGo ? { "opencode-go": directGo.connection } : {}) as Readonly<
+        Record<string, ActiveConnection>
+      >,
+      directGoConnection: directGo?.connection,
     })
 
     // Every project signed in to the same workspace shares one fetch, reused while it is younger than `maxAge`.
@@ -354,13 +375,12 @@ export const OpencodePlugin = define<
         if (snapshot.workspace) clearPersistedRemote(snapshot.workspace)
         reported = undefined
         const directGo = yield* loadDirectGoCatalog(maxAge, force)
-        const catalog: DiscoveredCatalog = directGo ? { "opencode-go": directGo } : {}
         return {
           remote: undefined,
           connection,
           organization: undefined,
           workspace: undefined,
-          catalog,
+          ...directGoFields(directGo),
         }
       }
       const connKey = IntegrationConnection.key(connection) ?? ""
@@ -384,7 +404,7 @@ export const OpencodePlugin = define<
                 connection,
                 organization: undefined,
                 workspace: undefined,
-                catalog: directGo ? { "opencode-go": directGo } : {},
+                ...directGoFields(directGo),
               })),
             )
           const workspace = workspaceKey(connection, credential)
@@ -480,6 +500,8 @@ export const OpencodePlugin = define<
               Effect.flatMap((remote) =>
                 Effect.gen(function* () {
                   const catalog: Record<string, ModelsDev.Snapshot> = {}
+                  const catalogSources: Record<string, ActiveConnection> = {}
+                  let directGoConnection: ActiveConnection
                   const origin = inferenceOrigin(ConsoleAccess.server(credential))
                   const targets = origin
                     ? (["opencode-go", "opencode"] as const).filter((id) => Boolean(remote?.providers?.[id]))
@@ -502,12 +524,19 @@ export const OpencodePlugin = define<
                       { concurrency: 2 },
                     )
                     for (const [providerID, snap] of loaded) {
-                      if (snap) catalog[providerID] = snap
+                      if (snap) {
+                        catalog[providerID] = snap
+                        catalogSources[providerID] = connection
+                      }
                     }
                   }
                   if (!catalog["opencode-go"]) {
                     const directGo = yield* loadDirectGoCatalog(maxAge, force)
-                    if (directGo) catalog["opencode-go"] = directGo
+                    if (directGo) {
+                      catalog["opencode-go"] = directGo.snapshot
+                      catalogSources["opencode-go"] = directGo.connection
+                      directGoConnection = directGo.connection
+                    }
                   }
                   if (auth.get(workspace) !== configAuth) return yield* Effect.fail(staleConsoleConfig)
                   return {
@@ -517,6 +546,8 @@ export const OpencodePlugin = define<
                     organization: organizationName(credential),
                     workspace,
                     catalog,
+                    catalogSources,
+                    directGoConnection,
                   }
                 }),
               ),
@@ -547,7 +578,7 @@ export const OpencodePlugin = define<
                 organization: undefined,
                 workspace: resolvedWorkspace,
                 auth: currentAuth,
-                catalog: directGo ? { "opencode-go": directGo } : {},
+                ...directGoFields(directGo),
               }
             }
             // A load that fails for the exact same workspace keeps its last config (in memory, in SharedCache,
@@ -559,13 +590,30 @@ export const OpencodePlugin = define<
               resolvedWorkspace === snapshot.workspace &&
               currentAuth === snapshot.auth
             if (sameWorkspace) {
+              const catalog = { ...snapshot.catalog }
+              const catalogSources = { ...(snapshot.catalogSources ?? {}) }
+              let directGoConnection = snapshot.directGoConnection
+              if (directGoConnection) {
+                const directGo = yield* loadDirectGoCatalog(maxAge, force)
+                if (directGo) {
+                  catalog["opencode-go"] = directGo.snapshot
+                  catalogSources["opencode-go"] = directGo.connection
+                  directGoConnection = directGo.connection
+                } else {
+                  delete catalog["opencode-go"]
+                  delete catalogSources["opencode-go"]
+                  directGoConnection = undefined
+                }
+              }
               return {
                 remote: snapshot.remote,
                 connection,
                 organization: snapshot.organization,
                 workspace: snapshot.workspace,
                 auth: snapshot.auth,
-                catalog: snapshot.catalog,
+                catalog,
+                catalogSources,
+                directGoConnection,
               }
             }
             if (resolvedWorkspace) {
@@ -582,7 +630,7 @@ export const OpencodePlugin = define<
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
                   auth: currentAuth,
-                  catalog: directGo ? { "opencode-go": directGo } : {},
+                  ...directGoFields(directGo),
                 }
               }
               const persisted = yield* loadPersistedRemote(resolvedWorkspace)
@@ -594,7 +642,7 @@ export const OpencodePlugin = define<
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
                   auth: currentAuth,
-                  catalog: directGo ? { "opencode-go": directGo } : {},
+                  ...directGoFields(directGo),
                 }
               }
             }
@@ -606,7 +654,7 @@ export const OpencodePlugin = define<
                 organization: undefined,
                 workspace: resolvedWorkspace,
                 auth: currentAuth,
-                catalog: directGo ? { "opencode-go": directGo } : {},
+                ...directGoFields(directGo),
               }
             }
           }),
@@ -777,9 +825,11 @@ export const OpencodePlugin = define<
           (model) => model.status !== "deprecated" && ((model.type ?? "chat") !== "chat" || Model.supportsText(model)),
         )
         if (!providers.get(providerID)) {
+          const sourceConnection = snapshot.catalogSources?.[providerID]
           providers.add({
             info: { ...viewed.info, integrationID: Integration.ID.make(providerID) },
             models,
+            ...(sourceConnection ? { sourceConnection } : {}),
           })
           continue
         }
@@ -955,7 +1005,7 @@ export const OpencodePlugin = define<
                 organization: undefined,
                 workspace,
                 auth: signedOutAuth,
-                catalog: directGo ? { "opencode-go": directGo } : {},
+                ...directGoFields(directGo),
               })
             }),
           )
@@ -1182,37 +1232,60 @@ function consoleOrigins(serverOrWorkspace: string): string[] {
 const isLiveRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
+const sanitizeLiveHeaders = (headers: unknown) => {
+  if (!isLiveRecord(headers)) return undefined
+  return Object.fromEntries(
+    Object.entries(headers).filter(
+      ([, value]) => typeof value === "string" && !/\{identity:/i.test(value),
+    ),
+  )
+}
+
 function sanitizeLiveModelItem(
   item: Record<string, unknown>,
   providerID: "opencode" | "opencode-go",
   allowedOrigins: ReadonlySet<string>,
 ): Record<string, unknown> | undefined {
-  if (!isLiveRecord(item.api)) return item
   const modelID = typeof item.id === "string" ? item.id : undefined
   const api: Record<string, unknown> = {}
-  for (const [protocol, raw] of Object.entries(item.api)) {
-    if (!isLiveRecord(raw)) continue
-    const entry = { ...raw }
-    if (entry.base_url !== undefined) {
-      if (typeof entry.base_url !== "string") continue
-      if (entry.base_url !== "" && !ConfigIntegration.baseUrlAllowed(entry.base_url, allowedOrigins)) continue
-    }
-    if (entry.sdk !== undefined) {
-      if (!isLiveRecord(entry.sdk)) continue
-      const sdk = { ...entry.sdk }
-      if (sdk.opencodeai !== undefined) {
-        if (typeof sdk.opencodeai !== "string") continue
-        if (!ConfigIntegration.sanitizePackage(sdk.opencodeai, providerID, modelID)) continue
+  if (isLiveRecord(item.api)) {
+    for (const [protocol, raw] of Object.entries(item.api)) {
+      if (!isLiveRecord(raw)) continue
+      const entry = { ...raw }
+      if (entry.base_url !== undefined) {
+        if (typeof entry.base_url !== "string") continue
+        if (entry.base_url !== "" && !ConfigIntegration.baseUrlAllowed(entry.base_url, allowedOrigins)) continue
       }
-      if (sdk.aisdk !== undefined) {
-        if (typeof sdk.aisdk !== "string") continue
-        if (!ConfigIntegration.sanitizePackage(`aisdk:${sdk.aisdk}`, providerID, modelID)) continue
+      if (entry.sdk !== undefined) {
+        if (!isLiveRecord(entry.sdk)) continue
+        const sdk = { ...entry.sdk }
+        if (sdk.opencodeai !== undefined) {
+          if (typeof sdk.opencodeai !== "string") continue
+          if (!ConfigIntegration.sanitizePackage(sdk.opencodeai, providerID, modelID)) continue
+        }
+        if (sdk.aisdk !== undefined) {
+          if (typeof sdk.aisdk !== "string") continue
+          if (!ConfigIntegration.sanitizePackage(`aisdk:${sdk.aisdk}`, providerID, modelID)) continue
+        }
+        entry.sdk = sdk
       }
-      entry.sdk = sdk
+      api[protocol] = entry
     }
-    api[protocol] = entry
   }
-  return { ...item, api }
+  const sanitized: Record<string, unknown> = isLiveRecord(item.api) ? { ...item, api } : { ...item }
+  if (isLiveRecord(item.experimental)) {
+    const experimental = { ...item.experimental }
+    if (isLiveRecord(experimental.modes)) {
+      experimental.modes = Object.fromEntries(
+        Object.entries(experimental.modes).map(([mode, options]) => {
+          if (!isLiveRecord(options) || options.headers === undefined) return [mode, options]
+          return [mode, { ...options, headers: sanitizeLiveHeaders(options.headers) }]
+        }),
+      )
+    }
+    sanitized.experimental = experimental
+  }
+  return sanitized
 }
 
 function organizationName(credential: Credential.Value) {

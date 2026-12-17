@@ -768,7 +768,14 @@ export function installEgressFirewall(): void {
     (capability as { host?: unknown }).host === normalizeHost(hostname) &&
     (capability as { port?: unknown }).port === port
 
-  const restrictedSockets = new WeakMap<object, { host: string; origin: string; tail: string }>()
+  type RestrictedSocketState = {
+    host: string
+    origin: string
+    buffer: string
+    phase: "headers" | "fixed" | "chunk-size" | "chunk-data" | "chunk-data-crlf" | "chunk-trailers"
+    remaining: number
+  }
+  const restrictedSockets = new WeakMap<object, RestrictedSocketState>()
   const restrictedSocketWriteDepth = { value: 0 }
   const restrictedSocketHost = (capability: unknown) => {
     if (typeof capability !== "object" || capability === null || !opencodeCapabilities.has(capability)) return undefined
@@ -781,7 +788,13 @@ export function installEgressFirewall(): void {
     const host = restrictedSocketHost(capability)
     if (!host || !socket || typeof socket !== "object") return
     if (!restrictedSockets.has(socket))
-      restrictedSockets.set(socket, { host, origin: `https://${host}`, tail: "" })
+      restrictedSockets.set(socket, {
+        host,
+        origin: `https://${host}`,
+        buffer: "",
+        phase: "headers",
+        remaining: 0,
+      })
   }
   const assertApprovedHostHeader = (origin: string, host: string, value: unknown) => {
     const values = Array.isArray(value) ? value : [value]
@@ -831,38 +844,124 @@ export function installEgressFirewall(): void {
           item && typeof item === "object" && "chunk" in item ? [(item as { chunk?: unknown }).chunk] : [item],
         )
       : [payload]
-  const assertRestrictedSocketPayload = (state: { host: string; origin: string; tail: string }, payload: unknown) => {
-    for (const chunk of socketPayloadChunks(payload)) {
-      let text: string
-      if (typeof chunk === "string") text = chunk
-      else if (chunk instanceof Uint8Array) text = Buffer.from(chunk).toString("latin1")
-      else continue
-      if (!text) continue
-      const combined = state.tail + text
-      const pattern = /(?:^|\r\n|\n)([A-Z]{3,10})[ \t]+(\S+)[ \t]+HTTP\/\d(?:\.\d)?/g
-      let match: RegExpExecArray | null
-      while ((match = pattern.exec(combined))) {
-        const target = match[2]
-        if (target.startsWith("/")) {
-          assertAllowedUrl(`${state.origin}${target}`)
-        } else if (/^https?:\/\//i.test(target)) {
-          let parsed: URL
-          try {
-            parsed = new URL(target)
-          } catch {
-            throw new EgressBlockedError(target, "invalid socket request target")
+  const validateRestrictedRequestTarget = (state: RestrictedSocketState, target: string) => {
+    if (target.startsWith("/")) {
+      assertAllowedUrl(`${state.origin}${target}`)
+    } else if (/^https?:\/\//i.test(target)) {
+      let parsed: URL
+      try {
+        parsed = new URL(target)
+      } catch {
+        throw new EgressBlockedError(target, "invalid socket request target")
+      }
+      if (parsed.origin !== state.origin) throw new EgressBlockedError(target, "cross-origin socket request target")
+      assertAllowedUrl(target)
+    } else {
+      throw new EgressBlockedError(`${state.origin}/${target}`, "invalid socket request target")
+    }
+  }
+  const validateRestrictedRequestHead = (state: RestrictedSocketState, head: string) => {
+    const lines = head.split("\r\n")
+    const requestLine = lines.shift() ?? ""
+    const match = /^([A-Z]{3,10})[ \t]+(\S+)[ \t]+HTTP\/\d(?:\.\d)?$/.exec(requestLine)
+    if (!match) throw new EgressBlockedError(`${state.origin}/`, "invalid socket request line")
+    validateRestrictedRequestTarget(state, match[2])
+    let contentLength: number | undefined
+    let chunked = false
+    for (const line of lines) {
+      const colon = line.indexOf(":")
+      if (colon <= 0) continue
+      const name = line.slice(0, colon).trim().toLowerCase()
+      const value = line.slice(colon + 1).trim()
+      if (name === "host") assertApprovedHostHeader(state.origin, state.host, value)
+      else if (name === "transfer-encoding" && /(?:^|,)\s*chunked\s*(?:,|$)/i.test(value)) chunked = true
+      else if (name === "content-length") {
+        if (!/^\d+$/.test(value)) throw new EgressBlockedError(`${state.origin}/`, "invalid socket Content-Length")
+        contentLength = Number(value)
+      }
+    }
+    return { chunked, contentLength }
+  }
+  const assertRestrictedSocketPayload = (state: RestrictedSocketState, payload: unknown) => {
+    const append = (text: string) => {
+      state.buffer += text
+      let progressed = true
+      while (progressed) {
+        progressed = false
+        if (state.phase === "headers") {
+          if (state.buffer.length > 65536)
+            throw new EgressBlockedError(`${state.origin}/`, "oversized socket request headers")
+          const end = state.buffer.indexOf("\r\n\r\n")
+          if (end === -1) break
+          const head = state.buffer.slice(0, end)
+          state.buffer = state.buffer.slice(end + 4)
+          const { chunked, contentLength } = validateRestrictedRequestHead(state, head)
+          if (chunked) state.phase = "chunk-size"
+          else if (contentLength !== undefined && contentLength > 0) {
+            state.phase = "fixed"
+            state.remaining = contentLength
+          } else state.phase = "headers"
+          progressed = true
+        } else if (state.phase === "fixed") {
+          const take = Math.min(state.buffer.length, state.remaining)
+          state.buffer = state.buffer.slice(take)
+          state.remaining -= take
+          if (state.remaining === 0) {
+            state.phase = "headers"
+            progressed = true
+          } else break
+        } else if (state.phase === "chunk-size") {
+          const end = state.buffer.indexOf("\r\n")
+          if (end === -1) {
+            if (state.buffer.length > 1024) throw new EgressBlockedError(`${state.origin}/`, "invalid socket chunk size")
+            break
           }
-          if (parsed.origin !== state.origin) throw new EgressBlockedError(target, "cross-origin socket request target")
-          assertAllowedUrl(target)
+          const line = state.buffer.slice(0, end).split(";", 1)[0].trim()
+          state.buffer = state.buffer.slice(end + 2)
+          if (!/^[0-9a-f]+$/i.test(line)) throw new EgressBlockedError(`${state.origin}/`, "invalid socket chunk size")
+          const size = Number.parseInt(line, 16)
+          if (size === 0) state.phase = "chunk-trailers"
+          else {
+            state.phase = "chunk-data"
+            state.remaining = size
+          }
+          progressed = true
+        } else if (state.phase === "chunk-data") {
+          const take = Math.min(state.buffer.length, state.remaining)
+          state.buffer = state.buffer.slice(take)
+          state.remaining -= take
+          if (state.remaining === 0) {
+            state.phase = "chunk-data-crlf"
+            progressed = true
+          } else break
+        } else if (state.phase === "chunk-data-crlf") {
+          if (state.buffer.length < 2) break
+          if (state.buffer.slice(0, 2) !== "\r\n")
+            throw new EgressBlockedError(`${state.origin}/`, "invalid socket chunk terminator")
+          state.buffer = state.buffer.slice(2)
+          state.phase = "chunk-size"
+          progressed = true
         } else {
-          throw new EgressBlockedError(`${state.origin}/${target}`, "invalid socket request target")
+          if (state.buffer.startsWith("\r\n")) {
+            state.buffer = state.buffer.slice(2)
+            state.phase = "headers"
+            progressed = true
+            continue
+          }
+          const end = state.buffer.indexOf("\r\n")
+          if (end === -1) {
+            if (state.buffer.length > 65536)
+              throw new EgressBlockedError(`${state.origin}/`, "oversized socket trailers")
+            break
+          }
+          state.buffer = state.buffer.slice(end + 2)
+          progressed = true
         }
       }
-      const hostHeader = /(?:^|\r\n|\n)host:[ \t]*([^\r\n]*)\r?\n/gi
-      while ((match = hostHeader.exec(combined))) {
-        assertApprovedHostHeader(state.origin, state.host, match[1])
-      }
-      state.tail = combined.slice(-8192)
+    }
+    for (const chunk of socketPayloadChunks(payload)) {
+      if (typeof chunk === "string") append(chunk)
+      else if (chunk instanceof Uint8Array) append(Buffer.from(chunk).toString("latin1"))
     }
   }
   const guardRestrictedSocketMethod = (proto: Record<string, unknown>, method: string, force = false) => {

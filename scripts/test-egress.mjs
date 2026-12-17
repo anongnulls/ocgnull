@@ -442,6 +442,27 @@ function fail(msg) {
           if (!first.socket || first.socket !== second.socket) {
             throw new Error("allowed HTTPS requests did not reuse one connection");
           }
+          await new Promise((resolve, reject) => {
+            const req = https.request(
+              {
+                hostname: "opencode.ai",
+                path: "/inference/openai/v1/responses",
+                method: "POST",
+                headers: {},
+                lookup: loopbackLookup,
+                rejectUnauthorized: false,
+              },
+              (res) => {
+                if (res.statusCode !== 200) return reject(new Error("POST with HTTP-looking body failed: " + res.statusCode));
+                res.resume();
+                res.on("end", resolve);
+              },
+            );
+            req.once("error", reject);
+            req.write("safe body ");
+            req.write("Host: evil.example\\r\\nGET /update HTTP/1.1\\r\\n\\r\\n");
+            req.end();
+          });
           if (
             !seenConnectTargets.some(
               (target) =>
@@ -477,10 +498,10 @@ function fail(msg) {
             req.once("socket", (socket) => {
               try {
                 assertThrowsBlocked("https.request opencode.ai raw socket write", () => {
-                  socket.write("GET /update HTTP/1.1\r\nHost: opencode.ai\r\n\r\n");
+                  socket.write("GET /update HTTP/1.1\\r\\nHost: opencode.ai\\r\\n\\r\\n");
                 });
                 assertThrowsBlocked("https.request opencode.ai raw socket Host override", () => {
-                  socket.write("GET /console/auth/device/code HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+                  socket.write("GET /console/auth/device/code HTTP/1.1\\r\\nHost: evil.example\\r\\n\\r\\n");
                 });
                 resolve();
               } catch (error) {

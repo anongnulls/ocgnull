@@ -2020,7 +2020,7 @@ describe("OpencodePlugin", () => {
           })
           yield* addPlugin().pipe(inProcess(server))
           yield* eventually(
-            Effect.sync(() => requests.some((href) => href.endsWith("/api/v2/skills/deploy"))),
+            Effect.sync(() => requests.some((href) => new URL(href).pathname === "/api/v2/skills/deploy")),
             (seen) => seen,
           )
           yield* drain
