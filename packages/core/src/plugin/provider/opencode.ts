@@ -90,6 +90,14 @@ type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>>
   readonly instructions: (typeof ConsoleInstructions.Type)["instructions"]
   readonly skills: (typeof ConsoleSkills.Type)["skills"]
 }
+// Each Location has its own snapshot, but explicit sign-out is shared for that workspace.
+type WorkspaceAuth = { readonly signedOut: boolean }
+type ConsoleCacheResult =
+  | { readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>; readonly auth: WorkspaceAuth | undefined }
+  | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
+const workspaceAuth = new WeakMap<SharedCache.Interface, Map<string, WorkspaceAuth>>()
+const staleConsoleConfig = Symbol("stale Console config")
+
 const signedOutMessage = "Reconnect OpenCode Console to continue"
 const ssoMessage = (organization: string | undefined) =>
   `Sign in with SSO again to use ${organization ?? "your OpenCode Console organization"}`
@@ -228,6 +236,14 @@ export const OpencodePlugin = define<
     const discovery = yield* InstructionDiscovery.Service
     const skills = yield* Skill.Service
     const cache = yield* SharedCache.Service
+    const auth = workspaceAuth.get(cache) ?? new Map<string, WorkspaceAuth>()
+    workspaceAuth.set(cache, auth)
+    const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
+      if (auth.get(workspace) !== previous || previous?.signedOut) return
+      auth.set(workspace, { signedOut: true })
+      clearPersistedRemote(workspace)
+      yield* cache.evict(`opencode-console:${workspace}`)
+    })
     const scope = yield* Scope.Scope
     const loading = Semaphore.makeUnsafe(1)
     type ActiveConnection = Effect.Success<ReturnType<typeof ctx.integration.connection.active>>
@@ -237,6 +253,7 @@ export const OpencodePlugin = define<
       connection: ActiveConnection
       organization: string | undefined
       workspace: string | undefined
+      auth?: WorkspaceAuth
       // Live v2 model definitions fetched from authenticated opencode.ai/inference/{go/,}openai/v1/models
       // so newly released OpenCode & OpenCode Go models appear without querying models.dev.
       catalog: DiscoveredCatalog
@@ -334,10 +351,11 @@ export const OpencodePlugin = define<
       // Determine stored workspace identity before token refresh so a transient refresh transport error
       // still preserves same-workspace policies (never falling back to connection-only matching).
       const preResolved = yield* storedWorkspace(connection)
+      const authAtCredentialResolution = preResolved ? auth.get(preResolved.workspace) : undefined
       let resolvedWorkspace: string | undefined = preResolved?.workspace
       let resolvedOrg: string | undefined = preResolved?.organization
       return yield* ctx.integration.connection.resolve(connection).pipe(
-        Effect.flatMap((credential) => {
+        Effect.flatMap((credential): Effect.Effect<typeof snapshot, unknown> => {
           if (!credential || credential.type === "external")
             return Effect.succeed({
               remote: undefined,
@@ -349,6 +367,7 @@ export const OpencodePlugin = define<
           const workspace = workspaceKey(connection, credential)
           resolvedWorkspace = workspace
           resolvedOrg = organizationName(credential)
+          let configAuth = auth.get(workspace)
           // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
           // holds back the config and its policies. `SharedCache` already logs the failure.
           const list = <A>(name: string, load: Effect.Effect<ReadonlyArray<A>, unknown>) =>
@@ -362,17 +381,36 @@ export const OpencodePlugin = define<
               force,
               // A sign-in error is Console's answer for this sign-in, so it is shared like a config rather than
               // replaced by the last config, as a network failure is.
-              load: fetchConfig(http, credential).pipe(
-                Effect.map((remote) => ({ remote })),
-                Effect.catch((cause) =>
-                  connectionStatus(cause) ? Effect.succeed({ failed: cause }) : Effect.fail(cause),
-                ),
-              ),
+              load: Effect.suspend(() => {
+                const atStart = auth.get(workspace)
+                return fetchConfig(http, credential).pipe(
+                  Effect.map((remote) => {
+                    // A request started before a sign-out cannot republish its result.
+                    if (auth.get(workspace) !== atStart) return { failed: staleConsoleConfig }
+                    if (remote && atStart?.signedOut) auth.set(workspace, { signedOut: false })
+                    return { remote, auth: auth.get(workspace) }
+                  }),
+                  Effect.catch((cause): Effect.Effect<ConsoleCacheResult, unknown> => {
+                    if (auth.get(workspace) !== atStart) return Effect.fail(staleConsoleConfig)
+                    if (isSignedOutCause(cause))
+                      return markSignedOut(workspace, atStart).pipe(
+                        Effect.map(() => ({ failed: cause, auth: auth.get(workspace) })),
+                      )
+                    return connectionStatus(cause)
+                      ? Effect.succeed({ failed: cause, auth: atStart })
+                      : Effect.fail(cause)
+                  }),
+                )
+              }),
             })
             .pipe(
-              Effect.flatMap((result) =>
-                "failed" in result ? Effect.fail(result.failed) : Effect.succeed(result.remote),
-              ),
+              Effect.flatMap((result) => {
+                if (auth.get(workspace) !== result.auth) return Effect.fail(staleConsoleConfig)
+                if ("failed" in result) return Effect.fail(result.failed)
+                if (result.auth?.signedOut) return Effect.fail(staleConsoleConfig)
+                configAuth = result.auth
+                return Effect.succeed(result.remote)
+              }),
               Effect.tap((remote) =>
                 Effect.sync(() => {
                   if (remote) persistRemote(workspace, remote)
@@ -432,8 +470,10 @@ export const OpencodePlugin = define<
                     const directGo = yield* loadDirectGoCatalog(maxAge, force)
                     if (directGo) catalog["opencode-go"] = directGo
                   }
+                  if (auth.get(workspace) !== configAuth) return yield* Effect.fail(staleConsoleConfig)
                   return {
                     remote,
+                    auth: configAuth,
                     connection,
                     organization: organizationName(credential),
                     workspace,
@@ -447,22 +487,26 @@ export const OpencodePlugin = define<
         Effect.catch((cause) =>
           Effect.gen(function* () {
             // Only well-formed Console errors change the connection status; anything else may be transient.
-            const next = connectionStatus(cause)
+            const explicitSignOut = isSignedOutCause(cause)
+            // OAuth refresh can fail before the Console config loader runs. Config HTTP sign-out is
+            // recorded once by the loader itself, not by each of its shared-cache callers.
+            if (explicitSignOut && cause instanceof Integration.AuthorizationError && resolvedWorkspace)
+              yield* markSignedOut(resolvedWorkspace, authAtCredentialResolution)
+            const currentAuth = resolvedWorkspace ? auth.get(resolvedWorkspace) : undefined
+            const workspaceSignedOut = currentAuth?.signedOut === true
+            if (!workspaceSignedOut && (explicitSignOut || cause === staleConsoleConfig)) return snapshot
+            const next = workspaceSignedOut ? connectionStatus(new SignedOutError()) : connectionStatus(cause)
             if (next) yield* status(next)
-            const signedOut = isSignedOutCause(cause)
-            if (signedOut && resolvedWorkspace) {
-              clearPersistedRemote(resolvedWorkspace)
-              yield* cache.evict(`opencode-console:${resolvedWorkspace}`)
-            }
             yield* Effect.logWarning("failed to load OpenCode provider config", { cause })
             // Never reuse cached/snapshot Console config or policies after an explicit sign-out (including
             // `invalid_grant` refresh errors wrapped in `Integration.AuthorizationError`).
-            if (signedOut) {
+            if (workspaceSignedOut) {
               return {
                 remote: undefined,
                 connection,
                 organization: undefined,
                 workspace: resolvedWorkspace,
+                auth: currentAuth,
                 catalog: {},
               }
             }
@@ -472,13 +516,15 @@ export const OpencodePlugin = define<
             const sameWorkspace =
               IntegrationConnection.key(connection) === IntegrationConnection.key(snapshot.connection) &&
               resolvedWorkspace !== undefined &&
-              resolvedWorkspace === snapshot.workspace
+              resolvedWorkspace === snapshot.workspace &&
+              currentAuth === snapshot.auth
             if (sameWorkspace) {
               return {
                 remote: snapshot.remote,
                 connection,
                 organization: snapshot.organization,
                 workspace: snapshot.workspace,
+                auth: snapshot.auth,
                 catalog: snapshot.catalog,
               }
             }
@@ -486,14 +532,15 @@ export const OpencodePlugin = define<
               // First check SharedCache for the exact stored workspace (covers transient OAuth refresh failures
               // in a fresh location graph even when disk persistence is unavailable), then fall back to disk.
               const cached = yield* cache.peek<
-                { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined } | { readonly failed: unknown }
+                { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
               >(`opencode-console:${resolvedWorkspace}`)
-              if (cached && "remote" in cached && cached.remote) {
+              if (cached && "remote" in cached && cached.remote && cached.auth === currentAuth) {
                 return {
                   remote: { ...cached.remote, instructions: [], skills: [] },
                   connection,
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
+                auth: currentAuth,
                   catalog: {},
                 }
               }
@@ -504,6 +551,7 @@ export const OpencodePlugin = define<
                   connection,
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
+                auth: currentAuth,
                   catalog: {},
                 }
               }
@@ -513,6 +561,7 @@ export const OpencodePlugin = define<
               connection,
               organization: undefined,
               workspace: resolvedWorkspace,
+              auth: currentAuth,
               catalog: {},
             }
           }),
@@ -559,7 +608,14 @@ export const OpencodePlugin = define<
           // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
           info: { ...next.remote, websearch: undefined },
         })
-      const { committed, result } = yield* integrate(document, matchesActive(next))
+      const verify = matchesActive(next).pipe(
+        Effect.map((active) => {
+          if (!active || !next.workspace) return active
+          const currentAuth = auth.get(next.workspace)
+          return currentAuth === next.auth && !(next.remote && currentAuth?.signedOut)
+        }),
+      )
+      const { committed, result } = yield* integrate(document, verify)
       if (!committed) return false
       const allowed = result._tag === "Applied"
       yield* syncInstructionsAndSkills(next, allowed)
@@ -690,7 +746,7 @@ export const OpencodePlugin = define<
       loading.withPermit(
         Effect.gen(function* () {
           const next = yield* load(maxAge)
-          if (!Equal.equals(snapshot, next)) yield* apply(next)
+          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
         }),
       )
     // Annotated for the same reason `check` is: `apply` re-registers the hooks that call this.
@@ -698,7 +754,7 @@ export const OpencodePlugin = define<
       loading.withPermit(
         Effect.gen(function* () {
           const next = yield* load(Duration.seconds(30), true).pipe(Effect.timeout(Duration.seconds(8)))
-          if (!Equal.equals(snapshot, next)) yield* apply(next)
+          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
         }),
       )
 

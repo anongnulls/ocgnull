@@ -985,6 +985,176 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     }),
   )
 
+  it.effect("rejects stale Console snapshots on refresh and deferred publication across sign-out", () =>
+    withEnv({ OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH: undefined }, () =>
+      Effect.gen(function* () {
+        let mode: "active" | "signed-out" | "unavailable" = "active"
+        const modelID = "shared-signout-model"
+        const handler = (req: Request) => {
+          if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+          if (mode === "signed-out") return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+          if (mode === "unavailable") return new Response(null, { status: 520 })
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: "OpenCode Go",
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                models: { [modelID]: { name: modelID } },
+              },
+            },
+          })
+        }
+        const bus = yield* Bus.Service
+        const credentials = yield* Credential.Service
+        const database = yield* Database.Service
+        const cache = yield* SharedCache.Service
+        const created = yield* credentials.create({
+          integrationID: Integration.ID.make("opencode"),
+          value: Credential.Key.make({
+            type: "key",
+            key: "sk_shared_signout",
+            metadata: { server: "http://127.0.0.1:19986", orgID: "wrk_shared_signout" },
+          }),
+        })
+        const visible = (models: Model.Interface) =>
+          models.available().pipe(Effect.map((list) => list.some((item) => item.id === modelID)))
+        yield* addPlugin().pipe(inProcess(handler))
+        const existing = yield* Model.Service
+        expect(yield* visible(existing)).toBe(true)
+        const otherLayer = makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, cache)),
+        ])
+        const verifying = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        let obsoleteVerified: boolean | undefined
+        let delayedOnce = false
+        const delayed = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const config = yield* Config.Service
+            const wrapped = Config.Service.of({
+              ...config,
+              integration: (id, document, verify) => {
+                if (delayedOnce || !document || !verify) return config.integration!(id, document, verify)
+                delayedOnce = true
+                return config.integration!(
+                  id,
+                  document,
+                  Effect.gen(function* () {
+                    verifying.resolve()
+                    yield* Effect.promise(() => release.promise)
+                    obsoleteVerified = yield* verify
+                    return obsoleteVerified
+                  }),
+                )
+              },
+            })
+            yield* addPlugin().pipe(inProcess(handler), Effect.provideService(Config.Service, wrapped))
+          }).pipe(Effect.provide(otherLayer)),
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.promise(() => verifying.promise)
+        mode = "signed-out"
+        yield* cache.expire
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            yield* drain
+            expect(yield* cache.peek(`opencode-console:${JSON.stringify(["http://127.0.0.1:19986", `credential:${created.id}`, "wrk_shared_signout"])}`)).toBeUndefined()
+          }).pipe(Effect.provide(otherLayer)),
+        )
+        expect(yield* visible(existing)).toBe(true)
+        const refresh = bus.publish(
+          Credential.Event.Switched,
+          { integrationID: Integration.ID.make("opencode"), credentialID: created.id },
+          { global: true },
+        )
+        mode = "unavailable"
+        yield* refresh
+        yield* drain
+        expect(yield* visible(existing)).toBe(false)
+        mode = "active"
+        yield* cache.expire
+        yield* refresh
+        yield* drain
+        expect(yield* visible(existing)).toBe(true)
+        release.resolve()
+        yield* Fiber.join(delayed)
+        expect(obsoleteVerified).toBe(false)
+      }),
+    ),
+  )
+
+  it.effect("retries the same Console document after a verified publication fails", () =>
+    Effect.gen(function* () {
+      const initialID = "publication-initial"
+      const candidateID = "publication-candidate"
+      let modelID = initialID
+      let candidateAttempts = 0
+      let candidateVerified = false
+      const handler = (req: Request) =>
+        new URL(req.url).pathname === "/api/v2/config"
+          ? Response.json({
+              providers: {
+                "opencode-go": {
+                  name: "OpenCode Go",
+                  package: "@opencode/ai/providers/openai-compatible",
+                  settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                  models: { [modelID]: { name: modelID } },
+                },
+              },
+            })
+          : new Response(null, { status: 404 })
+      const credentials = yield* Credential.Service
+      yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_publication_retry",
+          metadata: { server: "http://127.0.0.1:19987", orgID: "wrk_publication_retry", orgName: "Retry" },
+        }),
+      })
+      const config = yield* Config.Service
+      const publish = Config.Service.of({
+        ...config,
+        integration: (integrationID, document, verify) =>
+          Effect.gen(function* () {
+            if (document?.info.providers?.["opencode-go"]?.models?.[candidateID] && ++candidateAttempts === 1) {
+              candidateVerified = verify ? yield* verify : false
+              return { _tag: "Failed" as const }
+            }
+            return yield* config.integration!(integrationID, document, verify)
+          }),
+      })
+
+      yield* withEnv({ OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH: "1" }, () =>
+        Effect.gen(function* () {
+          yield* addPlugin().pipe(inProcess(handler), Effect.provideService(Config.Service, publish))
+          const models = yield* Model.Service
+          const visible = (id: string) =>
+            models.available().pipe(Effect.map((list) => list.some((item) => item.id === id)))
+          expect(yield* visible(initialID)).toBe(true)
+
+          modelID = candidateID
+          yield* TestClock.adjust("7 minutes")
+          yield* drain
+          expect(candidateAttempts).toBe(1)
+          expect(candidateVerified).toBe(true)
+          expect(yield* visible(initialID)).toBe(true)
+          expect(yield* visible(candidateID)).toBe(false)
+
+          yield* TestClock.adjust("7 minutes")
+          yield* drain
+          expect(candidateAttempts).toBe(2)
+          expect(yield* visible(candidateID)).toBe(true)
+          expect(yield* visible(initialID)).toBe(false)
+        }),
+      )
+    }),
+  )
+
   it.effect("direct 401 SignedOutError clears cached Console config and Config.integration Failed does not advance snapshot", () =>
     Effect.gen(function* () {
       let configMode: "ok" | "401" = "ok"
