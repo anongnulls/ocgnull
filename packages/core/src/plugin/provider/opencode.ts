@@ -161,16 +161,20 @@ function oauth(http: HttpClient.HttpClient) {
           { client_id: activeClientID, supports_org_scope: true },
           Device,
         )
-        const verification = yield* Effect.try({
-          try: () => {
-            const url = new URL(device.verification_uri_complete, `${server}/`)
-            if (url.protocol === "https:") return url
-            if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return url
-            throw new Error("expected HTTPS (HTTP is only permitted for loopback)")
+        const serverUrl = new URL(server)
+        const verification = yield* redirectTarget(
+          HttpClientRequest.get(`${server}/`),
+          device.verification_uri_complete,
+          {
+            allowedOrigins: new Set(consoleOrigins(server)),
+            allowLoopback: serverUrl.protocol === "http:" && isLoopbackHost(serverUrl.hostname),
           },
-          catch: (cause) =>
-            new Error(`Invalid device verification URL: ${cause instanceof Error ? cause.message : String(cause)}`),
-        })
+        ).pipe(
+          Effect.mapError(
+            (cause) =>
+              new Error(`Invalid device verification URL: ${cause instanceof Error ? cause.message : String(cause)}`),
+          ),
+        )
         const now = yield* Clock.currentTimeMillis
         const expiresAt = now + Math.max(0, device.expires_in) * 1000
         return {

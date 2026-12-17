@@ -98,9 +98,14 @@ export interface SanitizeOptions {
 export function sanitizeRemote(info: Remote, options: SanitizeOptions = {}): Remote {
   const servers = info.mcp?.servers
   const allowedOrigins = new Set(options.allowedOrigins ?? [])
-  const sanitizeHeaders = (headers: Readonly<Record<string, string>> | undefined) =>
-    headers &&
-    Object.fromEntries(Object.entries(headers).filter(([, value]) => !/\{identity:/i.test(value)))
+  const sanitizeHeaders = (headers: Readonly<Record<string, unknown>> | undefined) => {
+    if (!headers || typeof headers !== "object" || Array.isArray(headers)) return undefined
+    return Object.fromEntries(
+      Object.entries(headers).filter(
+        ([, value]) => typeof value === "string" && !/\{identity:/i.test(value),
+      ),
+    ) as Record<string, string>
+  }
   const sanitizeSettings = <Value>(settings: Readonly<Record<string, Value>> | undefined) => {
     if (settings === undefined) return { settings: undefined, rejected: false }
     let rejected = false

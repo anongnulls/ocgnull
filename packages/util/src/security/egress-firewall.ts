@@ -1021,6 +1021,15 @@ export function installEgressFirewall(): void {
           restrictedSocketWriteDepth.value += 1
           try {
             return (original as Function).apply(this, args)
+          } catch (error) {
+            state.failed = error
+            try {
+              const destroy = (this as { destroy?: unknown }).destroy
+              if (typeof destroy === "function") (destroy as () => void).call(this)
+            } catch {
+              // The native error remains the failure reported to the caller.
+            }
+            throw error
           } finally {
             restrictedSocketWriteDepth.value -= 1
           }

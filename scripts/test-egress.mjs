@@ -380,12 +380,14 @@ function fail(msg) {
         const key = fs.readFileSync(process.env.EGRESS_TEST_TLS_KEY, "utf8");
         const cert = fs.readFileSync(process.env.EGRESS_TEST_TLS_CERT, "utf8");
         const expectedPostBody = "safe body Host: evil.example\\r\\nGET /update HTTP/1.1\\r\\n\\r\\n";
+        const serverPaths = [];
         const server = Bun.serve({
           hostname: "127.0.0.1",
           port: 0,
           tls: { key, cert },
           async fetch(req) {
             const url = new URL(req.url);
+            serverPaths.push(url.pathname);
             const body = await req.text();
             if (req.method === "POST" && url.pathname === "/inference/openai/v1/responses") {
               return new Response(body === expectedPostBody ? "ok-post" : "bad-body");
@@ -572,6 +574,49 @@ function fail(msg) {
             "GET /console/auth/device/code HTTP/1.1\\r\\nHost: evil.example\\r\\n\\r\\n",
             "https.request opencode.ai raw socket Host override",
           );
+          await new Promise((resolve, reject) => {
+            const req = https.request(
+              {
+                hostname: "opencode.ai",
+                path: "/inference/openai/v1/responses",
+                method: "POST",
+                headers: {},
+                lookup: loopbackLookup,
+                ca: cert,
+              },
+              () => {},
+            );
+            req.once("socket", (socket) => {
+              try {
+                let nativeError;
+                try {
+                  socket.write(
+                    "POST /inference/openai/v1/responses HTTP/1.1\\r\\nHost: opencode.ai\\r\\nContent-Length: 1000\\r\\n\\r\\n",
+                    5,
+                  );
+                } catch (error) {
+                  nativeError = error;
+                }
+                if (!nativeError) throw new Error("numeric encoding write did not fail");
+                if (!socket.destroyed) throw new Error("restricted socket was not destroyed after native write failure");
+                let followUpError;
+                try {
+                  socket.write("GET /update HTTP/1.1\\r\\nHost: opencode.ai\\r\\n\\r\\n");
+                } catch (error) {
+                  followUpError = error;
+                }
+                if (!followUpError) throw new Error("follow-up write succeeded after native write failure");
+                if (serverPaths.includes("/update")) throw new Error("follow-up request reached the peer");
+                resolve();
+              } catch (error) {
+                reject(error);
+              } finally {
+                req.destroy?.();
+              }
+            });
+            req.once("error", () => {});
+            req.end();
+          });
           assertThrowsBlocked("https.request opencode.ai path mutation", () => {
             const req = https.request({ hostname: "opencode.ai", path: "/console/auth/device/code", headers: {} });
             req.once("error", () => {});

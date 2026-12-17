@@ -57,7 +57,7 @@ export const layer = Layer.effect(
         workspace: {
           id: workspaceID,
           ...(typeof credential.metadata?.orgName === "string" ? { name: credential.metadata.orgName } : {}),
-          usageURL: `${server}/${workspaceID}/activity/overview`,
+          usageURL: `${server}/${encodeURIComponent(workspaceID)}/activity/overview`,
         },
         ...(go === undefined ? {} : { go }),
         budgets,

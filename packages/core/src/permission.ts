@@ -394,6 +394,25 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const existing = pending.get(input.requestID)
           if (!existing) return yield* new NotFoundError({ requestID: input.requestID })
+          let approval: { readonly save?: readonly string[] } | undefined
+          if (input.reply !== "reject") {
+            // Policy can change while a prompt is pending (for example, a Console deny rule arrives).
+            // Recheck this exact request before releasing the waiting tool or saving a broad approval.
+            const current = yield* evaluateInput({ ...existing.request, agent: existing.agent }).pipe(
+              Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
+            )
+            if (!current || current.effect === "deny") {
+              yield* bus.publish(Permission.Event.Replied, {
+                sessionID: existing.request.sessionID,
+                requestID: existing.request.id,
+                reply: "reject",
+              })
+              yield* Deferred.fail(existing.deferred, new DeclinedError())
+              pending.delete(input.requestID)
+              return
+            }
+            approval = current
+          }
           yield* bus.publish(Permission.Event.Replied, {
             sessionID: existing.request.sessionID,
             requestID: existing.request.id,
@@ -424,16 +443,20 @@ const layer = Layer.effect(
             return
           }
 
-          if (input.reply === "always" && existing.request.save?.length) {
+          const savedResources =
+            input.reply === "always" && existing.request.save?.length && approval?.save !== undefined
+              ? existing.request.save
+              : undefined
+          if (savedResources?.length) {
             yield* saved.add({
               projectID: location.project.id,
               action: existing.request.action,
-              resources: existing.request.save,
+              resources: savedResources,
             })
           }
           yield* Deferred.succeed(existing.deferred, undefined)
           pending.delete(input.requestID)
-          if (input.reply !== "always" || !existing.request.save?.length) return
+          if (!savedResources?.length) return
 
           for (const [id, item] of pending) {
             if (item.request.metadata?.required === true) continue

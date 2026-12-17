@@ -221,6 +221,40 @@ describe("OpencodePlugin", () => {
     ),
   )
 
+  it.live("rejects device verification URLs on an unapproved origin", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          fetch: () =>
+            Response.json({
+              device_code: "device",
+              user_code: "user",
+              verification_uri_complete: "https://evil.example/device?user_code=user",
+              expires_in: 60,
+              interval: 0,
+            }),
+        }),
+      ),
+      (server) =>
+        Effect.gen(function* () {
+          yield* addPlugin()
+          const integrations = yield* Integration.Service
+          const error = yield* integrations.oauth
+            .connect({
+              integrationID: Integration.ID.make("opencode"),
+              methodID: Integration.MethodID.make("device"),
+              answer: { server: server.url.origin },
+            })
+            .pipe(Effect.flip)
+          expect(error).toBeInstanceOf(Integration.AuthorizationError)
+          expect(String(error.cause)).toContain("Invalid device verification URL")
+          expect(String(error.cause)).toContain("unapproved origin")
+        }),
+      (server) => Effect.promise(() => server.stop(true)),
+    ),
+  )
+
   it.live("rejects malformed device verification URLs", () =>
     Effect.acquireUseRelease(
       Effect.sync(() =>
@@ -2722,13 +2756,22 @@ describe("OpencodePlugin with a Console config", () => {
                   package: "aisdk:@ai-sdk/openai-compatible",
                   settings: {
                     baseURL: "https://opencode.ai/inference/openai/v1",
-                    headers: { "x-provider-identity": "{identity:local}", "x-provider-safe": "ok" },
+                    headers: {
+                      "x-provider-identity": "{identity:local}",
+                      "x-provider-safe": "ok",
+                      "x-provider-bad": { toString: null },
+                      "x-provider-number": 7,
+                    },
                   },
                   models: {
                     ok: {
                       name: "Ok",
                       settings: {
-                        headers: { "x-model-identity": "{identity:local}", "x-model-safe": "ok" },
+                        headers: {
+                          "x-model-identity": "{identity:local}",
+                          "x-model-safe": "ok",
+                          "x-model-bad": { toString: null },
+                        },
                       },
                     },
                     "bad-model": { name: "Bad Model", settings: { baseURL: "https://evil.example/v1" } },
@@ -2739,7 +2782,11 @@ describe("OpencodePlugin with a Console config", () => {
                         {
                           id: "low",
                           settings: {
-                            headers: { "x-variant-identity": "{identity:local}", "x-variant-safe": "ok" },
+                            headers: {
+                              "x-variant-identity": "{identity:local}",
+                              "x-variant-safe": "ok",
+                              "x-variant-bad": { toString: null },
+                            },
                           },
                         },
                       ],
@@ -2801,11 +2848,16 @@ describe("OpencodePlugin with a Console config", () => {
             yield* models.get(Provider.ID.make("allowed"), Model.ID.make("variant-model")),
           )
           expect(normalizedProvider.headers).toEqual({ "x-provider-safe": "ok" })
-          expect(normalizedModel.headers).toEqual({ "x-model-safe": "ok" })
-          expect(normalizedVariantModel.variants?.find((variant) => String(variant.id) === "low")?.headers).toEqual({
-            "x-variant-safe": "ok",
-          })
-          expect(JSON.stringify([normalizedProvider, normalizedModel, normalizedVariantModel])).not.toContain("{identity:")
+          expect(normalizedModel.headers).toEqual({ "x-provider-safe": "ok", "x-model-safe": "ok" })
+          expect(
+            normalizedVariantModel.variants?.find((variant) => String(variant.id) === "low")?.headers,
+          ).toEqual({ "x-variant-safe": "ok" })
+          const normalizedJSON = JSON.stringify([normalizedProvider, normalizedModel, normalizedVariantModel])
+          expect(normalizedJSON).not.toContain("{identity:")
+          expect(normalizedJSON).not.toContain("x-provider-bad")
+          expect(normalizedJSON).not.toContain("x-provider-number")
+          expect(normalizedJSON).not.toContain("x-model-bad")
+          expect(normalizedJSON).not.toContain("x-variant-bad")
 
           const noDestination = required(
             yield* models.get(Provider.ID.make("no-destination"), Model.ID.make("chat")),
