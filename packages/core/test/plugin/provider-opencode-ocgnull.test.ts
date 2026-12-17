@@ -1065,7 +1065,8 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             expect(yield* cache.peek(`opencode-console:${JSON.stringify(["http://127.0.0.1:19986", `credential:${created.id}`, "wrk_shared_signout"])}`)).toBeUndefined()
           }).pipe(Effect.provide(otherLayer)),
         )
-        expect(yield* visible(existing)).toBe(true)
+        yield* drain
+        expect(yield* visible(existing)).toBe(false)
         const refresh = bus.publish(
           Credential.Event.Switched,
           { integrationID: Integration.ID.make("opencode"), credentialID: created.id },
@@ -1140,18 +1141,134 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           modelID = candidateID
           yield* TestClock.adjust("7 minutes")
           yield* drain
-          expect(candidateAttempts).toBe(1)
-          expect(candidateVerified).toBe(true)
-          expect(yield* visible(initialID)).toBe(true)
-          expect(yield* visible(candidateID)).toBe(false)
-
-          yield* TestClock.adjust("7 minutes")
-          yield* drain
           expect(candidateAttempts).toBe(2)
+          expect(candidateVerified).toBe(true)
           expect(yield* visible(candidateID)).toBe(true)
           expect(yield* visible(initialID)).toBe(false)
         }),
       )
+    }),
+  )
+
+  it.effect("retries publication after an initial Config.integration reload failure", () =>
+    Effect.gen(function* () {
+      let attempts = 0
+      const handler = (req: Request) =>
+        new URL(req.url).pathname === "/api/v2/config"
+          ? Response.json({
+              policies: [{ action: "provider.use", resource: "openai", effect: "deny" }],
+              providers: {
+                "opencode-go": {
+                  name: "OpenCode Go",
+                  package: "@opencode/ai/providers/openai-compatible",
+                  settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+                  models: { "retry-initial-model": { name: "Retry Initial Model" } },
+                },
+              },
+            })
+          : new Response(null, { status: 404 })
+      yield* withEnv({ OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH: undefined }, () =>
+        Effect.gen(function* () {
+          const credentials = yield* Credential.Service
+          yield* credentials.create({
+            integrationID: Integration.ID.make("opencode"),
+            value: Credential.Key.make({
+              type: "key",
+              key: "sk_retry_initial",
+              metadata: { server: "http://127.0.0.1:19984", orgID: "wrk_retry_initial", orgName: "Retry Initial" },
+            }),
+          })
+          const config = yield* Config.Service
+          const flaky = Config.Service.of({
+            ...config,
+            integration: (integrationID, document, verify) => {
+              if (++attempts === 1) return Effect.succeed({ _tag: "Failed" as const })
+              return config.integration!(integrationID, document, verify)
+            },
+          })
+          yield* addPlugin().pipe(inProcess(handler), Effect.provideService(Config.Service, flaky))
+          const models = yield* Model.Service
+          expect((yield* models.available()).some((m) => m.id === "retry-initial-model")).toBe(false)
+          yield* TestClock.adjust("1 second")
+          yield* drain
+          expect(attempts).toBe(2)
+          expect((yield* models.available()).some((m) => m.id === "retry-initial-model")).toBe(true)
+          const entries = yield* config.entries()
+          expect(
+            entries.flatMap((entry) => entry.info.policies ?? []).some(
+              (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "deny",
+            ),
+          ).toBe(true)
+        }),
+      )
+    }),
+  )
+
+  it.effect("persists sign-out revocation across cold restarts and outages", () =>
+    Effect.gen(function* () {
+      let mode: "active" | "signed-out" | "unavailable" = "active"
+      const handler = (req: Request) => {
+        if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+        if (mode === "signed-out") return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+        if (mode === "unavailable") return new Response(null, { status: 520 })
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "revocation-model": { name: "Revocation Model" } },
+            },
+          },
+        })
+      }
+      const credID = Credential.ID.create()
+      const server = "http://127.0.0.1:19983"
+      const orgID = "wrk_revocation"
+      const workspace = JSON.stringify([server, `credential:${credID}`, orgID])
+      const cacheRoot = path.join(Global.Path.cache, "opencode-console")
+      const remoteFile = path.join(cacheRoot, `${Hash.sha256(workspace)}.json`)
+      const markerFile = path.join(cacheRoot, `${Hash.sha256(workspace)}.signed-out`)
+      const freshGraph = () =>
+        Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const credentials = yield* Credential.Service
+              yield* credentials.create({
+                id: credID,
+                integrationID: Integration.ID.make("opencode"),
+                value: Credential.Key.make({
+                  type: "key",
+                  key: "sk_revocation",
+                  metadata: { server, orgID, orgName: "Revocation" },
+                }),
+              })
+              yield* addPlugin().pipe(inProcess(handler))
+              const models = yield* Model.Service
+              return (yield* models.available()).some((m) => m.id === "revocation-model")
+            }).pipe(Effect.provide(makePluginTestLayer())),
+          ),
+        )
+      try {
+        fs.rmSync(remoteFile, { force: true })
+        fs.rmSync(markerFile, { force: true })
+        expect(await freshGraph()).toBe(true)
+        expect(fs.existsSync(remoteFile)).toBe(true)
+        mode = "signed-out"
+        expect(await freshGraph()).toBe(false)
+        expect(fs.existsSync(markerFile)).toBe(true)
+        expect(fs.existsSync(remoteFile)).toBe(false)
+        // A cold start with a saved credential and a failed Console read must honor the persisted revocation.
+        mode = "unavailable"
+        expect(await freshGraph()).toBe(false)
+        // Successful reauthentication clears the revocation and restores access.
+        mode = "active"
+        expect(await freshGraph()).toBe(true)
+        expect(fs.existsSync(markerFile)).toBe(false)
+      } finally {
+        fs.rmSync(remoteFile, { force: true })
+        fs.rmSync(markerFile, { force: true })
+      }
     }),
   )
 

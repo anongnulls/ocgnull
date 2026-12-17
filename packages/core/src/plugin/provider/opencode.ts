@@ -97,6 +97,10 @@ type ConsoleCacheResult =
   | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
 const workspaceAuth = new WeakMap<SharedCache.Interface, Map<string, WorkspaceAuth>>()
 const staleConsoleConfig = Symbol("stale Console config")
+type PublishOutcome = "published" | "stale" | "retry"
+const ConsoleEvent = {
+  SignedOut: Bus.ephemeral({ type: "opencode.console.signed-out", schema: { workspace: Schema.String } }),
+}
 
 const signedOutMessage = "Reconnect OpenCode Console to continue"
 const ssoMessage = (organization: string | undefined) =>
@@ -241,8 +245,10 @@ export const OpencodePlugin = define<
     const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
       if (auth.get(workspace) !== previous || previous?.signedOut) return
       auth.set(workspace, { signedOut: true })
+      persistSignedOut(workspace)
       clearPersistedRemote(workspace)
       yield* cache.evict(`opencode-console:${workspace}`)
+      yield* bus.publish(ConsoleEvent.SignedOut, { workspace }, { global: true })
     })
     const scope = yield* Scope.Scope
     const loading = Semaphore.makeUnsafe(1)
@@ -273,7 +279,10 @@ export const OpencodePlugin = define<
     // Deferred refresh triggered when a workspace identity changes (e.g. OAuth rotation into a new org
     // or a credential switch during an in-flight Config reload).
     const orgRefresh = yield* FiberHandle.make<void, never>()
+    const integrationRetry = yield* FiberHandle.make<void, never>()
+    let integrationRetryAttempt = 0
     let scheduleWorkspaceRefresh: () => Effect.Effect<void> = () => Effect.void
+    let scheduleIntegrationRetry: () => Effect.Effect<void> = () => Effect.void
 
     // Reads the stored workspace identity (server, connection key, orgID) without triggering OAuth token refresh.
     const storedWorkspace = Effect.fnUntraced(function* (connection: ActiveConnection) {
@@ -368,6 +377,11 @@ export const OpencodePlugin = define<
           resolvedWorkspace = workspace
           resolvedOrg = organizationName(credential)
           let configAuth = auth.get(workspace)
+          if (!configAuth && isPersistedSignedOut(workspace)) {
+            configAuth = { signedOut: true }
+            auth.set(workspace, configAuth)
+            clearPersistedRemote(workspace)
+          }
           // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
           // holds back the config and its policies. `SharedCache` already logs the failure.
           const list = <A>(name: string, load: Effect.Effect<ReadonlyArray<A>, unknown>) =>
@@ -387,7 +401,10 @@ export const OpencodePlugin = define<
                   Effect.map((remote) => {
                     // A request started before a sign-out cannot republish its result.
                     if (auth.get(workspace) !== atStart) return { failed: staleConsoleConfig }
-                    if (remote && atStart?.signedOut) auth.set(workspace, { signedOut: false })
+                    if (atStart?.signedOut) {
+                      auth.set(workspace, { signedOut: false })
+                      clearPersistedSignedOut(workspace)
+                    }
                     return { remote, auth: auth.get(workspace) }
                   }),
                   Effect.catch((cause): Effect.Effect<ConsoleCacheResult, unknown> => {
@@ -411,11 +428,15 @@ export const OpencodePlugin = define<
                 configAuth = result.auth
                 return Effect.succeed(result.remote)
               }),
-              Effect.tap((remote) =>
+              Effect.flatMap((remote) =>
+                // Re-check the authorization generation synchronously at the disk write itself so a sign-out
+                // cannot delete the cache and then let a waiter that passed an earlier check restore it.
                 Effect.sync(() => {
+                  if (auth.get(workspace) !== configAuth) return false
                   if (remote) persistRemote(workspace, remote)
                   else clearPersistedRemote(workspace)
-                }),
+                  return true
+                }).pipe(Effect.flatMap((written) => (written ? Effect.succeed(remote) : Effect.fail(staleConsoleConfig)))),
               ),
               Effect.flatMap((remote) =>
                 remote?.lists && allowRemoteLists
@@ -540,7 +561,7 @@ export const OpencodePlugin = define<
                   connection,
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
-                auth: currentAuth,
+                  auth: currentAuth,
                   catalog: {},
                 }
               }
@@ -551,7 +572,7 @@ export const OpencodePlugin = define<
                   connection,
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
-                auth: currentAuth,
+                  auth: currentAuth,
                   catalog: {},
                 }
               }
@@ -592,8 +613,16 @@ export const OpencodePlugin = define<
       integrated = result._tag === "Cleared" ? undefined : result.document
       return { committed: true as const, result }
     })
+    const owns = (next: typeof snapshot) =>
+      matchesActive(next).pipe(
+        Effect.map((active) => {
+          if (!active || !next.workspace) return active
+          const currentAuth = auth.get(next.workspace)
+          return currentAuth === next.auth && !(next.remote && currentAuth?.signedOut)
+        }),
+      )
     // Policies and providers ride on the snapshot, so a credential switch, disconnect, or 404 replaces them too.
-    const publish = Effect.fnUntraced(function* (next: typeof snapshot) {
+    const publish = Effect.fnUntraced(function* (next: typeof snapshot): Effect.fn.Return<PublishOutcome> {
       // The config merges as one integration document, which config loads right after managed policies.
       const document =
         next.remote &&
@@ -608,18 +637,16 @@ export const OpencodePlugin = define<
           // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
           info: { ...next.remote, websearch: undefined },
         })
-      const verify = matchesActive(next).pipe(
-        Effect.map((active) => {
-          if (!active || !next.workspace) return active
-          const currentAuth = auth.get(next.workspace)
-          return currentAuth === next.auth && !(next.remote && currentAuth?.signedOut)
-        }),
-      )
-      const { committed, result } = yield* integrate(document, verify)
-      if (!committed) return false
+      const { committed, result } = yield* integrate(document, owns(next))
+      if (!committed || result._tag === "Failed") {
+        // A superseded workspace or authorization generation should reload the active state; a reload failure
+        // while this snapshot is still current is retried so newly fetched policies cannot remain unapplied.
+        return (yield* owns(next)) ? "retry" : "stale"
+      }
+      integrationRetryAttempt = 0
       const allowed = result._tag === "Applied"
       yield* syncInstructionsAndSkills(next, allowed)
-      return true
+      return "published"
     })
     const syncInstructionsAndSkills = (next: typeof snapshot, allowed: boolean) => {
       const remote = allowed && process.env.OCGNULL_ALLOW_REMOTE_CONFIG_URLS === "1" ? next.remote : undefined
@@ -691,7 +718,8 @@ export const OpencodePlugin = define<
     })
 
     const initial = yield* load()
-    if (yield* publish(initial)) {
+    const initialOutcome = yield* publish(initial)
+    if (initialOutcome === "published") {
       snapshot = initial
     }
     yield* ctx.provider.transform((providers) => {
@@ -727,7 +755,15 @@ export const OpencodePlugin = define<
     const apply = Effect.fn("OpencodePlugin.apply")(function* (next: typeof snapshot) {
       // Coordinate workspace identity validation with Config.integration's reload lock so a completed load
       // for a previous account or org can never commit stale policies or providers.
-      if (!(yield* publish(next))) return
+      const outcome = yield* publish(next)
+      if (outcome === "stale") {
+        yield* scheduleWorkspaceRefresh()
+        return outcome
+      }
+      if (outcome === "retry") {
+        yield* scheduleIntegrationRetry()
+        return outcome
+      }
       snapshot = next
       yield* guard(next)
       yield* Effect.all(
@@ -739,6 +775,7 @@ export const OpencodePlugin = define<
       if (!(yield* matchesActive(next))) {
         yield* scheduleWorkspaceRefresh()
       }
+      return outcome
     })
     const refresh = () => loading.withPermit(load().pipe(Effect.andThen(apply)))
     // Annotated: `apply` re-registers the hooks that call `check`, which would otherwise make inference circular.
@@ -757,6 +794,27 @@ export const OpencodePlugin = define<
           if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
         }),
       )
+    scheduleIntegrationRetry = () =>
+      FiberHandle.run(
+        integrationRetry,
+        Effect.gen(function* () {
+          while (true) {
+            const attempt = integrationRetryAttempt
+            integrationRetryAttempt += 1
+            const delay = Math.min(60_000, 1_000 * 2 ** Math.min(attempt, 6))
+            yield* Effect.sleep(Duration.millis(delay))
+            const done = yield* loading.withPermit(
+              Effect.gen(function* () {
+                const next = yield* load()
+                if (snapshot.auth === next.auth && Equal.equals(snapshot, next)) return true
+                return (yield* apply(next)) !== "retry"
+              }),
+            )
+            if (done) return
+          }
+        }),
+        { onlyIfMissing: true },
+      ).pipe(Effect.asVoid)
 
     // Console inference rejects a missing SSO sign-in with a generic 401/403. Re-check the Console config, which
     // reports the reason, and replace the response with instructions when the connection needs the user.
@@ -824,6 +882,37 @@ export const OpencodePlugin = define<
     })
     scheduleWorkspaceRefresh = () =>
       FiberHandle.run(orgRefresh, refresh().pipe(Effect.andThen(poll()))).pipe(Effect.asVoid)
+    if (initialOutcome === "retry") {
+      yield* scheduleIntegrationRetry()
+    } else if (initialOutcome === "stale") {
+      yield* scheduleWorkspaceRefresh()
+    }
+    yield* bus.subscribe(ConsoleEvent.SignedOut).pipe(
+      Stream.filter((event) => event.data.workspace === snapshot.workspace),
+      Stream.runForEach((event) =>
+        Effect.gen(function* () {
+          const workspace = event.data.workspace
+          const currentAuth = auth.get(workspace)
+          if (!currentAuth?.signedOut || snapshot.workspace !== workspace || snapshot.auth === currentAuth) return
+          yield* loading.withPermit(
+            Effect.gen(function* () {
+              const connection = yield* ctx.integration.connection.active("opencode")
+              const stored = yield* storedWorkspace(connection)
+              if (!stored || stored.workspace !== workspace || auth.get(workspace)?.signedOut !== true) return
+              yield* apply({
+                remote: undefined,
+                connection,
+                organization: undefined,
+                workspace,
+                auth: auth.get(workspace),
+                catalog: {},
+              })
+            }),
+          )
+        }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
     yield* bus.subscribe(Credential.Event.Updated).pipe(
       Stream.filter((event) => event.data.integrationID === "opencode"),
       Stream.runForEach(() =>
@@ -841,10 +930,11 @@ export const OpencodePlugin = define<
     )
     yield* ProviderRefresh.onSwitch("opencode", refresh().pipe(Effect.andThen(poll())))
     yield* ProviderRefresh.onSwitch("opencode-go", refresh().pipe(Effect.andThen(poll())))
-    // Reconcile once after subscriptions start in case another Location rotated org_id or switched
-    // credentials between initial load()/publish() and subscribing (critical when polling is disabled).
+    // Reconcile once after subscriptions start in case another Location rotated org_id, switched credentials
+    // or recorded a sign-out between initial load()/publish() and subscribing (critical when polling is disabled).
     const postSubscribe = yield* storedWorkspace(yield* ctx.integration.connection.active("opencode"))
-    if (postSubscribe?.workspace !== snapshot.workspace) {
+    const postAuth = postSubscribe ? auth.get(postSubscribe.workspace) : undefined
+    if (postSubscribe?.workspace !== snapshot.workspace || postAuth !== snapshot.auth) {
       yield* scheduleWorkspaceRefresh()
     }
     yield* poll()
@@ -1133,6 +1223,37 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): voi
   }
 }
 
+function persistedSignedOutPath(workspace: string): string {
+  const file = persistedRemotePath(workspace)
+  return file.slice(0, -".json".length) + ".signed-out"
+}
+
+function persistSignedOut(workspace: string): void {
+  try {
+    const file = persistedSignedOutPath(workspace)
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(file, JSON.stringify({ signedOut: true }), { encoding: "utf8", mode: 0o600 })
+  } catch {
+    // Best-effort durable revocation; in-process generation checks still block stale writes.
+  }
+}
+
+function clearPersistedSignedOut(workspace: string): void {
+  try {
+    fs.rmSync(persistedSignedOutPath(workspace), { force: true })
+  } catch {
+    // ignore
+  }
+}
+
+function isPersistedSignedOut(workspace: string): boolean {
+  try {
+    return fs.existsSync(persistedSignedOutPath(workspace))
+  } catch {
+    return false
+  }
+}
+
 function clearPersistedRemote(workspace: string): void {
   try {
     fs.rmSync(persistedRemotePath(workspace), { force: true })
@@ -1142,6 +1263,7 @@ function clearPersistedRemote(workspace: string): void {
 }
 
 function loadPersistedRemote(workspace: string): Effect.Effect<ConsoleConfig | undefined> {
+  if (isPersistedSignedOut(workspace)) return Effect.succeed(undefined)
   return Effect.try({
     try: () => JSON.parse(fs.readFileSync(persistedRemotePath(workspace), "utf8")),
     catch: () => undefined,
