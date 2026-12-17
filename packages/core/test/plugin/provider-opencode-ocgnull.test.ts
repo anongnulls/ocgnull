@@ -1901,6 +1901,97 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     expect(failedDisk.openaiAvailable).toBe(false)
   })
 
+  test("cold restart during Console outage fails closed after a failed policy persistence write", async () => {
+    let outage = false
+    const handler = async (req: Request) => {
+      const url = new URL(req.url)
+      if (url.pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+      if (outage) return new Response("console outage", { status: 520 })
+      return Response.json({
+        policies: [{ action: "provider.use", resource: "openai", effect: "deny" }],
+        providers: {
+          "opencode-go": {
+            name: "OpenCode Go",
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+            models: { "policy-loss-model": { name: "Policy Loss Model" } },
+          },
+        },
+      })
+    }
+
+    const credID = Credential.ID.create()
+    const server = "http://127.0.0.1:19988"
+    const orgID = "wrk_policy_loss"
+    const workspace = JSON.stringify([server, `credential:${credID}`, orgID, Hash.sha256("sk_policy_loss").slice(0, 16)])
+    const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+    fs.rmSync(cacheFile, { recursive: true, force: true })
+    // A directory at the target path makes persistRemote fail while the active session still gets its policy.
+    fs.mkdirSync(cacheFile, { recursive: true })
+
+    const runFreshGraph = () =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const credentials = yield* Credential.Service
+            yield* credentials.create({
+              id: credID,
+              integrationID: Integration.ID.make("opencode"),
+              value: Credential.Key.make({
+                type: "key",
+                key: "sk_policy_loss",
+                metadata: { server, orgID, orgName: "Policy Loss" },
+              }),
+            })
+            yield* addPlugin().pipe(inProcess(handler))
+            const config = yield* Config.Service
+            const models = yield* Model.Service
+            return {
+              policies: (yield* config.entries()).flatMap((entry) => entry.info.policies ?? []),
+              models: (yield* models.available()).map((model) => String(model.id)),
+            }
+          }).pipe(Effect.provide(makePluginTestLayer())),
+        ),
+      )
+
+    try {
+      const online = await runFreshGraph()
+      expect(
+        online.policies.some(
+          (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "deny",
+        ),
+      ).toBe(true)
+      expect(online.models).toContain("policy-loss-model")
+      expect(fs.statSync(cacheFile).isDirectory()).toBe(true)
+
+      // Fresh process, Console unreachable, and no persisted policy: fail closed instead of starting unrestrained.
+      outage = true
+      const offline = await runFreshGraph()
+      expect(offline.models).not.toContain("policy-loss-model")
+      for (const action of [
+        "provider.use",
+        "tool.use",
+        "experimental.tool.auto",
+        "experimental.permission.save",
+        "experimental.server.pair",
+        "integration.connect",
+        "integration.use",
+        "mcp.use",
+        "skill.use",
+        "plugin.use",
+        "websearch.use",
+      ]) {
+        expect(
+          offline.policies.some(
+            (policy) => policy.action === action && policy.resource === "*" && policy.effect === "deny",
+          ),
+        ).toBe(true)
+      }
+    } finally {
+      fs.rmSync(cacheFile, { recursive: true, force: true })
+    }
+  })
+
   test("persists Console config across fresh-graph cold restart outages and isolates it per workspace", async () => {
     let outage = false
     const handler = async (req: Request) => {

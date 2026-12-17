@@ -21,6 +21,7 @@ import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
 import { ConfigIntegration } from "../../config/integration.js"
 import { ConfigProviderPlugin } from "../../config/plugin/provider.js"
+import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { SkillFile } from "../../config/plugin/skill-file.js"
 import { ConsoleAccess } from "../../console-access.js"
 import { Credential } from "../../credential.js"
@@ -113,6 +114,24 @@ type PublishOutcome = "published" | "stale" | "retry"
 const ConsoleEvent = {
   SignedOut: Bus.ephemeral({ type: "opencode.console.signed-out", schema: { workspace: Schema.String } }),
 }
+// A connected Console workspace whose restrictions cannot be loaded on startup fails closed across every
+// operation a Console policy can deny, until the Console document or a persisted copy is available.
+const consolePolicyUnavailableActions: readonly ConfigPolicy.Action[] = [
+  "provider.use",
+  "tool.use",
+  "experimental.tool.auto",
+  "experimental.permission.save",
+  "experimental.server.pair",
+  "integration.connect",
+  "integration.use",
+  "mcp.use",
+  "skill.use",
+  "plugin.use",
+  "websearch.use",
+]
+const consolePolicyUnavailable = consolePolicyUnavailableActions.map(
+  (action): ConfigPolicy.Info => ({ action, resource: "*", effect: "deny" }),
+)
 
 const signedOutMessage = "Reconnect OpenCode Console to continue"
 const ssoMessage = (organization: string | undefined) =>
@@ -283,6 +302,8 @@ export const OpencodePlugin = define<
       // Connection that supplied each catalog provider's definitions, so switches hide stale endpoints immediately.
       catalogSources?: Readonly<Record<string, ActiveConnection>>
       directGoConnection?: ActiveConnection
+      // Connected Console workspace whose policy could not be established on startup; applies fail-closed policies.
+      policyUnavailable?: boolean
     } = { remote: undefined, connection: undefined, organization: undefined, workspace: undefined, catalog: {} }
     let instructions: InstructionDiscovery.File[] = []
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
@@ -478,11 +499,21 @@ export const OpencodePlugin = define<
                 // Re-check the authorization generation synchronously at the disk write itself so a sign-out
                 // cannot delete the cache and then let a waiter that passed an earlier check restore it.
                 Effect.sync(() => {
-                  if (auth.get(workspace) !== configAuth) return false
-                  if (remote) persistRemote(workspace, remote)
-                  else clearPersistedRemote(workspace)
-                  return true
-                }).pipe(Effect.flatMap((written) => (written ? Effect.succeed(remote) : Effect.fail(staleConsoleConfig)))),
+                  if (auth.get(workspace) !== configAuth) return undefined
+                  if (remote) return persistRemote(workspace, remote)
+                  clearPersistedRemote(workspace)
+                  return { persisted: true as const }
+                }).pipe(
+                  Effect.flatMap((outcome) => {
+                    if (outcome === undefined) return Effect.fail(staleConsoleConfig)
+                    if (!outcome.persisted)
+                      return Effect.logWarning(
+                        "failed to persist OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
+                        { cause: outcome.error },
+                      ).pipe(Effect.as(remote))
+                    return Effect.succeed(remote)
+                  }),
+                ),
               ),
               Effect.flatMap((remote) =>
                 remote?.lists && allowRemoteLists
@@ -598,6 +629,18 @@ export const OpencodePlugin = define<
               resolvedWorkspace === snapshot.workspace &&
               currentAuth === snapshot.auth
             if (sameWorkspace) {
+              if (snapshot.policyUnavailable)
+                return {
+                  remote: undefined,
+                  connection,
+                  organization: snapshot.organization,
+                  workspace: snapshot.workspace,
+                  auth: snapshot.auth,
+                  policyUnavailable: true,
+                  catalog: {},
+                  catalogSources: {},
+                  directGoConnection: undefined,
+                }
               const catalog = { ...snapshot.catalog }
               const catalogSources = { ...(snapshot.catalogSources ?? {}) }
               let directGoConnection = snapshot.directGoConnection
@@ -662,6 +705,17 @@ export const OpencodePlugin = define<
                   ...directGoFields(directGo),
                 }
               }
+              // A connected workspace with neither memory nor disk policy established on startup cannot be
+              // authorized safely. Withhold providers and publish fail-closed policies until Console answers.
+              return {
+                remote: undefined,
+                connection,
+                organization: resolvedOrg,
+                workspace: resolvedWorkspace,
+                auth: currentAuth,
+                policyUnavailable: true,
+                ...directGoFields(undefined),
+              }
             }
             {
               const directGo = yield* loadDirectGoCatalog(maxAge, force)
@@ -713,20 +767,34 @@ export const OpencodePlugin = define<
     // Policies and providers ride on the snapshot, so a credential switch, disconnect, or 404 replaces them too.
     const publish = Effect.fnUntraced(function* (next: typeof snapshot): Effect.fn.Return<PublishOutcome> {
       // The config merges as one integration document, which config loads right after managed policies.
+      const connection =
+        next.connection?.type === "credential"
+          ? { ...next.connection, id: Credential.ID.make(next.connection.id) }
+          : next.connection
       const document =
-        next.remote &&
-        next.connection &&
-        ConfigIntegration.make({
-          integrationID: Integration.ID.make("opencode"),
-          connection:
-            next.connection.type === "credential"
-              ? { ...next.connection, id: Credential.ID.make(next.connection.id) }
-              : next.connection,
-          organization: next.organization,
-          allowedOrigins: consoleOrigins(next.workspace ?? ""),
-          // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
-          info: { ...next.remote, websearch: undefined },
-        })
+        next.policyUnavailable && connection
+          ? ConfigIntegration.make({
+              integrationID: Integration.ID.make("opencode"),
+              connection,
+              organization: next.organization,
+              allowedOrigins: consoleOrigins(next.workspace ?? ""),
+              info: {
+                providers: undefined,
+                mcp: undefined,
+                policies: [...consolePolicyUnavailable],
+                websearch: undefined,
+              },
+            })
+          : next.remote &&
+            connection &&
+            ConfigIntegration.make({
+              integrationID: Integration.ID.make("opencode"),
+              connection,
+              organization: next.organization,
+              allowedOrigins: consoleOrigins(next.workspace ?? ""),
+              // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
+              info: { ...next.remote, websearch: undefined },
+            })
       const { committed, result } = yield* integrate(document, owns(next))
       if (!committed || result._tag === "Failed") {
         // A superseded workspace or authorization generation should reload the active state; a reload failure
@@ -1445,7 +1513,9 @@ function persistedRemotePath(workspace: string): string {
   return file
 }
 
-function persistRemote(workspace: string, remote: ConfigIntegration.Remote): void {
+type PersistOutcome = { readonly persisted: true } | { readonly persisted: false; readonly error: unknown }
+
+function persistRemote(workspace: string, remote: ConfigIntegration.Remote): PersistOutcome {
   const file = persistedRemotePath(workspace)
   const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
   try {
@@ -1462,13 +1532,16 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): voi
     const encoded = Schema.encodeSync(ConfigIntegration.Remote)(sanitized)
     fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
     fs.renameSync(tmp, file)
-  } catch {
+    return { persisted: true }
+  } catch (error) {
     try {
       fs.rmSync(tmp, { force: true })
     } catch {
       // ignore
     }
-    // Best-effort cache persistence; never fail active session loads on read-only cache roots.
+    // Tolerate a read-only cache for the active session, but report the lost durable protection so
+    // a later cold start can fail closed without a saved policy.
+    return { persisted: false, error }
   }
 }
 

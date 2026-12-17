@@ -2804,6 +2804,12 @@ describe("OpencodePlugin with a Console config", () => {
                   package: "aisdk:@ai-sdk/openai",
                   models: { chat: { name: "No Destination Chat" } },
                 },
+                "endpoint-only": {
+                  name: "Endpoint Only",
+                  package: "aisdk:@ai-sdk/openai",
+                  settings: { endpoint: "https://opencode.ai/inference/openai/v1" },
+                  models: { chat: { name: "Endpoint Only Chat" } },
+                },
               },
             })
           },
@@ -2823,7 +2829,12 @@ describe("OpencodePlugin with a Console config", () => {
           yield* addPlugin().pipe(inProcess(server))
 
           const info = required(yield* consoleDocument(config)).info
-          expect(Object.keys(info.providers ?? {}).toSorted()).toEqual(["allowed", "loopback", "no-destination"])
+          expect(Object.keys(info.providers ?? {}).toSorted()).toEqual([
+            "allowed",
+            "endpoint-only",
+            "loopback",
+            "no-destination",
+          ])
           const allowed = required(info.providers?.allowed)
           expect(allowed.settings?.baseURL).toBe("https://opencode.ai/inference/openai/v1")
           expect((allowed.settings as Record<string, unknown> | undefined)?.headers).toEqual({
@@ -2866,6 +2877,16 @@ describe("OpencodePlugin with a Console config", () => {
           expect(failure).toBeInstanceOf(Integration.AuthorizationError)
           if (!(failure instanceof Integration.AuthorizationError)) throw new Error("Expected AuthorizationError")
           expect(String(failure.cause)).toContain("destination is not an approved origin")
+
+          // The OpenAI native adapter uses only baseURL; an approved endpoint without baseURL must be rejected.
+          const endpointOnly = required(
+            yield* models.get(Provider.ID.make("endpoint-only"), Model.ID.make("chat")),
+          )
+          const endpointFailure = yield* Effect.flip(resolver.resolveModel(endpointOnly))
+          expect(endpointFailure).toBeInstanceOf(Integration.AuthorizationError)
+          if (!(endpointFailure instanceof Integration.AuthorizationError))
+            throw new Error("Expected AuthorizationError")
+          expect(String(endpointFailure.cause)).toContain("destination is not an approved origin")
         }),
       (server) => Effect.promise(() => server.stop(true)),
     ),

@@ -579,12 +579,11 @@ export const layer = Layer.effect(
           }
         }
         const configuredSettings = settings as Record<string, unknown> | undefined
+        // The native adapters read baseURL only; an endpoint setting would not redirect the request.
         const rawDestination =
           configuredSettings && typeof configuredSettings.baseURL === "string"
             ? configuredSettings.baseURL
-            : configuredSettings && typeof configuredSettings.endpoint === "string"
-              ? configuredSettings.endpoint
-              : undefined
+            : undefined
         let destinationAllowed = false
         if (typeof rawDestination === "string" && rawDestination.trim() !== "") {
           try {
