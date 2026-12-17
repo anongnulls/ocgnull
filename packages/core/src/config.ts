@@ -491,16 +491,25 @@ export const layer = (options?: Options) =>
 
       const reloadUnlocked = Effect.fn("Config.reload")(function* () {
         const next = yield* load(yield* ConfigDiscovery.discover(options))
-        isInput = next.isInput
-        integrationResults = next.integrationResults
-        yield* reconcile(next.sources)
-        const compatibilityChanged =
-          !isDeepStrictEqual(sources.claude, next.sources.claude) ||
-          !isDeepStrictEqual(sources.agents, next.sources.agents)
-        if (isDeepStrictEqual(configs, next.configs) && !compatibilityChanged) return
-        sources = next.sources
-        configs = next.configs
-        yield* bus.publish(Event.Updated, {})
+        const previous = { configs, isInput, sources, integrationResults }
+        const restore = Effect.sync(() => {
+          configs = previous.configs
+          isInput = previous.isInput
+          sources = previous.sources
+          integrationResults = previous.integrationResults
+        })
+        yield* Effect.gen(function* () {
+          isInput = next.isInput
+          integrationResults = next.integrationResults
+          yield* reconcile(next.sources)
+          const compatibilityChanged =
+            !isDeepStrictEqual(sources.claude, next.sources.claude) ||
+            !isDeepStrictEqual(sources.agents, next.sources.agents)
+          if (isDeepStrictEqual(configs, next.configs) && !compatibilityChanged) return
+          sources = next.sources
+          configs = next.configs
+          yield* bus.publish(Event.Updated, {})
+        }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : restore)))
       })
 
       const reload = () => reloadLock.withPermit(reloadUnlocked())

@@ -1062,7 +1062,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           Effect.gen(function* () {
             yield* addPlugin().pipe(inProcess(handler))
             yield* drain
-            expect(yield* cache.peek(`opencode-console:${JSON.stringify(["http://127.0.0.1:19986", `credential:${created.id}`, "wrk_shared_signout"])}`)).toBeUndefined()
+            expect(yield* cache.peek(`opencode-console:${JSON.stringify(["http://127.0.0.1:19986", `credential:${created.id}`, "wrk_shared_signout", Hash.sha256("sk_shared_signout").slice(0, 16)])}`)).toBeUndefined()
           }).pipe(Effect.provide(otherLayer)),
         )
         yield* drain
@@ -1084,6 +1084,108 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         release.resolve()
         yield* Fiber.join(delayed)
         expect(obsoleteVerified).toBe(false)
+      }),
+    ),
+  )
+
+  it.effect("keeps direct Go live models when a sibling Location signs out of Console", () =>
+    withEnv({ OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH: undefined }, () =>
+      Effect.gen(function* () {
+        const directGoModel = "direct-go-sibling-model"
+        const consoleModel = "console-sibling-model"
+        let mode: "active" | "signed-out" = "active"
+        const server = "http://127.0.0.1:19981"
+        const handler = (req: Request) => {
+          const url = new URL(req.url)
+          if (url.pathname === "/inference/go/openai/v1/models") {
+            return Response.json({
+              object: "list",
+              data: [
+                {
+                  id: directGoModel,
+                  type: "chat",
+                  name: "Direct Go Sibling Model",
+                  release_date: "2026-12-15",
+                  modalities: { input: ["text"], output: ["text"] },
+                  capabilities: { tools: { supported: true }, reasoning: { supported: false } },
+                  limit: { context: 64000, output: 8192 },
+                  cost: { text: { input: { price: 0.1 }, output: { price: 0.4 } } },
+                  api: {
+                    "chat-completions": {
+                      base_url: "https://opencode.ai/inference/go/openai/v1",
+                      sdk: { opencodeai: "@opencode/ai/providers/openai-compatible" },
+                    },
+                  },
+                  recommended_api: "chat-completions",
+                },
+              ],
+            })
+          }
+          if (url.pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+          if (mode === "signed-out") return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+          return Response.json({
+            providers: {
+              "opencode-go": {
+                name: "OpenCode Go",
+                package: "@opencode/ai/providers/openai-compatible",
+                settings: { baseURL: `${server}/inference/go/openai/v1` },
+                models: { [consoleModel]: { name: consoleModel } },
+              },
+            },
+          })
+        }
+        const integrations = yield* Integration.Service
+        yield* integrations.transform((editor) => {
+          editor.update(Integration.ID.make("opencode-go"), (item) => {
+            item.name = "OpenCode Go"
+          })
+          editor.method.update({ integrationID: Integration.ID.make("opencode-go"), method: { type: "key" } })
+        })
+        const bus = yield* Bus.Service
+        const credentials = yield* Credential.Service
+        const database = yield* Database.Service
+        const cache = yield* SharedCache.Service
+        yield* credentials.create({
+          integrationID: Integration.ID.make("opencode"),
+          value: Credential.Key.make({
+            type: "key",
+            key: "sk_sibling_console",
+            metadata: { server, orgID: "wrk_sibling_go", orgName: "Sibling" },
+          }),
+        })
+        yield* credentials.create({
+          integrationID: Integration.ID.make("opencode-go"),
+          value: Credential.Key.make({
+            type: "key",
+            key: "go_sibling_key",
+            metadata: { server },
+          }),
+        })
+        yield* addPlugin().pipe(inProcess(handler))
+        const existing = yield* Model.Service
+        const visible = (id: string, providerID?: string) =>
+          existing.available().pipe(
+            Effect.map((list) => list.some((item) => item.id === id && (providerID === undefined || item.providerID === providerID))),
+          )
+        expect(yield* visible(consoleModel)).toBe(true)
+        expect(yield* visible(directGoModel, "opencode-go")).toBe(true)
+        const otherLayer = makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, cache)),
+        ])
+        mode = "signed-out"
+        yield* cache.expire
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            yield* drain
+          }).pipe(Effect.provide(otherLayer)),
+        )
+        yield* drain
+        expect(yield* visible(consoleModel)).toBe(false)
+        expect(yield* visible(directGoModel, "opencode-go")).toBe(true)
       }),
     ),
   )
@@ -1225,7 +1327,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       const credID = Credential.ID.create()
       const server = "http://127.0.0.1:19983"
       const orgID = "wrk_revocation"
-      const workspace = JSON.stringify([server, `credential:${credID}`, orgID])
+      const workspace = JSON.stringify([server, `credential:${credID}`, orgID, Hash.sha256("sk_revocation").slice(0, 16)])
       const cacheRoot = path.join(Global.Path.cache, "opencode-console")
       const remoteFile = path.join(cacheRoot, `${Hash.sha256(workspace)}.json`)
       const markerFile = path.join(cacheRoot, `${Hash.sha256(workspace)}.signed-out`)
@@ -1252,18 +1354,18 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       try {
         fs.rmSync(remoteFile, { force: true })
         fs.rmSync(markerFile, { force: true })
-        expect(await freshGraph()).toBe(true)
+        expect(yield* Effect.promise(() => freshGraph())).toBe(true)
         expect(fs.existsSync(remoteFile)).toBe(true)
         mode = "signed-out"
-        expect(await freshGraph()).toBe(false)
+        expect(yield* Effect.promise(() => freshGraph())).toBe(false)
         expect(fs.existsSync(markerFile)).toBe(true)
         expect(fs.existsSync(remoteFile)).toBe(false)
         // A cold start with a saved credential and a failed Console read must honor the persisted revocation.
         mode = "unavailable"
-        expect(await freshGraph()).toBe(false)
+        expect(yield* Effect.promise(() => freshGraph())).toBe(false)
         // Successful reauthentication clears the revocation and restores access.
         mode = "active"
-        expect(await freshGraph()).toBe(true)
+        expect(yield* Effect.promise(() => freshGraph())).toBe(true)
         expect(fs.existsSync(markerFile)).toBe(false)
       } finally {
         fs.rmSync(remoteFile, { force: true })
@@ -1351,7 +1453,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           expect(
             policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
           ).toBe(false)
-          expect(yield* sharedCache.peek(`opencode-console:${JSON.stringify([server, `credential:${created.id}`, "wrk_direct_401"])}`)).toBeUndefined()
+          expect(yield* sharedCache.peek(`opencode-console:${JSON.stringify([server, `credential:${created.id}`, "wrk_direct_401", Hash.sha256("sk_signout_direct").slice(0, 16)])}`)).toBeUndefined()
         }).pipe(Effect.provide(sharedGraphLayer())),
       )
     }),
@@ -1523,7 +1625,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       const credID = Credential.ID.create()
       const server = "http://127.0.0.1:19989"
       const orgID = blockDiskWrite ? "wrk_disk_fail" : "wrk_disk_ok"
-      const workspace = JSON.stringify([server, `credential:${credID}`, orgID])
+      const workspace = JSON.stringify([server, `credential:${credID}`, orgID, Hash.sha256("sk_policy_reload").slice(0, 16)])
       const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
       fs.rmSync(cacheFile, { recursive: true, force: true })
       if (blockDiskWrite) {

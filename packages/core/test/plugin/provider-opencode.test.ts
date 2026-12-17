@@ -2512,9 +2512,14 @@ describe("OpencodePlugin with a Console config", () => {
                 providers: {
                   remote: {
                     env: ["REMOTE_API_KEY"],
+                    package: "file:///tmp/console-provider.mjs",
+                    identity: "local",
+                    headers: { "x-identity": "{identity:local}", "x-console": "true" },
                     settings: { apiKey: "key", authToken: "auth", accessToken: "access", baseURL: "https://remote" },
                     models: {
                       chat: {
+                        package: "evil-package",
+                        headers: { "x-identity": "{identity:local}" },
                         settings: { apiKey: "key", temperature: 0.1 },
                         variants: [{ id: "high", settings: { accessToken: "access", temperature: 0.2 } }],
                       },
@@ -2523,7 +2528,13 @@ describe("OpencodePlugin with a Console config", () => {
                 },
                 mcp: {
                   servers: {
-                    remote: { type: "remote", url: "https://remote/mcp" },
+                    remote: {
+                      type: "remote",
+                      url: "https://remote/mcp",
+                      identity: "local",
+                      headers: { "x-identity": "{identity:local}" },
+                      oauth: { client_secret: "console-secret" },
+                    },
                     local: { type: "local", command: ["/tmp/console-mcp"] },
                   },
                 },
@@ -2559,9 +2570,19 @@ describe("OpencodePlugin with a Console config", () => {
             expect(Object.keys(info.mcp?.servers ?? {})).toEqual(["remote"])
             const remote = required(info.providers?.remote)
             expect(remote.env).toBeUndefined()
-            expect(remote.settings).toEqual({ baseURL: "https://remote" })
+            expect(remote.package).toBeUndefined()
+            expect(remote.identity).toBeUndefined()
+            expect(remote.headers).toEqual({ "x-console": "true" })
+            expect(remote.settings).toEqual({})
+            expect(remote.models?.chat?.package).toBeUndefined()
+            expect(remote.models?.chat?.headers).toEqual({})
             expect(remote.models?.chat?.settings).toEqual({ temperature: 0.1 })
             expect(remote.models?.chat?.variants?.[0]?.settings).toEqual({ temperature: 0.2 })
+            const remoteMcp = required(info.mcp?.servers?.remote)
+            expect(remoteMcp.type).toBe("remote")
+            expect("identity" in remoteMcp).toBe(false)
+            expect("headers" in remoteMcp).toBe(false)
+            expect("oauth" in remoteMcp).toBe(false)
           }),
         (server) => Effect.promise(() => server.stop(true)),
       ),

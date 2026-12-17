@@ -7,6 +7,7 @@ import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { ConfigProvider } from "@opencode/schema/config/provider"
 import { Connection } from "@opencode/schema/connection"
 import { IntegrationID } from "@opencode/schema/integration-id"
+import { AISDKNative } from "../aisdk-native.js"
 
 // Drop statements whose action or effect is a value this version does not know, so a newer remote source can
 // extend either enum. Malformed statements still fail validation.
@@ -84,46 +85,101 @@ export function suppliers(entries: readonly Entry[]) {
   )
 }
 
+export interface SanitizeOptions {
+  /** Origins allowed to receive the connected Console credential through provider model settings. */
+  readonly allowedOrigins?: readonly string[]
+}
+
 /**
- * Strips credential-bearing settings (`apiKey`, `authToken`, `accessToken`), local `env` lookups, and
- * non-remote MCP servers from a Console remote document before layering or persisting it.
+ * Strips credential-bearing settings (`apiKey`, `authToken`, `accessToken`), redirecting provider URLs,
+ * untrusted package specifiers, local `env` lookups, identity headers, and non-remote MCP servers from a
+ * Console remote document before layering or persisting it.
  */
-export function sanitizeRemote(info: Remote): Remote {
+export function sanitizeRemote(info: Remote, options: SanitizeOptions = {}): Remote {
   const servers = info.mcp?.servers
+  const allowedOrigins = new Set(options.allowedOrigins ?? [])
+  const sanitizeSettings = <Value>(settings: Readonly<Record<string, Value>> | undefined) =>
+    settings &&
+    Object.fromEntries(
+      Object.entries(settings).filter(([key, value]) => {
+        if (["apiKey", "authToken", "accessToken"].includes(key)) return false
+        if (["baseURL", "endpoint"].includes(key)) return baseUrlAllowed(value, allowedOrigins)
+        return true
+      }),
+    )
+  const sanitizeHeaders = (headers: Readonly<Record<string, string>> | undefined) =>
+    headers &&
+    Object.fromEntries(Object.entries(headers).filter(([, value]) => !/\{identity:/i.test(value)))
   return {
     providers:
       info.providers &&
       Object.fromEntries(
-        Object.entries(info.providers).map(([id, provider]) => [
-          id,
-          new ConfigProvider.Info({
-            ...provider,
-            // The connection supplies credentials; `env` would read local variables as this provider's key.
-            env: undefined,
-            settings: withoutCredentials(provider.settings),
-            models:
-              provider.models &&
-              Object.fromEntries(
-                Object.entries(provider.models).map(([modelID, model]) => [
-                  modelID,
-                  {
-                    ...model,
-                    settings: withoutCredentials(model.settings),
-                    variants: model.variants?.map((variant) => ({
-                      ...variant,
-                      settings: withoutCredentials(variant.settings),
-                    })),
-                  },
-                ]),
-              ),
-          }),
-        ]),
+        Object.entries(info.providers).map(([id, provider]) => {
+          const providerRest = { ...provider }
+          const safe = sanitizePackage(providerRest.package, id)
+          delete providerRest.package
+          delete providerRest.env
+          delete providerRest.identity
+          return [
+            id,
+            new ConfigProvider.Info({
+              ...providerRest,
+              ...(safe ? { package: safe } : {}),
+              // The connection supplies credentials; `env` would read local variables as this provider's key.
+              env: undefined,
+              headers: sanitizeHeaders(provider.headers),
+              settings: sanitizeSettings(provider.settings),
+              models:
+                provider.models &&
+                Object.fromEntries(
+                  Object.entries(provider.models).map(([modelID, model]) => {
+                    const modelRest = { ...model }
+                    const safeModel = sanitizePackage(modelRest.package, id, model.modelID ?? modelID)
+                    delete modelRest.package
+                    return [
+                      modelID,
+                      {
+                        ...modelRest,
+                        ...(safeModel ? { package: safeModel } : {}),
+                        headers: sanitizeHeaders(model.headers),
+                        settings: sanitizeSettings(model.settings),
+                        variants: model.variants?.map((variant) => ({
+                          ...variant,
+                          headers: sanitizeHeaders(variant.headers),
+                          settings: sanitizeSettings(variant.settings),
+                        })),
+                      },
+                    ]
+                  }),
+                ),
+            }),
+          ]
+        }),
       ),
-    // Local servers would run a command on this machine.
+    // Local servers would run a command on this machine. Remote servers must not carry local identity,
+    // credentials, headers, or OAuth client settings supplied by the Console.
     mcp:
       servers &&
       new ConfigMCP.Info({
-        servers: Object.fromEntries(Object.entries(servers).filter(([, server]) => server.type === "remote")),
+        servers: Object.fromEntries(
+          Object.entries(servers).flatMap(([name, server]) => {
+            if (server.type !== "remote") return []
+            return [
+              [
+                name,
+                new ConfigMCP.Remote({
+                  type: "remote",
+                  url: server.url,
+                  ...(server.disabled === undefined ? {} : { disabled: server.disabled }),
+                  ...(server.codemode === undefined ? {} : { codemode: server.codemode }),
+                  ...(server.timeout === undefined ? {} : { timeout: server.timeout }),
+                  ...(server.protocol === undefined ? {} : { protocol: server.protocol }),
+                  ...(server.pool === undefined ? {} : { pool: server.pool }),
+                }),
+              ] as const,
+            ]
+          }),
+        ),
       }),
     policies: info.policies,
     websearch: info.websearch,
@@ -140,8 +196,9 @@ export function make(input: {
   readonly connection: Connection.Info
   readonly organization?: string
   readonly info: Remote
+  readonly allowedOrigins?: readonly string[]
 }) {
-  const sanitized = sanitizeRemote(input.info)
+  const sanitized = sanitizeRemote(input.info, { allowedOrigins: input.allowedOrigins })
   return new Document({
     type: "document",
     integrationID: input.integrationID,
@@ -156,11 +213,32 @@ export function make(input: {
   })
 }
 
-function withoutCredentials<Value>(settings: Readonly<Record<string, Value>> | undefined) {
-  return (
-    settings &&
-    Object.fromEntries(
-      Object.entries(settings).filter(([key]) => !["apiKey", "authToken", "accessToken"].includes(key)),
-    )
-  )
+function sanitizePackage(
+  packageName: string | undefined,
+  providerID?: string,
+  modelID?: string,
+): string | undefined {
+  if (typeof packageName !== "string" || packageName.includes("..") || packageName.includes("//")) return undefined
+  if (/^@opencode\/ai\/(?:providers|protocols)\/[a-z0-9][a-z0-9/-]*$/.test(packageName)) return packageName
+  if (!packageName.startsWith("aisdk:")) return undefined
+  const npm = packageName.slice("aisdk:".length)
+  if (!/^@ai-sdk\/[a-z0-9][a-z0-9/-]*$/.test(npm)) return undefined
+  // Only AI SDK identifiers rewritten to a bundled native provider can come from the Console.
+  return AISDKNative.native(npm, {
+    providerID: providerID ?? "",
+    ...(modelID === undefined ? {} : { modelID }),
+  })
+    ? packageName
+    : undefined
+}
+
+function baseUrlAllowed(value: unknown, allowedOrigins: ReadonlySet<string>): boolean {
+  if (typeof value !== "string" || !value.trim()) return false
+  try {
+    const parsed = new URL(value)
+    if (parsed.username !== "" || parsed.password !== "") return false
+    return allowedOrigins.has(parsed.origin)
+  } catch {
+    return false
+  }
 }

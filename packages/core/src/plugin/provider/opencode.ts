@@ -267,8 +267,7 @@ export const OpencodePlugin = define<
     let instructions: InstructionDiscovery.File[] = []
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
     let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
-    const owner = (from: typeof snapshot) =>
-      `${IntegrationConnection.key(from.connection) ?? ""}:${from.organization ?? ""}`
+    const owner = (from: typeof snapshot) => from.workspace ?? ""
     // A newer config's skill download replaces one still in flight.
     const skillDownload = yield* FiberHandle.make<void, never>()
     // Status last reported, scoped to its connection key so switching connections never leaks a prior SSO error.
@@ -522,13 +521,14 @@ export const OpencodePlugin = define<
             // Never reuse cached/snapshot Console config or policies after an explicit sign-out (including
             // `invalid_grant` refresh errors wrapped in `Integration.AuthorizationError`).
             if (workspaceSignedOut) {
+              const directGo = yield* loadDirectGoCatalog(maxAge, force)
               return {
                 remote: undefined,
                 connection,
                 organization: undefined,
                 workspace: resolvedWorkspace,
                 auth: currentAuth,
-                catalog: {},
+                catalog: directGo ? { "opencode-go": directGo } : {},
               }
             }
             // A load that fails for the exact same workspace keeps its last config (in memory, in SharedCache,
@@ -634,6 +634,7 @@ export const OpencodePlugin = define<
               ? { ...next.connection, id: Credential.ID.make(next.connection.id) }
               : next.connection,
           organization: next.organization,
+          allowedOrigins: consoleOrigins(next.workspace ?? ""),
           // Keep hosted Console websearch disabled in ocgnull; instructions and skills stay gated here.
           info: { ...next.remote, websearch: undefined },
         })
@@ -659,9 +660,9 @@ export const OpencodePlugin = define<
       // until the download replaces them.
       return FiberHandle.run(
         skillDownload,
-        loadSkills(next.connection, remote?.skills ?? []).pipe(
+        loadSkills(next.connection, remote?.skills ?? [], next.workspace).pipe(
           Effect.flatMap((loaded) => {
-            // A failed load keeps the skills already shown.
+            // A failed or superseded workspace load keeps the skills already shown (hidden by owner mismatch).
             if (!loaded) return Effect.void
             consoleSkills = { owner: owner(next), items: loaded }
             return skills.reload()
@@ -673,17 +674,20 @@ export const OpencodePlugin = define<
       function* (
         connection: ActiveConnection,
         listed: ReadonlyArray<{ readonly slug: string; readonly version: string }>,
+        expectedWorkspace: string | undefined,
       ) {
         if (listed.length === 0 || !connection) return []
         const credential = yield* ctx.integration.connection.resolve(connection)
         if (!credential || credential.type === "external") return []
         const server = yield* ConsoleAccess.validatedServer(credential)
         const workspace = workspaceKey(connection, credential)
+        // Bind downloads and cache entries to the same workspace and version as the listing.
+        if (!expectedWorkspace || workspace !== expectedWorkspace) return undefined
         const loaded = yield* Effect.forEach(
           listed,
           (item) => {
             const input = {
-              key: `opencode-console-skill:${workspace}:${item.slug}`,
+              key: `opencode-console-skill:${workspace}:${item.slug}:${item.version}`,
               interval: Duration.infinity,
               load: downloadSkill(http, server, item.slug, ConsoleAccess.headers(credential)).pipe(
                 Effect.map((skill) => ({ version: item.version, skill })),
@@ -899,13 +903,14 @@ export const OpencodePlugin = define<
               const connection = yield* ctx.integration.connection.active("opencode")
               const stored = yield* storedWorkspace(connection)
               if (!stored || stored.workspace !== workspace || auth.get(workspace)?.signedOut !== true) return
+              const directGo = yield* loadDirectGoCatalog(pollInterval, false)
               yield* apply({
                 remote: undefined,
                 connection,
                 organization: undefined,
                 workspace,
                 auth: auth.get(workspace),
-                catalog: {},
+                catalog: directGo ? { "opencode-go": directGo } : {},
               })
             }),
           )
@@ -1021,7 +1026,8 @@ function fetchConfig(http: HttpClient.HttpClient, value: Credential.Key | Creden
             }
             const lists = response.headers[listsHeader] !== undefined
             const body = yield* HttpClientResponse.filterStatusOk(response).pipe(Effect.flatMap((ok) => ok.json))
-            return { ...(yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)), lists }
+            const decoded = yield* Schema.decodeUnknownEffect(ConfigIntegration.Remote)(body)
+            return { ...ConfigIntegration.sanitizeRemote(decoded, { allowedOrigins: consoleOrigins(server) }), lists }
           }),
         ),
         Effect.scoped,
@@ -1096,11 +1102,31 @@ function workspaceKey(
   connection: NonNullable<Parameters<typeof IntegrationConnection.key>[0]>,
   credential: Credential.Key | Credential.OAuth,
 ) {
-  return JSON.stringify([
+  const parts: Array<string | undefined> = [
     ConsoleAccess.server(credential),
     IntegrationConnection.key(connection),
     credential.metadata?.orgID,
-  ])
+  ]
+  if (credential.type === "key") parts.push(SharedCache.fingerprint(credential.key))
+  return JSON.stringify(parts)
+}
+
+function consoleOrigins(serverOrWorkspace: string): string[] {
+  let server = serverOrWorkspace
+  try {
+    const parsed: unknown = JSON.parse(serverOrWorkspace)
+    if (Array.isArray(parsed) && typeof parsed[0] === "string") server = parsed[0]
+  } catch {
+    // Not a workspace JSON key; treat the input as a server URL directly.
+  }
+  try {
+    const url = new URL(server)
+    if (url.username !== "" || url.password !== "") return []
+    if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) return [url.origin]
+  } catch {
+    // Invalid server URL grants no provider redirect target.
+  }
+  return []
 }
 
 function organizationName(credential: Credential.Value) {
@@ -1204,12 +1230,15 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): voi
   const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-    const sanitized = ConfigIntegration.sanitizeRemote({
-      providers: remote.providers,
-      mcp: remote.mcp,
-      policies: remote.policies,
-      websearch: remote.websearch,
-    })
+    const sanitized = ConfigIntegration.sanitizeRemote(
+      {
+        providers: remote.providers,
+        mcp: remote.mcp,
+        policies: remote.policies,
+        websearch: remote.websearch,
+      },
+      { allowedOrigins: consoleOrigins(workspace) },
+    )
     const encoded = Schema.encodeSync(ConfigIntegration.Remote)(sanitized)
     fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
     fs.renameSync(tmp, file)

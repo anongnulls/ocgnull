@@ -754,13 +754,31 @@ export function installEgressFirewall(): void {
   installed = true
 
   const origDnsLookup = dns.lookup.bind(dns)
-  let httpsOpencodeDepth = 0
+  const OPENCODE_HTTPS_CAPABILITY = Symbol("ocgnull.opencodeHttpsCapability")
+  const opencodeCapabilities = new WeakSet<object>()
+  const createOpencodeCapability = (hostname: string) => {
+    const capability = { host: normalizeHost(hostname), port: 443 }
+    opencodeCapabilities.add(capability)
+    return capability
+  }
+  const isOpencodeCapability = (capability: unknown, hostname: string, port: number) =>
+    typeof capability === "object" &&
+    capability !== null &&
+    opencodeCapabilities.has(capability) &&
+    (capability as { host?: unknown }).host === normalizeHost(hostname) &&
+    (capability as { port?: unknown }).port === port
 
-  const assertAllowedRawTransportHost = (hostname: string, label: string, allowOpencodeHttps = false, port?: unknown) => {
+  const assertAllowedRawTransportHost = (
+    hostname: string,
+    label: string,
+    port?: unknown,
+    optionsObj?: Record<string, unknown> | null,
+  ) => {
     assertAllowedHost(hostname, label)
     if (isPathRestrictedHost(hostname)) {
       const numericPort = port === undefined || port === null || port === "" ? 443 : Number(port)
-      if (!allowOpencodeHttps || httpsOpencodeDepth <= 0 || numericPort !== 443) {
+      const capability = optionsObj ? Reflect.get(optionsObj, OPENCODE_HTTPS_CAPABILITY) : undefined
+      if (numericPort !== 443 || !isOpencodeCapability(capability, hostname, numericPort)) {
         throw new EgressBlockedError(`${label}://${hostname}`, "raw transport blocked for path-restricted host")
       }
     }
@@ -870,6 +888,48 @@ export function installEgressFirewall(): void {
   const patchHttpModule = (mod: typeof http | typeof https, protocol: "http:" | "https:") => {
     const origRequest = mod.request
     const origGet = mod.get
+    const guardRequestTarget = (req: unknown, origin: string) => {
+      if (!req || typeof req !== "object") return
+      const target = req as Record<string, unknown>
+      const validatePath = (value: unknown) => {
+        if (
+          typeof value !== "string" ||
+          !value.startsWith("/") ||
+          value.startsWith("//") ||
+          /[\x00-\x1f\x7f\\]/.test(value)
+        ) {
+          throw new EgressBlockedError(`${origin}/`, "invalid request path")
+        }
+        assertAllowedUrl(`${origin}${value}`)
+        return value
+      }
+      let currentPath = validatePath(target.path)
+      try {
+        Object.defineProperty(target, "path", {
+          configurable: false,
+          enumerable: true,
+          get: () => currentPath,
+          set: (value: unknown) => {
+            currentPath = validatePath(value)
+          },
+        })
+      } catch {
+        // Fall back to validating the final path at send time.
+      }
+      for (const method of ["end", "write", "flushHeaders"] as const) {
+        const original = target[method]
+        if (typeof original !== "function") continue
+        const wrapped = function (this: Record<string, unknown>, ...callArgs: unknown[]) {
+          validatePath(this.path)
+          return (original as (...a: unknown[]) => unknown).apply(this, callArgs)
+        }
+        try {
+          Object.defineProperty(target, method, { configurable: true, writable: true, value: wrapped })
+        } catch {
+          // ignore if the request method is immutable
+        }
+      }
+    }
     const guard = (fn: typeof mod.request) =>
       function guardedHttp(this: unknown, ...args: unknown[]) {
         const { urls, hosts, optionsObj } = extractHttpTargets(args, protocol)
@@ -877,17 +937,19 @@ export function installEgressFirewall(): void {
         for (const u of urls) assertAllowedUrl(u)
         const isValidatedOpencodeHttps =
           protocol === "https:" && urls.length > 0 && urls.every((u) => isOpencodeProviderUrl(u))
-        const allowOpencodeDepth =
-          isValidatedOpencodeHttps && !optionsObj?.createConnection && !optionsObj?.agent
-        const invoke = (callArgs: unknown[]) => {
-          if (!allowOpencodeDepth) return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
-          httpsOpencodeDepth += 1
+        const allowOpencode =
+          isValidatedOpencodeHttps && !optionsObj?.createConnection && !optionsObj?.agent && !optionsObj?.socketPath
+        const requestUrl = urls.at(-1) ?? urls[0]
+        let origin: string | undefined
+        if (requestUrl) {
           try {
-            return (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
-          } finally {
-            httpsOpencodeDepth -= 1
+            origin = new URL(requestUrl).origin
+          } catch {
+            origin = undefined
           }
         }
+        const capability = allowOpencode ? createOpencodeCapability("opencode.ai") : undefined
+        let callArgs = args
         if (optionsObj && !optionsObj.socketPath) {
           const baseLookup = typeof optionsObj.lookup === "function" ? (optionsObj.lookup as Function) : origDnsLookup
           const guardedOpts: Record<string, unknown> = { ...optionsObj, lookup: wrapLookup(baseLookup) }
@@ -899,12 +961,23 @@ export function installEgressFirewall(): void {
               preserveOpencodeSession: isValidatedOpencodeHttps,
             })
           }
+          if (capability) Reflect.set(guardedOpts, OPENCODE_HTTPS_CAPABILITY, capability)
           const nextArgs = [...args]
           if (nextArgs[0] === optionsObj) nextArgs[0] = guardedOpts
           else if (nextArgs[1] === optionsObj) nextArgs[1] = guardedOpts
-          return invoke(nextArgs)
+          callArgs = nextArgs
+        } else if (capability) {
+          const injected: Record<string, unknown> = { [OPENCODE_HTTPS_CAPABILITY]: capability }
+          const nextArgs = [...args]
+          if (typeof nextArgs[1] === "function" || nextArgs.length === 1) nextArgs.splice(1, 0, injected)
+          else if (nextArgs[1] && typeof nextArgs[1] === "object" && !(nextArgs[1] instanceof URL)) {
+            nextArgs[1] = { ...(nextArgs[1] as Record<string, unknown>), [OPENCODE_HTTPS_CAPABILITY]: capability }
+          } else nextArgs.splice(1, 0, injected)
+          callArgs = nextArgs
         }
-        return invoke(args)
+        const req = (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
+        if (origin) guardRequestTarget(req, origin)
+        return req
       }
     try {
       mod.request = guard(origRequest) as typeof mod.request
@@ -929,7 +1002,7 @@ export function installEgressFirewall(): void {
           : typeof effectiveArgs[0] === "number"
             ? effectiveArgs[0]
             : undefined
-        assertAllowedRawTransportHost(extracted.host, "net", true, port)
+        assertAllowedRawTransportHost(extracted.host, "net", port, extracted.optionsObj)
         if (extracted.optionsObj) {
           const baseLookup =
             typeof extracted.optionsObj.lookup === "function"
@@ -968,7 +1041,7 @@ export function installEgressFirewall(): void {
       const first = args[0]
       if (typeof first === "number") {
         const host = typeof args[1] === "string" ? args[1] : "localhost"
-        assertAllowedRawTransportHost(host, "tls", true, first)
+        assertAllowedRawTransportHost(host, "tls", first)
       } else if (first && typeof first === "object") {
         const opts = first as Record<string, unknown>
         if (!opts.path && !opts.socket) {
@@ -978,12 +1051,12 @@ export function installEgressFirewall(): void {
               : typeof opts.servername === "string"
                 ? opts.servername
                 : "localhost"
-          assertAllowedRawTransportHost(host, "tls", true, opts.port)
+          assertAllowedRawTransportHost(host, "tls", opts.port, opts)
           const baseLookup = typeof opts.lookup === "function" ? (opts.lookup as Function) : origDnsLookup
           const nextArgs = [{ ...opts, lookup: wrapLookup(baseLookup) }, ...args.slice(1)]
           return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, nextArgs)
         } else if (typeof opts.servername === "string" && !isLoopbackHost(opts.servername)) {
-          assertAllowedRawTransportHost(opts.servername, "tls", true, opts.port)
+          assertAllowedRawTransportHost(opts.servername, "tls", opts.port, opts)
         }
       }
       return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, args)
@@ -1098,7 +1171,7 @@ export function installEgressFirewall(): void {
         nextArgs[1] !== null
       ) {
         const coercedAddr = String(nextArgs[1])
-        if (coercedAddr) assertAllowedRawTransportHost(coercedAddr, "dgram", false)
+        if (coercedAddr) assertAllowedRawTransportHost(coercedAddr, "dgram")
         else assertAllowedHost("localhost", "dgram")
         nextArgs[1] = coercedAddr
       } else {
@@ -1128,7 +1201,7 @@ export function installEgressFirewall(): void {
       }
       if (addrIdx !== -1) {
         const coercedAddr = String(nextArgs[addrIdx])
-        if (coercedAddr) assertAllowedRawTransportHost(coercedAddr, "dgram", false)
+        if (coercedAddr) assertAllowedRawTransportHost(coercedAddr, "dgram")
         nextArgs[addrIdx] = coercedAddr
       }
       return (origDgramSend as (...a: unknown[]) => unknown).apply(this, nextArgs)
@@ -1244,7 +1317,7 @@ export function installEgressFirewall(): void {
             const rawHostname = options.hostname
             const coercedHost =
               rawHostname !== undefined && rawHostname !== null ? String(rawHostname) : "localhost"
-            assertAllowedRawTransportHost(coercedHost, "bun.connect", false)
+            assertAllowedRawTransportHost(coercedHost, "bun.connect")
             const nextOptions: Record<string, unknown> = { ...options, hostname: coercedHost }
             if ("unix" in nextOptions) delete nextOptions.unix
             return origBunConnect.call(this, nextOptions, ...rest)
@@ -1305,7 +1378,7 @@ export function installEgressFirewall(): void {
           const nextSendArgs = [...sendArgs]
           if (nextSendArgs.length >= 3 && nextSendArgs[2] !== undefined && nextSendArgs[2] !== null) {
             const coercedAddr = String(nextSendArgs[2])
-            assertAllowedRawTransportHost(coercedAddr, "bun.udpSocket", false)
+            assertAllowedRawTransportHost(coercedAddr, "bun.udpSocket")
             nextSendArgs[2] = coercedAddr
           }
           return origSend.apply(this, nextSendArgs)
@@ -1319,7 +1392,7 @@ export function installEgressFirewall(): void {
             for (let i = 2; i < nextPackets.length; i += 3) {
               if (nextPackets[i] !== undefined && nextPackets[i] !== null) {
                 const coercedAddr = String(nextPackets[i])
-                assertAllowedRawTransportHost(coercedAddr, "bun.udpSocket", false)
+                assertAllowedRawTransportHost(coercedAddr, "bun.udpSocket")
                 nextPackets[i] = coercedAddr
               }
             }
@@ -1372,7 +1445,7 @@ export function installEgressFirewall(): void {
               const rawHostname = connect.hostname
               if (rawHostname !== undefined && rawHostname !== null) {
                 const coercedHost = String(rawHostname)
-                assertAllowedRawTransportHost(coercedHost, "bun.udpSocket", false)
+                assertAllowedRawTransportHost(coercedHost, "bun.udpSocket")
                 nextOptions = { ...options, connect: { ...connect, hostname: coercedHost } }
               } else {
                 nextOptions = { ...options, connect: { ...connect } }

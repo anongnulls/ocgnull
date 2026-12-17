@@ -28,6 +28,22 @@ if (!fs.existsSync(BIN)) {
 
 // Exercise the /tmp -> /private/tmp alias in the macOS SDK scenario.
 const TMP = fs.mkdtempSync(path.join(IS_DARWIN ? "/tmp" : os.tmpdir(), "ocgnull-egress-test-"))
+const EGRESS_TEST_TLS_KEY = path.join(TMP, "tls-key.pem")
+const EGRESS_TEST_TLS_CERT = path.join(TMP, "tls-cert.pem")
+const tlsCertResult = spawnSync(
+  "openssl",
+  [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", EGRESS_TEST_TLS_KEY, "-out", EGRESS_TEST_TLS_CERT,
+    "-days", "1", "-subj", "/CN=opencode.ai",
+  ],
+  { encoding: "utf-8" },
+)
+if (tlsCertResult.status !== 0) {
+  console.error("FAIL: could not create local TLS test certificate:", tlsCertResult.stderr || tlsCertResult.error)
+  fs.rmSync(TMP, { recursive: true, force: true })
+  process.exit(1)
+}
 const failures = []
 const passes = []
 
@@ -52,6 +68,7 @@ function fail(msg) {
     import { scrubOutboundHeaders } from ${JSON.stringify(
       path.join(ROOT, "packages/util/src/effect/outbound-headers.ts"),
     )};
+    import fs from "node:fs";
     import http from "node:http";
     import https from "node:https";
     import net from "node:net";
@@ -346,6 +363,89 @@ function fail(msg) {
     assertThrowsBlocked("Bun.connect", () => Bun.connect({ hostname: "169.254.169.254", port: 80, socket: { data() {} } }));
     assertThrowsBlocked("Bun.connect({toString})", () => Bun.connect({ hostname: { toString() { return "169.254.169.254"; } }, port: 80, socket: { data() {} } }));
 
+    // Allowed opencode.ai HTTPS requests must succeed through the patched transport, including a reused connection,
+    // while post-validation path mutation and caller-controlled lookup callbacks cannot open other destinations.
+    {
+      const key = fs.readFileSync(process.env.EGRESS_TEST_TLS_KEY, "utf8");
+      const cert = fs.readFileSync(process.env.EGRESS_TEST_TLS_CERT, "utf8");
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { key, cert },
+        fetch(req) { return new Response("ok:" + new URL(req.url).pathname); },
+      });
+      const originalCreateConnection = https.Agent.prototype.createConnection;
+      let capabilities = 0;
+      https.Agent.prototype.createConnection = function (options, callback) {
+        const hasCapability = Object.getOwnPropertySymbols(options).some((symbol) => {
+          const value = options[symbol];
+          return value && typeof value === "object" && value.host === "opencode.ai" && value.port === 443;
+        });
+        if (hasCapability) capabilities++;
+        return tls.connect(
+          { ...options, host: "127.0.0.1", port: server.port, servername: "opencode.ai", rejectUnauthorized: false },
+          callback,
+        );
+      };
+      const requestOk = (requestPath) =>
+        new Promise((resolve, reject) => {
+          const req = https.request({ hostname: "opencode.ai", path: requestPath, headers: {} }, (res) => {
+            let data = "";
+            res.on("data", (chunk) => (data += chunk));
+            res.on("end", () => resolve({ status: res.statusCode, data }));
+          });
+          req.once("error", reject);
+          req.end();
+        });
+      try {
+        const first = await requestOk("/console/auth/device/code");
+        const second = await requestOk("/inference/openai/v1/models");
+        if (first.status !== 200 || first.data !== "ok:/console/auth/device/code") {
+          throw new Error("first allowed HTTPS request failed: " + JSON.stringify(first));
+        }
+        if (second.status !== 200 || second.data !== "ok:/inference/openai/v1/models") {
+          throw new Error("second allowed HTTPS request failed: " + JSON.stringify(second));
+        }
+        if (capabilities < 1) throw new Error("OpenCode HTTPS request lacked a connection capability");
+        assertThrowsBlocked("https.request opencode.ai path mutation", () => {
+          const req = https.request({ hostname: "opencode.ai", path: "/console/auth/device/code", headers: {} });
+          req.once("error", () => {});
+          try {
+            req.path = "/update";
+          } finally {
+            req.destroy?.();
+          }
+        });
+      } finally {
+        https.Agent.prototype.createConnection = originalCreateConnection;
+        server.stop(true);
+      }
+    }
+    await new Promise((resolve, reject) => {
+      let inner = null;
+      const req = https.request({
+        hostname: "opencode.ai",
+        path: "/console/auth/device/code",
+        agent: false,
+        lookup(hostname, options, callback) {
+          try {
+            const leaked = tls.connect({ host: "opencode.ai", port: 443 });
+            leaked.destroy?.();
+            inner = "connected";
+          } catch (error) {
+            inner = error?.code ?? "unexpected";
+          }
+          callback(new Error("stop lookup"));
+        },
+      });
+      req.once("error", () => {
+        if (inner === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+        else reject(new Error("lookup bypass expected ERR_OCGNULL_EGRESS_BLOCKED, got " + inner));
+      });
+      req.once("response", () => reject(new Error("lookup bypass request unexpectedly got a response")));
+      req.end();
+    })
+
     // Verify resolved-IP DNS rebinding protection on net.connect (custom lookup returning IMDS IP)
     await new Promise((resolve, reject) => {
       const sock = net.connect({
@@ -492,7 +592,11 @@ function fail(msg) {
 
     console.log("FW_UNIT_OK");
   `
-  const r = spawnSync("bun", ["--cwd", path.join(ROOT, "packages", "core"), "-e", fwTest], { cwd: ROOT, encoding: "utf-8" })
+  const r = spawnSync("bun", ["--cwd", path.join(ROOT, "packages", "core"), "-e", fwTest], {
+    cwd: ROOT,
+    encoding: "utf-8",
+    env: { ...process.env, EGRESS_TEST_TLS_KEY, EGRESS_TEST_TLS_CERT },
+  })
   if (r.status === 0 && r.stdout.includes("FW_UNIT_OK")) {
     pass(
       "Suite 1: egress-firewall.ts self-installs, blocks 127.evil.com/IMDS/double-dot/parse-fail, hooks fetch/http/https/net/tls/dgram/dns/Resolver/WebSocket/Bun.connect with ERR_OCGNULL_EGRESS_BLOCKED",
