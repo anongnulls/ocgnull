@@ -149,7 +149,7 @@ type State = {
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
   skillMessages: Set<string>
-  runningShells: Set<string>
+  runningShells: Map<string, string>
   shellCommands: Map<string, string>
   shellStarted: Set<string>
   shellEnded: Set<string>
@@ -506,7 +506,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     toolMessages: new Set(),
     quietText: new Map(),
     skillMessages: new Set(),
-    runningShells: new Set(),
+    runningShells: new Map(),
     shellCommands: new Map(),
     shellStarted: new Set(),
     shellEnded: new Set(),
@@ -841,7 +841,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (state.shellWait?.messageID === message.id) state.shellWait.id = message.shellID
       const completed = message.time.completed !== undefined
       if (completed) state.runningShells.delete(message.shellID)
-      else if (!state.shellEnded.has(message.shellID)) state.runningShells.add(message.shellID)
+      else if (!state.shellEnded.has(message.shellID)) state.runningShells.set(message.shellID, message.id)
       if (!render) {
         // Suppressed history: mark settled shells rendered so live redelivery
         // stays silent. A still-running shell stays unmarked and renders in
@@ -1057,6 +1057,24 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.permissions = permissions
     pruneToolSources()
     for (const message of projected) renderMessage(message, next.render)
+    if (next.reconnect && state.runningShells.size > 0) {
+      // The replay window can omit running shells we saw before disconnecting.
+      const projectedIDs = new Set(projected.map((message) => message.id))
+      const outsideReplay = [...state.runningShells].filter(([, messageID]) => !projectedIDs.has(messageID))
+      const resolved = await Promise.allSettled(
+        outsideReplay.map(async ([shellID, messageID]) => ({
+          shellID,
+          message: await client.session.message.get({ sessionID: input.sessionID, messageID }, options),
+        })),
+      )
+      if (!current(attempt)) return
+      for (const result of resolved) {
+        if (result.status !== "fulfilled") continue
+        const { shellID, message } = result.value
+        if (message.type === "shell" && message.shellID === shellID && message.time.completed !== undefined)
+          state.runningShells.delete(shellID)
+      }
+    }
     state.permissions = await resolvePermissionSources(client, permissions, attempt)
     if (!current(attempt)) return
     pruneToolSources()
@@ -1208,7 +1226,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (wait?.eventID === event.id) wait.id = event.data.shell.id
       if (state.shellStarted.has(event.data.shell.id)) return
       state.shellStarted.add(event.data.shell.id)
-      state.runningShells.add(event.data.shell.id)
+      state.runningShells.set(event.data.shell.id, messageIDFromEvent(event.id))
       write(
         [
           shellCommit(event.data.shell.id, event.data.shell.command, {
