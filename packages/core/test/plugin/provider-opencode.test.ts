@@ -1976,13 +1976,14 @@ describe("OpencodePlugin", () => {
         yield* skills.transform((editor) => {
           if (editor.get(Skill.ID.make("deploy"))?.description === "Deploys v1.") v1Rebuilds += 1
         })
+        const baselineRebuilds = v1Rebuilds
 
         // A newly listed version that fails to download keeps the previous working skill.
         state.version = "2"
         state.failDownload = true
         yield* TestClock.adjust("6 minutes")
         yield* drain
-        yield* eventually(Effect.sync(() => v1Rebuilds), (count) => count >= 1)
+        yield* eventually(Effect.sync(() => v1Rebuilds), (count) => count > baselineRebuilds)
         expect(state.downloads).toBeGreaterThanOrEqual(3)
         expect((yield* skills.get(Skill.ID.make("deploy")))?.description).toBe("Deploys v1.")
 
