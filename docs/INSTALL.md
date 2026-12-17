@@ -14,6 +14,7 @@ Install the toolchain below before cloning the repository. The CLI and macOS app
 - Bun **1.4.5**
 - Node.js **22.24.0** (CI), **24.24.0**, or **26.15.0**. Use these versions or newer security patches on the same release line.
 - Python 3
+- OpenSSL (`openssl`) for the local egress TLS fixture
 - ripgrep (`rg`) on `PATH` (builds pass `--skip-ripgrep` and never download binaries)
 - Network access during `just install` for `bun install --frozen-lockfile --ignore-scripts`
 
@@ -27,7 +28,7 @@ Install the toolchain below before cloning the repository. The CLI and macOS app
 - On Debian or Ubuntu:
   ```sh
   sudo apt-get update
-  sudo apt-get install -y gcc iproute2 strace util-linux python3 unzip ripgrep
+  sudo apt-get install -y gcc iproute2 strace util-linux python3 unzip ripgrep openssl
   ```
 
 ## 2. Building from source

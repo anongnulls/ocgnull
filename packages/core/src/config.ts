@@ -492,11 +492,14 @@ export const layer = (options?: Options) =>
       const reloadUnlocked = Effect.fn("Config.reload")(function* () {
         const next = yield* load(yield* ConfigDiscovery.discover(options))
         const previous = { configs, isInput, sources, integrationResults }
-        const restore = Effect.sync(() => {
+        const restore = Effect.gen(function* () {
           configs = previous.configs
           isInput = previous.isInput
           sources = previous.sources
           integrationResults = previous.integrationResults
+          yield* reconcile(previous.sources).pipe(
+            Effect.catchCause((cause) => Effect.logError("failed to restore config watches", { cause })),
+          )
         })
         yield* Effect.gen(function* () {
           isInput = next.isInput
@@ -509,7 +512,7 @@ export const layer = (options?: Options) =>
           sources = next.sources
           configs = next.configs
           yield* bus.publish(Event.Updated, {})
-        }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : restore)))
+        }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Effect.uninterruptible(restore))))
       })
 
       const reload = () => reloadLock.withPermit(reloadUnlocked())
@@ -608,7 +611,7 @@ export const layer = (options?: Options) =>
               return { _tag: "Failed" as const }
             }
             if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
-              const previous = integrations.get(integrationID)
+              const previousIntegrations = new Map(integrations)
               const previousResults = integrationResults
               integrations.delete(integrationID)
               if (document) integrations.set(integrationID, document)
@@ -620,14 +623,14 @@ export const layer = (options?: Options) =>
                     Effect.as(true),
                   ),
                 ),
-                // Restore both the previous integration entry AND result map on EVERY non-successful exit —
-                // including fiber interruption — before reloadLock's permit is released.
+                // Restore the previous integration map (including insertion order) AND result map on EVERY
+                // non-successful exit — including fiber interruption — before reloadLock's permit is released.
                 Effect.onExit((exit) =>
                   Exit.isSuccess(exit) && !exit.value
                     ? Effect.void
                     : Effect.sync(() => {
-                        integrations.delete(integrationID)
-                        if (previous) integrations.set(integrationID, previous)
+                        integrations.clear()
+                        for (const [id, entry] of previousIntegrations) integrations.set(id, entry)
                         integrationResults = previousResults
                       }),
                 ),

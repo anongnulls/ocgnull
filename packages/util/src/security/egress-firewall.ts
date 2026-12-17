@@ -768,6 +768,132 @@ export function installEgressFirewall(): void {
     (capability as { host?: unknown }).host === normalizeHost(hostname) &&
     (capability as { port?: unknown }).port === port
 
+  const restrictedSockets = new WeakMap<object, { host: string; origin: string; tail: string }>()
+  const restrictedSocketWriteDepth = { value: 0 }
+  const restrictedSocketHost = (capability: unknown) => {
+    if (typeof capability !== "object" || capability === null || !opencodeCapabilities.has(capability)) return undefined
+    const host = (capability as { host?: unknown }).host
+    const port = (capability as { port?: unknown }).port
+    if (typeof host !== "string" || port !== 443) return undefined
+    return host
+  }
+  const markRestrictedSocket = (socket: unknown, capability: unknown) => {
+    const host = restrictedSocketHost(capability)
+    if (!host || !socket || typeof socket !== "object") return
+    if (!restrictedSockets.has(socket))
+      restrictedSockets.set(socket, { host, origin: `https://${host}`, tail: "" })
+  }
+  const assertApprovedHostHeader = (origin: string, host: string, value: unknown) => {
+    const values = Array.isArray(value) ? value : [value]
+    for (const raw of values) {
+      if (typeof raw !== "string") throw new EgressBlockedError(`${origin}/`, "invalid Host header")
+      const headerHost = normalizeHost(extractHostFromOption(raw.trim()))
+      if (headerHost !== host)
+        throw new EgressBlockedError(`${origin}/`, "Host header does not match approved destination")
+    }
+  }
+  const assertApprovedHostHeaders = (origin: string, host: string, headers: unknown) => {
+    if (!headers) return
+    if (Array.isArray(headers)) {
+      for (const entry of headers) {
+        if (Array.isArray(entry)) {
+          const values = entry.length <= 2 ? entry[1] : entry.slice(1)
+          if (typeof entry[0] === "string" && entry[0].toLowerCase() === "host")
+            assertApprovedHostHeader(origin, host, values)
+        } else if (typeof entry === "string") {
+          const colon = entry.indexOf(":")
+          if (colon > 0 && entry.slice(0, colon).trim().toLowerCase() === "host")
+            assertApprovedHostHeader(origin, host, entry.slice(colon + 1))
+        } else if (entry && typeof entry === "object" && "name" in entry) {
+          const named = entry as { name?: unknown; value?: unknown }
+          if (typeof named.name === "string" && named.name.toLowerCase() === "host")
+            assertApprovedHostHeader(origin, host, named.value)
+        }
+      }
+      return
+    }
+    if (typeof headers === "object") {
+      const iterable = headers as { entries?: unknown; forEach?: unknown }
+      if (typeof iterable.entries === "function" && typeof iterable.forEach === "function") {
+        for (const [name, value] of (iterable.entries as () => Iterable<[unknown, unknown]>).call(headers)) {
+          if (typeof name === "string" && name.toLowerCase() === "host") assertApprovedHostHeader(origin, host, value)
+        }
+        return
+      }
+      for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+        if (name.toLowerCase() === "host") assertApprovedHostHeader(origin, host, value)
+      }
+    }
+  }
+  const socketPayloadChunks = (payload: unknown): unknown[] =>
+    Array.isArray(payload)
+      ? payload.flatMap((item) =>
+          item && typeof item === "object" && "chunk" in item ? [(item as { chunk?: unknown }).chunk] : [item],
+        )
+      : [payload]
+  const assertRestrictedSocketPayload = (state: { host: string; origin: string; tail: string }, payload: unknown) => {
+    for (const chunk of socketPayloadChunks(payload)) {
+      let text: string
+      if (typeof chunk === "string") text = chunk
+      else if (chunk instanceof Uint8Array) text = Buffer.from(chunk).toString("latin1")
+      else continue
+      if (!text) continue
+      const combined = state.tail + text
+      const pattern = /(?:^|\r\n|\n)([A-Z]{3,10})[ \t]+(\S+)[ \t]+HTTP\/\d(?:\.\d)?/g
+      let match: RegExpExecArray | null
+      while ((match = pattern.exec(combined))) {
+        const target = match[2]
+        if (target.startsWith("/")) {
+          assertAllowedUrl(`${state.origin}${target}`)
+        } else if (/^https?:\/\//i.test(target)) {
+          let parsed: URL
+          try {
+            parsed = new URL(target)
+          } catch {
+            throw new EgressBlockedError(target, "invalid socket request target")
+          }
+          if (parsed.origin !== state.origin) throw new EgressBlockedError(target, "cross-origin socket request target")
+          assertAllowedUrl(target)
+        } else {
+          throw new EgressBlockedError(`${state.origin}/${target}`, "invalid socket request target")
+        }
+      }
+      const hostHeader = /(?:^|\r\n|\n)host:[ \t]*([^\r\n]*)\r?\n/gi
+      while ((match = hostHeader.exec(combined))) {
+        assertApprovedHostHeader(state.origin, state.host, match[1])
+      }
+      state.tail = combined.slice(-8192)
+    }
+  }
+  const guardRestrictedSocketMethod = (proto: Record<string, unknown>, method: string, force = false) => {
+    if (!force && !Object.prototype.hasOwnProperty.call(proto, method)) return
+    const original = proto[method]
+    if (typeof original !== "function") return
+    const wrapped = function (this: unknown, ...args: unknown[]) {
+      if (this && typeof this === "object") {
+        const state = restrictedSockets.get(this)
+        if (state) {
+          const payload = args[0]
+          if (restrictedSocketWriteDepth.value === 0 && payload !== undefined && payload !== null && payload !== "") {
+            assertRestrictedSocketPayload(state, payload)
+          }
+          restrictedSocketWriteDepth.value += 1
+          try {
+            return (original as Function).apply(this, args)
+          } finally {
+            restrictedSocketWriteDepth.value -= 1
+          }
+        }
+      }
+      return (original as Function).apply(this, args)
+    }
+    try {
+      Object.defineProperty(proto, method, { configurable: true, writable: true, value: wrapped })
+    } catch {
+      // ignore if non-configurable
+    }
+  }
+
   const assertAllowedRawTransportHost = (
     hostname: string,
     label: string,
@@ -891,6 +1017,7 @@ export function installEgressFirewall(): void {
     const guardRequestTarget = (req: unknown, origin: string) => {
       if (!req || typeof req !== "object") return
       const target = req as Record<string, unknown>
+      const approvedHost = normalizeHost(new URL(origin).hostname)
       const validatePath = (value: unknown) => {
         if (
           typeof value !== "string" ||
@@ -903,7 +1030,40 @@ export function installEgressFirewall(): void {
         assertAllowedUrl(`${origin}${value}`)
         return value
       }
+      const validateEffectiveHost = () => {
+        const getHeader = target.getHeader
+        if (typeof getHeader === "function") {
+          const value = (getHeader as (this: unknown, name: string) => unknown).call(target, "host")
+          if (value !== undefined && value !== null) assertApprovedHostHeader(origin, approvedHost, value)
+        }
+        const getHeaders = target.getHeaders
+        if (typeof getHeaders === "function") {
+          const headers = (getHeaders as (this: unknown) => unknown).call(target)
+          if (headers && typeof headers === "object") assertApprovedHostHeaders(origin, approvedHost, headers)
+        }
+      }
+      const wrapHeaderMethod = (method: string) => {
+        const original = target[method]
+        if (typeof original !== "function") return
+        const wrapped = function (this: Record<string, unknown>, ...callArgs: unknown[]) {
+          if (method === "setHeaders") {
+            assertApprovedHostHeaders(origin, approvedHost, callArgs[0])
+          } else if (typeof callArgs[0] === "string" && callArgs[0].toLowerCase() === "host") {
+            assertApprovedHostHeader(origin, approvedHost, callArgs[1])
+          }
+          return (original as (...a: unknown[]) => unknown).apply(this, callArgs)
+        }
+        try {
+          Object.defineProperty(target, method, { configurable: true, writable: true, value: wrapped })
+        } catch {
+          // ignore if the request method is immutable
+        }
+      }
+      wrapHeaderMethod("setHeader")
+      wrapHeaderMethod("appendHeader")
+      wrapHeaderMethod("setHeaders")
       let currentPath = validatePath(target.path)
+      validateEffectiveHost()
       try {
         Object.defineProperty(target, "path", {
           configurable: false,
@@ -920,6 +1080,7 @@ export function installEgressFirewall(): void {
         const original = target[method]
         if (typeof original !== "function") continue
         const wrapped = function (this: Record<string, unknown>, ...callArgs: unknown[]) {
+          validateEffectiveHost()
           validatePath(this.path)
           return (original as (...a: unknown[]) => unknown).apply(this, callArgs)
         }
@@ -939,6 +1100,20 @@ export function installEgressFirewall(): void {
           protocol === "https:" && urls.length > 0 && urls.every((u) => isOpencodeProviderUrl(u))
         const allowOpencode =
           isValidatedOpencodeHttps && !optionsObj?.createConnection && !optionsObj?.agent && !optionsObj?.socketPath
+        if (allowOpencode) {
+          const servername = optionsObj?.servername
+          if (
+            servername !== undefined &&
+            servername !== null &&
+            servername !== "" &&
+            normalizeHost(String(servername)) !== "opencode.ai"
+          ) {
+            throw new EgressBlockedError("https://opencode.ai/", "TLS server name does not match approved destination")
+          }
+          if (optionsObj?.headers !== undefined) {
+            assertApprovedHostHeaders("https://opencode.ai", "opencode.ai", optionsObj.headers)
+          }
+        }
         const requestUrl = urls.at(-1) ?? urls[0]
         let origin: string | undefined
         if (requestUrl) {
@@ -961,13 +1136,19 @@ export function installEgressFirewall(): void {
               preserveOpencodeSession: isValidatedOpencodeHttps,
             })
           }
-          if (capability) Reflect.set(guardedOpts, OPENCODE_HTTPS_CAPABILITY, capability)
+          if (capability) {
+            Reflect.set(guardedOpts, OPENCODE_HTTPS_CAPABILITY, capability)
+            guardedOpts.servername = "opencode.ai"
+          }
           const nextArgs = [...args]
           if (nextArgs[0] === optionsObj) nextArgs[0] = guardedOpts
           else if (nextArgs[1] === optionsObj) nextArgs[1] = guardedOpts
           callArgs = nextArgs
         } else if (capability) {
-          const injected: Record<string, unknown> = { [OPENCODE_HTTPS_CAPABILITY]: capability }
+          const injected: Record<string, unknown> = {
+            [OPENCODE_HTTPS_CAPABILITY]: capability,
+            servername: "opencode.ai",
+          }
           const nextArgs = [...args]
           if (typeof nextArgs[1] === "function" || nextArgs.length === 1) nextArgs.splice(1, 0, injected)
           else if (nextArgs[1] && typeof nextArgs[1] === "object" && !(nextArgs[1] instanceof URL)) {
@@ -976,7 +1157,7 @@ export function installEgressFirewall(): void {
           callArgs = nextArgs
         }
         const req = (fn as (...a: unknown[]) => unknown).apply(this, callArgs)
-        if (origin) guardRequestTarget(req, origin)
+        if (allowOpencode && origin) guardRequestTarget(req, origin)
         return req
       }
     try {
@@ -996,6 +1177,9 @@ export function installEgressFirewall(): void {
       const isNormalizedArray = Array.isArray(args[0])
       const effectiveArgs = isNormalizedArray ? [...(args[0] as unknown[])] : [...args]
       const extracted = extractNetHost(effectiveArgs)
+      const capability = extracted.optionsObj
+        ? Reflect.get(extracted.optionsObj, OPENCODE_HTTPS_CAPABILITY)
+        : undefined
       if (!extracted.unix && extracted.host) {
         const port = extracted.optionsObj
           ? extracted.optionsObj.port
@@ -1017,10 +1201,14 @@ export function installEgressFirewall(): void {
               ;(nextArr as unknown as Record<symbol, unknown>)[sym] = (origArr as unknown as Record<symbol, unknown>)[sym]
             }
             nextArr[0] = nextOpts
-            return fn.call(this, nextArr)
+            const socket = fn.call(this, nextArr)
+            markRestrictedSocket(socket, capability)
+            return socket
           }
           effectiveArgs[0] = nextOpts
-          return fn.apply(this, effectiveArgs)
+          const socket = fn.apply(this, effectiveArgs)
+          markRestrictedSocket(socket, capability)
+          return socket
         }
       }
       return fn.apply(this, args)
@@ -1033,17 +1221,41 @@ export function installEgressFirewall(): void {
   } catch {
     // ignore
   }
+  try {
+    const socketProto = net.Socket.prototype as unknown as Record<string, unknown>
+    guardRestrictedSocketMethod(socketProto, "write", true)
+    guardRestrictedSocketMethod(socketProto, "end", true)
+    guardRestrictedSocketMethod(socketProto, "writev", true)
+    guardRestrictedSocketMethod(socketProto, "_write")
+    guardRestrictedSocketMethod(socketProto, "_writev")
+    if (tls.TLSSocket) {
+      const tlsProto = tls.TLSSocket.prototype as unknown as Record<string, unknown>
+      guardRestrictedSocketMethod(tlsProto, "_write")
+      guardRestrictedSocketMethod(tlsProto, "_writev")
+    }
+  } catch {
+    // ignore
+  }
 
   // 5. Patch node:tls (including default & custom lookup)
   try {
     const origTlsConnect = tls.connect
     tls.connect = function guardedTlsConnect(this: unknown, ...args: unknown[]) {
       const first = args[0]
+      const capability =
+        first && typeof first === "object"
+          ? Reflect.get(first as Record<string, unknown>, OPENCODE_HTTPS_CAPABILITY)
+          : undefined
+      const capabilityHost = restrictedSocketHost(capability)
       if (typeof first === "number") {
         const host = typeof args[1] === "string" ? args[1] : "localhost"
         assertAllowedRawTransportHost(host, "tls", first)
       } else if (first && typeof first === "object") {
         const opts = first as Record<string, unknown>
+        if (capabilityHost && opts.servername !== undefined && opts.servername !== null && opts.servername !== "") {
+          if (normalizeHost(String(opts.servername)) !== capabilityHost)
+            throw new EgressBlockedError(`https://${capabilityHost}/`, "TLS server name does not match approved destination")
+        }
         if (!opts.path && !opts.socket) {
           const host =
             typeof opts.host === "string"
@@ -1053,13 +1265,20 @@ export function installEgressFirewall(): void {
                 : "localhost"
           assertAllowedRawTransportHost(host, "tls", opts.port, opts)
           const baseLookup = typeof opts.lookup === "function" ? (opts.lookup as Function) : origDnsLookup
-          const nextArgs = [{ ...opts, lookup: wrapLookup(baseLookup) }, ...args.slice(1)]
-          return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, nextArgs)
+          const patchedOpts = { ...opts, lookup: wrapLookup(baseLookup) }
+          if (capabilityHost && (patchedOpts.servername === undefined || patchedOpts.servername === null || patchedOpts.servername === ""))
+            patchedOpts.servername = capabilityHost
+          const nextArgs = [patchedOpts, ...args.slice(1)]
+          const socket = (origTlsConnect as (...a: unknown[]) => unknown).apply(this, nextArgs)
+          markRestrictedSocket(socket, capability)
+          return socket
         } else if (typeof opts.servername === "string" && !isLoopbackHost(opts.servername)) {
           assertAllowedRawTransportHost(opts.servername, "tls", opts.port, opts)
         }
       }
-      return (origTlsConnect as (...a: unknown[]) => unknown).apply(this, args)
+      const socket = (origTlsConnect as (...a: unknown[]) => unknown).apply(this, args)
+      markRestrictedSocket(socket, capability)
+      return socket
     } as typeof tls.connect
   } catch {
     // ignore

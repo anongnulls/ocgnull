@@ -79,13 +79,14 @@ const ConsoleSkills = Schema.Struct({
 })
 const SkillBundle = Schema.Struct({
   slug: Schema.String,
+  version: Schema.optional(Schema.String),
   files: Schema.Array(Schema.Struct({ path: Schema.String, content: Schema.String })),
 })
 const LiveModelsResponse = Schema.Struct({
   data: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
 })
 type DiscoveredCatalog = Readonly<Record<string, ModelsDev.Snapshot>>
-type ConsoleSkill = { readonly skill: Skill.Info; readonly files: Record<string, string> }
+type ConsoleSkill = { readonly slug: string; readonly skill: Skill.Info; readonly files: Record<string, string> }
 type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>> & {
   readonly instructions: (typeof ConsoleInstructions.Type)["instructions"]
   readonly skills: (typeof ConsoleSkills.Type)["skills"]
@@ -96,6 +97,17 @@ type ConsoleCacheResult =
   | { readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>; readonly auth: WorkspaceAuth | undefined }
   | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
 const workspaceAuth = new WeakMap<SharedCache.Interface, Map<string, WorkspaceAuth>>()
+const workspaceAuthTokens = new WeakMap<WorkspaceAuth, number>()
+let nextWorkspaceAuthToken = 0
+const workspaceAuthToken = (value: WorkspaceAuth | undefined) => {
+  if (!value) return "0"
+  let token = workspaceAuthTokens.get(value)
+  if (token === undefined) {
+    token = ++nextWorkspaceAuthToken
+    workspaceAuthTokens.set(value, token)
+  }
+  return String(token)
+}
 const staleConsoleConfig = Symbol("stale Console config")
 type PublishOutcome = "published" | "stale" | "retry"
 const ConsoleEvent = {
@@ -267,6 +279,7 @@ export const OpencodePlugin = define<
     let instructions: InstructionDiscovery.File[] = []
     // Tagged with the account and workspace they were downloaded for, so a switch hides them right away.
     let consoleSkills: { owner: string; items: ConsoleSkill[] } = { owner: "", items: [] }
+    let skillRetry: { readonly owner: string; readonly slugs: ReadonlySet<string> } | undefined
     const owner = (from: typeof snapshot) => from.workspace ?? ""
     // A newer config's skill download replaces one still in flight.
     const skillDownload = yield* FiberHandle.make<void, never>()
@@ -365,13 +378,15 @@ export const OpencodePlugin = define<
       return yield* ctx.integration.connection.resolve(connection).pipe(
         Effect.flatMap((credential): Effect.Effect<typeof snapshot, unknown> => {
           if (!credential || credential.type === "external")
-            return Effect.succeed({
-              remote: undefined,
-              connection,
-              organization: undefined,
-              workspace: undefined,
-              catalog: {},
-            })
+            return loadDirectGoCatalog(maxAge, force).pipe(
+              Effect.map((directGo) => ({
+                remote: undefined,
+                connection,
+                organization: undefined,
+                workspace: undefined,
+                catalog: directGo ? { "opencode-go": directGo } : {},
+              })),
+            )
           const workspace = workspaceKey(connection, credential)
           resolvedWorkspace = workspace
           resolvedOrg = organizationName(credential)
@@ -385,7 +400,11 @@ export const OpencodePlugin = define<
           // holds back the config and its policies. `SharedCache` already logs the failure.
           const list = <A>(name: string, load: Effect.Effect<ReadonlyArray<A>, unknown>) =>
             cache
-              .get({ key: `opencode-console-${name}:${workspace}`, interval: maxAge, load })
+              .get({
+                key: `opencode-console-${name}:${workspace}:${workspaceAuthToken(configAuth)}`,
+                interval: maxAge,
+                load,
+              })
               .pipe(Effect.orElseSucceed((): ReadonlyArray<A> => []))
           return cache
             .get({
@@ -471,7 +490,7 @@ export const OpencodePlugin = define<
                       (providerID) =>
                         cache
                           .get({
-                            key: `opencode-models:${providerID}:${workspace}`,
+                            key: `opencode-models:${providerID}:${workspace}:${workspaceAuthToken(configAuth)}`,
                             interval: maxAge,
                             force,
                             load: fetchLiveModels(http, origin, providerID, credential),
@@ -556,34 +575,39 @@ export const OpencodePlugin = define<
                 { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
               >(`opencode-console:${resolvedWorkspace}`)
               if (cached && "remote" in cached && cached.remote && cached.auth === currentAuth) {
+                const directGo = yield* loadDirectGoCatalog(maxAge, force)
                 return {
                   remote: { ...cached.remote, instructions: [], skills: [] },
                   connection,
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
                   auth: currentAuth,
-                  catalog: {},
+                  catalog: directGo ? { "opencode-go": directGo } : {},
                 }
               }
               const persisted = yield* loadPersistedRemote(resolvedWorkspace)
               if (persisted) {
+                const directGo = yield* loadDirectGoCatalog(maxAge, force)
                 return {
                   remote: persisted,
                   connection,
                   organization: resolvedOrg,
                   workspace: resolvedWorkspace,
                   auth: currentAuth,
-                  catalog: {},
+                  catalog: directGo ? { "opencode-go": directGo } : {},
                 }
               }
             }
-            return {
-              remote: undefined,
-              connection,
-              organization: undefined,
-              workspace: resolvedWorkspace,
-              auth: currentAuth,
-              catalog: {},
+            {
+              const directGo = yield* loadDirectGoCatalog(maxAge, force)
+              return {
+                remote: undefined,
+                connection,
+                organization: undefined,
+                workspace: resolvedWorkspace,
+                auth: currentAuth,
+                catalog: directGo ? { "opencode-go": directGo } : {},
+              }
             }
           }),
         ),
@@ -656,6 +680,11 @@ export const OpencodePlugin = define<
           new InstructionDiscovery.File({ path: `OpenCode Console instruction ${item.id}`, content: item.content }),
       )
       if (!remote) consoleSkills = { owner: "", items: [] }
+      const skillOwner = owner(next)
+      const previousSkills =
+        consoleSkills.owner === skillOwner
+          ? new Map(consoleSkills.items.map((item) => [item.slug, item]))
+          : new Map<string, ConsoleSkill>()
       // Skills download in the background, so startup and config changes never wait on them. The current ones stay
       // until the download replaces them.
       return FiberHandle.run(
@@ -664,7 +693,14 @@ export const OpencodePlugin = define<
           Effect.flatMap((loaded) => {
             // A failed or superseded workspace load keeps the skills already shown (hidden by owner mismatch).
             if (!loaded) return Effect.void
-            consoleSkills = { owner: owner(next), items: loaded }
+            const items = loaded.flatMap((entry) => {
+              if (entry.skill) return [entry.skill]
+              const previous = previousSkills.get(entry.slug)
+              return previous ? [previous] : []
+            })
+            const failedSlugs = loaded.flatMap((entry) => (entry.skill ? [] : [entry.slug]))
+            skillRetry = failedSlugs.length > 0 ? { owner: skillOwner, slugs: new Set(failedSlugs) } : undefined
+            consoleSkills = { owner: skillOwner, items }
             return skills.reload()
           }),
         ),
@@ -683,32 +719,37 @@ export const OpencodePlugin = define<
         const workspace = workspaceKey(connection, credential)
         // Bind downloads and cache entries to the same workspace and version as the listing.
         if (!expectedWorkspace || workspace !== expectedWorkspace) return undefined
+        const authToken = workspaceAuthToken(workspaceAuth.get(cache)?.get(workspace))
         const loaded = yield* Effect.forEach(
           listed,
           (item) => {
             const input = {
-              key: `opencode-console-skill:${workspace}:${item.slug}:${item.version}`,
+              key: `opencode-console-skill:${workspace}:${authToken}:${item.slug}:${item.version}`,
               interval: Duration.infinity,
-              load: downloadSkill(http, server, item.slug, ConsoleAccess.headers(credential)).pipe(
-                Effect.map((skill) => ({ version: item.version, skill })),
-              ),
+              load: downloadSkill(
+                http,
+                server,
+                item.slug,
+                item.version,
+                ConsoleAccess.headers(credential),
+              ).pipe(Effect.map((skill) => ({ version: item.version, skill }))),
             }
             // Every project shares one download per skill. Any other version, or a failure, downloads again; a failed
             // download keeps the last copy that loaded.
             return cache.get(input).pipe(
               Effect.filterOrFail((cached) => cached.version === item.version),
               Effect.catch(() => cache.get({ ...input, force: true })),
-              Effect.map((cached) => cached.skill),
+              Effect.map((cached) => ({ slug: item.slug, skill: cached.skill as ConsoleSkill | undefined })),
               Effect.catch((cause) =>
                 Effect.logWarning("failed to load Console skill", { slug: item.slug, cause }).pipe(
-                  Effect.as(undefined),
+                  Effect.as({ slug: item.slug, skill: undefined as ConsoleSkill | undefined }),
                 ),
               ),
             )
           },
           { concurrency: 8 },
         )
-        return loaded.filter((item) => item !== undefined)
+        return loaded
       },
       Effect.catch((cause) => Effect.logWarning("failed to load Console skills", { cause }).pipe(Effect.as(undefined))),
     )
@@ -782,12 +823,16 @@ export const OpencodePlugin = define<
       return outcome
     })
     const refresh = () => loading.withPermit(load().pipe(Effect.andThen(apply)))
+    const needsSkillRetry = (next: typeof snapshot) =>
+      skillRetry !== undefined &&
+      skillRetry.owner === owner(next) &&
+      (next.remote?.skills ?? []).some((item) => skillRetry!.slugs.has(item.slug))
     // Annotated: `apply` re-registers the hooks that call `check`, which would otherwise make inference circular.
     const check = (maxAge?: Duration.Input): Effect.Effect<void> =>
       loading.withPermit(
         Effect.gen(function* () {
           const next = yield* load(maxAge)
-          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
+          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next) || needsSkillRetry(next)) yield* apply(next)
         }),
       )
     // Annotated for the same reason `check` is: `apply` re-registers the hooks that call this.
@@ -795,7 +840,7 @@ export const OpencodePlugin = define<
       loading.withPermit(
         Effect.gen(function* () {
           const next = yield* load(Duration.seconds(30), true).pipe(Effect.timeout(Duration.seconds(8)))
-          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next)) yield* apply(next)
+          if (snapshot.auth !== next.auth || !Equal.equals(snapshot, next) || needsSkillRetry(next)) yield* apply(next)
         }),
       )
     scheduleIntegrationRetry = () =>
@@ -896,20 +941,20 @@ export const OpencodePlugin = define<
       Stream.runForEach((event) =>
         Effect.gen(function* () {
           const workspace = event.data.workspace
-          const currentAuth = auth.get(workspace)
-          if (!currentAuth?.signedOut || snapshot.workspace !== workspace || snapshot.auth === currentAuth) return
+          const signedOutAuth = auth.get(workspace)
+          if (!signedOutAuth?.signedOut || snapshot.workspace !== workspace || snapshot.auth === signedOutAuth) return
           yield* loading.withPermit(
             Effect.gen(function* () {
               const connection = yield* ctx.integration.connection.active("opencode")
               const stored = yield* storedWorkspace(connection)
-              if (!stored || stored.workspace !== workspace || auth.get(workspace)?.signedOut !== true) return
+              if (!stored || stored.workspace !== workspace || auth.get(workspace) !== signedOutAuth) return
               const directGo = yield* loadDirectGoCatalog(pollInterval, false)
               yield* apply({
                 remote: undefined,
                 connection,
                 organization: undefined,
                 workspace,
-                auth: auth.get(workspace),
+                auth: signedOutAuth,
                 catalog: directGo ? { "opencode-go": directGo } : {},
               })
             }),
@@ -981,9 +1026,12 @@ function fetchLiveModels(
       return HttpClientResponse.filterStatusOk(response).pipe(
         Effect.flatMap(HttpClientResponse.schemaBodyJson(LiveModelsResponse)),
         Effect.flatMap((body) => {
+          const allowedOrigins = new Set(consoleOrigins(origin))
           const models: Record<string, unknown> = {}
           for (const item of body.data) {
-            if (typeof item.id === "string" && item.id.length > 0) models[item.id] = item
+            if (typeof item.id !== "string" || item.id.length === 0) continue
+            const sanitized = sanitizeLiveModelItem(item, providerID, allowedOrigins)
+            if (sanitized) models[item.id] = sanitized
           }
           if (Object.keys(models).length === 0) return Effect.succeed(undefined)
           return ModelsDev.decodeCatalogObject({
@@ -1112,6 +1160,7 @@ function workspaceKey(
 }
 
 function consoleOrigins(serverOrWorkspace: string): string[] {
+  const origins = new Set<string>(["https://opencode.ai"])
   let server = serverOrWorkspace
   try {
     const parsed: unknown = JSON.parse(serverOrWorkspace)
@@ -1121,12 +1170,49 @@ function consoleOrigins(serverOrWorkspace: string): string[] {
   }
   try {
     const url = new URL(server)
-    if (url.username !== "" || url.password !== "") return []
-    if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) return [url.origin]
+    if (url.username === "" && url.password === "") {
+      if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) origins.add(url.origin)
+    }
   } catch {
-    // Invalid server URL grants no provider redirect target.
+    // Invalid server URL grants no extra provider redirect target.
   }
-  return []
+  return [...origins]
+}
+
+const isLiveRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+function sanitizeLiveModelItem(
+  item: Record<string, unknown>,
+  providerID: "opencode" | "opencode-go",
+  allowedOrigins: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  if (!isLiveRecord(item.api)) return item
+  const modelID = typeof item.id === "string" ? item.id : undefined
+  const api: Record<string, unknown> = {}
+  for (const [protocol, raw] of Object.entries(item.api)) {
+    if (!isLiveRecord(raw)) continue
+    const entry = { ...raw }
+    if (entry.base_url !== undefined) {
+      if (typeof entry.base_url !== "string") continue
+      if (entry.base_url !== "" && !ConfigIntegration.baseUrlAllowed(entry.base_url, allowedOrigins)) continue
+    }
+    if (entry.sdk !== undefined) {
+      if (!isLiveRecord(entry.sdk)) continue
+      const sdk = { ...entry.sdk }
+      if (sdk.opencodeai !== undefined) {
+        if (typeof sdk.opencodeai !== "string") continue
+        if (!ConfigIntegration.sanitizePackage(sdk.opencodeai, providerID, modelID)) continue
+      }
+      if (sdk.aisdk !== undefined) {
+        if (typeof sdk.aisdk !== "string") continue
+        if (!ConfigIntegration.sanitizePackage(`aisdk:${sdk.aisdk}`, providerID, modelID)) continue
+      }
+      entry.sdk = sdk
+    }
+    api[protocol] = entry
+  }
+  return { ...item, api }
 }
 
 function organizationName(credential: Credential.Value) {
@@ -1166,7 +1252,10 @@ function redirectTarget(request: HttpClientRequest.HttpClientRequest, location: 
   return Effect.try({
     try: () => {
       const target = new URL(location, request.url)
-      if (target.protocol !== "http:" && target.protocol !== "https:")
+      if (
+        target.protocol !== "https:" &&
+        !(target.protocol === "http:" && isLoopbackHost(target.hostname))
+      )
         throw new Error(`redirect to unsupported protocol ${target.protocol}`)
       return target
     },
@@ -1186,17 +1275,27 @@ function redirected(request: HttpClientRequest.HttpClientRequest, target: URL, s
   })
 }
 
-function downloadSkill(http: HttpClient.HttpClient, server: string, slug: string, headers: Record<string, string>) {
+function downloadSkill(
+  http: HttpClient.HttpClient,
+  server: string,
+  slug: string,
+  version: string,
+  headers: Record<string, string>,
+) {
   return Effect.gen(function* () {
     if (!SkillDiscovery.isSafeSegment(slug)) return yield* Effect.fail(new Error(`unsafe skill slug: ${slug}`))
     const bundle = yield* follow(
       http,
-      HttpClientRequest.get(`${server}/api/v2/skills/${encodeURIComponent(slug)}`).pipe(
+      HttpClientRequest.get(
+        `${server}/api/v2/skills/${encodeURIComponent(slug)}?version=${encodeURIComponent(version)}`,
+      ).pipe(
         HttpClientRequest.acceptJson,
         HttpClientRequest.setHeaders(headers),
       ),
     ).pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(SkillBundle)), Effect.scoped, Effect.timeout("30 seconds"))
     if (bundle.slug !== slug) return yield* Effect.fail(new Error(`expected skill ${slug}, received ${bundle.slug}`))
+    if (bundle.version !== undefined && bundle.version !== version)
+      return yield* Effect.fail(new Error(`expected skill ${slug}@${version}, received ${bundle.slug}@${bundle.version}`))
     const unsafe = bundle.files.find((file) => !SkillDiscovery.isSafeRelativePath(file.path))
     if (unsafe) return yield* Effect.fail(new Error(`unsafe skill file path: ${unsafe.path}`))
     const main = bundle.files.find((file) => file.path === "SKILL.md")
@@ -1204,6 +1303,7 @@ function downloadSkill(http: HttpClient.HttpClient, server: string, slug: string
     const parsed = SkillFile.parse(`/${slug}`, `/${slug}/SKILL.md`, main.content)
     if (parsed._tag !== "Parsed") return yield* Effect.fail(new Error(`skill ${slug} has an invalid SKILL.md`))
     return {
+      slug,
       skill: { ...parsed.skill, path: AbsolutePath.make(Skill.uri(slug, "SKILL.md")) },
       files: Object.fromEntries(
         bundle.files.filter((file) => file.path !== "SKILL.md").map((file) => [file.path, file.content]),

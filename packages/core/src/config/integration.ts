@@ -98,15 +98,23 @@ export interface SanitizeOptions {
 export function sanitizeRemote(info: Remote, options: SanitizeOptions = {}): Remote {
   const servers = info.mcp?.servers
   const allowedOrigins = new Set(options.allowedOrigins ?? [])
-  const sanitizeSettings = <Value>(settings: Readonly<Record<string, Value>> | undefined) =>
-    settings &&
-    Object.fromEntries(
+  const sanitizeSettings = <Value>(settings: Readonly<Record<string, Value>> | undefined) => {
+    if (settings === undefined) return { settings: undefined, rejected: false }
+    let rejected = false
+    const sanitized = Object.fromEntries(
       Object.entries(settings).filter(([key, value]) => {
         if (["apiKey", "authToken", "accessToken"].includes(key)) return false
-        if (["baseURL", "endpoint"].includes(key)) return baseUrlAllowed(value, allowedOrigins)
+        if (["baseURL", "endpoint"].includes(key)) {
+          if (!baseUrlAllowed(value, allowedOrigins)) {
+            rejected = true
+            return false
+          }
+        }
         return true
       }),
-    )
+    ) as Record<string, Value>
+    return { settings: sanitized, rejected }
+  }
   const sanitizeHeaders = (headers: Readonly<Record<string, string>> | undefined) =>
     headers &&
     Object.fromEntries(Object.entries(headers).filter(([, value]) => !/\{identity:/i.test(value)))
@@ -114,45 +122,61 @@ export function sanitizeRemote(info: Remote, options: SanitizeOptions = {}): Rem
     providers:
       info.providers &&
       Object.fromEntries(
-        Object.entries(info.providers).map(([id, provider]) => {
+        Object.entries(info.providers).flatMap(([id, provider]) => {
+          const providerSettings = sanitizeSettings(provider.settings)
+          // A rejected redirect must not fall back to the package's native destination with this connection's credential.
+          if (providerSettings.rejected) return []
           const providerRest = { ...provider }
           const safe = sanitizePackage(providerRest.package, id)
           delete providerRest.package
           delete providerRest.env
           delete providerRest.identity
           return [
-            id,
-            new ConfigProvider.Info({
-              ...providerRest,
-              ...(safe ? { package: safe } : {}),
-              // The connection supplies credentials; `env` would read local variables as this provider's key.
-              env: undefined,
-              headers: sanitizeHeaders(provider.headers),
-              settings: sanitizeSettings(provider.settings),
-              models:
-                provider.models &&
-                Object.fromEntries(
-                  Object.entries(provider.models).map(([modelID, model]) => {
-                    const modelRest = { ...model }
-                    const safeModel = sanitizePackage(modelRest.package, id, model.modelID ?? modelID)
-                    delete modelRest.package
-                    return [
-                      modelID,
-                      {
-                        ...modelRest,
-                        ...(safeModel ? { package: safeModel } : {}),
-                        headers: sanitizeHeaders(model.headers),
-                        settings: sanitizeSettings(model.settings),
-                        variants: model.variants?.map((variant) => ({
-                          ...variant,
-                          headers: sanitizeHeaders(variant.headers),
-                          settings: sanitizeSettings(variant.settings),
-                        })),
-                      },
-                    ]
-                  }),
-                ),
-            }),
+            [
+              id,
+              new ConfigProvider.Info({
+                ...providerRest,
+                ...(safe ? { package: safe } : {}),
+                // The connection supplies credentials; `env` would read local variables as this provider's key.
+                env: undefined,
+                headers: sanitizeHeaders(provider.headers),
+                settings: providerSettings.settings,
+                models:
+                  provider.models &&
+                  Object.fromEntries(
+                    Object.entries(provider.models).flatMap(([modelID, model]) => {
+                      const modelSettings = sanitizeSettings(model.settings)
+                      if (modelSettings.rejected) return []
+                      const modelRest = { ...model }
+                      const safeModel = sanitizePackage(modelRest.package, id, model.modelID ?? modelID)
+                      delete modelRest.package
+                      const variants = model.variants?.flatMap((variant) => {
+                        const variantSettings = sanitizeSettings(variant.settings)
+                        if (variantSettings.rejected) return []
+                        return [
+                          {
+                            ...variant,
+                            headers: sanitizeHeaders(variant.headers),
+                            settings: variantSettings.settings,
+                          },
+                        ]
+                      })
+                      return [
+                        [
+                          modelID,
+                          {
+                            ...modelRest,
+                            ...(safeModel ? { package: safeModel } : {}),
+                            headers: sanitizeHeaders(model.headers),
+                            settings: modelSettings.settings,
+                            variants,
+                          },
+                        ] as const,
+                      ]
+                    }),
+                  ),
+              }),
+            ] as const,
           ]
         }),
       ),
@@ -175,6 +199,8 @@ export function sanitizeRemote(info: Remote, options: SanitizeOptions = {}): Rem
                   ...(server.timeout === undefined ? {} : { timeout: server.timeout }),
                   ...(server.protocol === undefined ? {} : { protocol: server.protocol }),
                   ...(server.pool === undefined ? {} : { pool: server.pool }),
+                  // Keep an explicit anonymous opt-out; only OAuth client configuration is untrusted.
+                  ...(server.oauth === false ? { oauth: false } : {}),
                 }),
               ] as const,
             ]
@@ -213,7 +239,7 @@ export function make(input: {
   })
 }
 
-function sanitizePackage(
+export function sanitizePackage(
   packageName: string | undefined,
   providerID?: string,
   modelID?: string,
@@ -232,7 +258,7 @@ function sanitizePackage(
     : undefined
 }
 
-function baseUrlAllowed(value: unknown, allowedOrigins: ReadonlySet<string>): boolean {
+export function baseUrlAllowed(value: unknown, allowedOrigins: ReadonlySet<string>): boolean {
   if (typeof value !== "string" || !value.trim()) return false
   try {
     const parsed = new URL(value)

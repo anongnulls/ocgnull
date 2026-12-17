@@ -364,87 +364,186 @@ function fail(msg) {
     assertThrowsBlocked("Bun.connect({toString})", () => Bun.connect({ hostname: { toString() { return "169.254.169.254"; } }, port: 80, socket: { data() {} } }));
 
     // Allowed opencode.ai HTTPS requests must succeed through the patched transport, including a reused connection,
-    // while post-validation path mutation and caller-controlled lookup callbacks cannot open other destinations.
-    {
-      const key = fs.readFileSync(process.env.EGRESS_TEST_TLS_KEY, "utf8");
-      const cert = fs.readFileSync(process.env.EGRESS_TEST_TLS_CERT, "utf8");
-      const server = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        tls: { key, cert },
-        fetch(req) { return new Response("ok:" + new URL(req.url).pathname); },
-      });
-      const originalCreateConnection = https.Agent.prototype.createConnection;
-      let capabilities = 0;
-      https.Agent.prototype.createConnection = function (options, callback) {
-        const hasCapability = Object.getOwnPropertySymbols(options).some((symbol) => {
-          const value = options[symbol];
-          return value && typeof value === "object" && value.host === "opencode.ai" && value.port === 443;
+    // while post-validation path mutation, raw socket writes, and caller-controlled lookup callbacks cannot bypass
+    // the path-restricted host policy.
+    const strictBeforePositive = process.env.OCGNULL_STRICT_EGRESS;
+    const allowedBeforePositive = process.env.OCGNULL_ALLOWED_EGRESS_HOSTS;
+    process.env.OCGNULL_STRICT_EGRESS = "true";
+    process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = [allowedBeforePositive, "opencode.ai"].filter(Boolean).join(", ");
+    try {
+      {
+        const key = fs.readFileSync(process.env.EGRESS_TEST_TLS_KEY, "utf8");
+        const cert = fs.readFileSync(process.env.EGRESS_TEST_TLS_CERT, "utf8");
+        const server = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { key, cert },
+          fetch(req) { return new Response("ok:" + new URL(req.url).pathname); },
         });
-        if (hasCapability) capabilities++;
-        return tls.connect(
-          { ...options, host: "127.0.0.1", port: server.port, servername: "opencode.ai", rejectUnauthorized: false },
-          callback,
-        );
-      };
-      const requestOk = (requestPath) =>
-        new Promise((resolve, reject) => {
-          const req = https.request({ hostname: "opencode.ai", path: requestPath, headers: {} }, (res) => {
-            let data = "";
-            res.on("data", (chunk) => (data += chunk));
-            res.on("end", () => resolve({ status: res.statusCode, data }));
+        // Redirect the TCP connection after the real TLS guard validated opencode.ai:443, servername, and capability.
+        const seenConnectTargets = [];
+        const originalConnect = net.Socket.prototype.connect;
+        net.Socket.prototype.connect = function (...connectArgs) {
+          const first = connectArgs[0];
+          if (Array.isArray(first) && first[0] && typeof first[0] === "object") {
+            const options = first[0];
+            seenConnectTargets.push({
+              host: options.host,
+              hostname: options.hostname,
+              port: options.port,
+              servername: options.servername,
+              capability: Object.getOwnPropertySymbols(options).some((symbol) => {
+                const value = options[symbol];
+                return value && typeof value === "object" && value.host === "opencode.ai" && value.port === 443;
+              }),
+            });
+            const redirected = { ...options, host: "127.0.0.1", hostname: "127.0.0.1", port: server.port };
+            for (const symbol of Object.getOwnPropertySymbols(options)) redirected[symbol] = options[symbol];
+            const nextArray = [redirected, first[1]];
+            for (const symbol of Object.getOwnPropertySymbols(first)) nextArray[symbol] = first[symbol];
+            return originalConnect.call(this, nextArray);
+          }
+          return originalConnect.apply(this, connectArgs);
+        };
+        const loopbackLookup = (_hostname, _options, callback) => callback(null, "127.0.0.1", 4);
+        const requestOk = (requestPath) =>
+          new Promise((resolve, reject) => {
+            let requestSocket;
+            const req = https.request(
+              {
+                hostname: "opencode.ai",
+                path: requestPath,
+                headers: {},
+                lookup: loopbackLookup,
+                rejectUnauthorized: false,
+              },
+              (res) => {
+                let data = "";
+                const socket = requestSocket ?? res.socket;
+                res.on("data", (chunk) => (data += chunk));
+                res.on("end", () => resolve({ status: res.statusCode, data, socket }));
+              },
+            );
+            req.once("socket", (socket) => {
+              requestSocket = socket;
+            });
+            req.once("error", reject);
+            req.end();
           });
-          req.once("error", reject);
-          req.end();
-        });
-      try {
-        const first = await requestOk("/console/auth/device/code");
-        const second = await requestOk("/inference/openai/v1/models");
-        if (first.status !== 200 || first.data !== "ok:/console/auth/device/code") {
-          throw new Error("first allowed HTTPS request failed: " + JSON.stringify(first));
-        }
-        if (second.status !== 200 || second.data !== "ok:/inference/openai/v1/models") {
-          throw new Error("second allowed HTTPS request failed: " + JSON.stringify(second));
-        }
-        if (capabilities < 1) throw new Error("OpenCode HTTPS request lacked a connection capability");
-        assertThrowsBlocked("https.request opencode.ai path mutation", () => {
-          const req = https.request({ hostname: "opencode.ai", path: "/console/auth/device/code", headers: {} });
-          req.once("error", () => {});
-          try {
-            req.path = "/update";
-          } finally {
-            req.destroy?.();
+        try {
+          const first = await requestOk("/console/auth/device/code");
+          const second = await requestOk("/inference/openai/v1/models");
+          if (first.status !== 200 || first.data !== "ok:/console/auth/device/code") {
+            throw new Error("first allowed HTTPS request failed: " + JSON.stringify(first));
           }
-        });
-      } finally {
-        https.Agent.prototype.createConnection = originalCreateConnection;
-        server.stop(true);
+          if (second.status !== 200 || second.data !== "ok:/inference/openai/v1/models") {
+            throw new Error("second allowed HTTPS request failed: " + JSON.stringify(second));
+          }
+          if (!first.socket || first.socket !== second.socket) {
+            throw new Error("allowed HTTPS requests did not reuse one connection");
+          }
+          if (
+            !seenConnectTargets.some(
+              (target) =>
+                target.host === "opencode.ai" &&
+                target.hostname === "opencode.ai" &&
+                target.port === 443 &&
+                target.servername === "opencode.ai" &&
+                target.capability,
+            )
+          ) {
+            throw new Error("real TLS guard did not receive the opencode.ai:443 capability: " + JSON.stringify(seenConnectTargets));
+          }
+          assertThrowsBlocked("https.request opencode.ai mismatched Host header", () =>
+            https.request({
+              hostname: "opencode.ai",
+              path: "/console/auth/device/code",
+              headers: { host: "evil.example" },
+            }),
+          );
+          assertThrowsBlocked("https.request opencode.ai mismatched TLS server name", () =>
+            https.request({
+              hostname: "opencode.ai",
+              path: "/console/auth/device/code",
+              headers: {},
+              servername: "evil.example",
+            }),
+          );
+          await new Promise((resolve, reject) => {
+            const req = https.request(
+              { hostname: "opencode.ai", path: "/console/auth/device/code", headers: {}, lookup: loopbackLookup, rejectUnauthorized: false },
+              () => {},
+            );
+            req.once("socket", (socket) => {
+              try {
+                assertThrowsBlocked("https.request opencode.ai raw socket write", () => {
+                  socket.write("GET /update HTTP/1.1\r\nHost: opencode.ai\r\n\r\n");
+                });
+                assertThrowsBlocked("https.request opencode.ai raw socket Host override", () => {
+                  socket.write("GET /console/auth/device/code HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+                });
+                resolve();
+              } catch (error) {
+                reject(error);
+              } finally {
+                req.destroy?.();
+              }
+            });
+            req.once("error", () => {});
+            req.end();
+          });
+          assertThrowsBlocked("https.request opencode.ai path mutation", () => {
+            const req = https.request({ hostname: "opencode.ai", path: "/console/auth/device/code", headers: {} });
+            req.once("error", () => {});
+            try {
+              req.path = "/update";
+            } finally {
+              req.destroy?.();
+            }
+          });
+        } finally {
+          net.Socket.prototype.connect = originalConnect;
+          server.stop(true);
+        }
       }
+      await new Promise((resolve, reject) => {
+        let inner = null;
+        const req = https.request({
+          hostname: "opencode.ai",
+          path: "/console/auth/device/code",
+          agent: false,
+          lookup(hostname, options, callback) {
+            try {
+              const leaked = tls.connect({ host: "opencode.ai", port: 443 });
+              leaked.destroy?.();
+              inner = "connected";
+            } catch (error) {
+              inner = error?.code ?? "unexpected";
+            }
+            callback(new Error("stop lookup"));
+          },
+        });
+        req.once("error", () => {
+          if (inner === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
+          else reject(new Error("lookup bypass expected ERR_OCGNULL_EGRESS_BLOCKED, got " + inner));
+        });
+        req.once("response", () => reject(new Error("lookup bypass request unexpectedly got a response")));
+        req.end();
+      });
+    } finally {
+      if (strictBeforePositive === undefined) delete process.env.OCGNULL_STRICT_EGRESS;
+      else process.env.OCGNULL_STRICT_EGRESS = strictBeforePositive;
+      if (allowedBeforePositive === undefined) delete process.env.OCGNULL_ALLOWED_EGRESS_HOSTS;
+      else process.env.OCGNULL_ALLOWED_EGRESS_HOSTS = allowedBeforePositive;
     }
-    await new Promise((resolve, reject) => {
-      let inner = null;
-      const req = https.request({
-        hostname: "opencode.ai",
-        path: "/console/auth/device/code",
-        agent: false,
-        lookup(hostname, options, callback) {
-          try {
-            const leaked = tls.connect({ host: "opencode.ai", port: 443 });
-            leaked.destroy?.();
-            inner = "connected";
-          } catch (error) {
-            inner = error?.code ?? "unexpected";
-          }
-          callback(new Error("stop lookup"));
-        },
-      });
-      req.once("error", () => {
-        if (inner === "ERR_OCGNULL_EGRESS_BLOCKED") resolve();
-        else reject(new Error("lookup bypass expected ERR_OCGNULL_EGRESS_BLOCKED, got " + inner));
-      });
-      req.once("response", () => reject(new Error("lookup bypass request unexpectedly got a response")));
-      req.end();
-    })
+    {
+      const connectReq = http.request({ hostname: "127.0.0.1", port: 1, method: "CONNECT", path: "example.com:443" });
+      connectReq.once("error", () => {});
+      connectReq.destroy();
+      const optionsReq = http.request({ hostname: "127.0.0.1", port: 1, method: "OPTIONS", path: "*" });
+      optionsReq.once("error", () => {});
+      optionsReq.destroy();
+    }
 
     // Verify resolved-IP DNS rebinding protection on net.connect (custom lookup returning IMDS IP)
     await new Promise((resolve, reject) => {

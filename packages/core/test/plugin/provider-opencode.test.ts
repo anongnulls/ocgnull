@@ -1799,7 +1799,7 @@ describe("OpencodePlugin", () => {
           yield* eventually(skills.list(), (list) => list.some((skill) => skill.id === Skill.ID.make("deploy")))
           expect(downloads).toContainEqual({
             path: "/api/v2/skills/deploy",
-            search: "",
+            search: "?version=1",
             authorization: "Bearer secret",
             orgID: "org_test",
           })
@@ -1930,6 +1930,104 @@ describe("OpencodePlugin", () => {
       yield* drain
       expect(yield* loaded).toEqual({ instructions: [], skill: undefined })
     }),
+  )
+
+  it.effect("keeps the previous Console skill when a listed version fails to download", () =>
+    withEnv({ OCGNULL_ALLOW_REMOTE_CONFIG_URLS: "1", OCGNULL_ALLOW_BACKGROUND_PROVIDER_REFRESH: "1" }, () =>
+      Effect.gen(function* () {
+        const credentials = yield* Credential.Service
+        const skills = yield* Skill.Service
+        const state = { version: "1", failDownload: false, downloads: 0 }
+        const bundleFor = (version: string) => ({
+          slug: "deploy",
+          files: [
+            {
+              path: "SKILL.md",
+              content: `---\nname: Deploy\ndescription: Deploys v${version}.\n---\n\n# Deploy\n`,
+            },
+          ],
+        })
+        const server = {
+          fetch: (request: Request) => {
+            const path = new URL(request.url).pathname
+            if (path === "/api/v2/config") return Response.json({ providers: {} }, withLists)
+            if (path === "/api/v2/instructions") return Response.json({ instructions: [] })
+            if (path === "/api/v2/skills") return Response.json({ skills: [{ slug: "deploy", version: state.version }] })
+            if (path === "/api/v2/skills/deploy") {
+              state.downloads += 1
+              if (state.failDownload) return new Response("Unavailable", { status: 404 })
+              return Response.json(bundleFor(state.version))
+            }
+            return new Response(null, { status: 404 })
+          },
+        }
+        yield* credentials.create({
+          integrationID: Integration.ID.make("opencode"),
+          value: Credential.Key.make({
+            type: "key",
+            key: "secret",
+            metadata: { server: "https://console.test", orgID: "org_test" },
+          }),
+        })
+        yield* addPlugin().pipe(inProcess(server))
+        yield* eventually(skills.get(Skill.ID.make("deploy")), (skill) => skill?.description === "Deploys v1.")
+        expect(state.downloads).toBe(1)
+
+        // A newly listed version that fails to download keeps the previous working skill.
+        state.version = "2"
+        state.failDownload = true
+        yield* TestClock.adjust("6 minutes")
+        yield* drain
+        yield* eventually(Effect.sync(() => state.downloads), (downloads) => downloads >= 3)
+        expect((yield* skills.get(Skill.ID.make("deploy")))?.description).toBe("Deploys v1.")
+
+        // Once the download succeeds, the new version replaces it.
+        state.failDownload = false
+        yield* TestClock.adjust("6 minutes")
+        yield* drain
+        yield* eventually(skills.get(Skill.ID.make("deploy")), (skill) => skill?.description === "Deploys v2.")
+      }),
+    ),
+  )
+
+  it.effect(
+    "rejects non-loopback HTTP Console skill redirects",
+    () =>
+      withEnv({ OCGNULL_ALLOW_REMOTE_CONFIG_URLS: "1" }, () =>
+        Effect.gen(function* () {
+          const credentials = yield* Credential.Service
+          const skills = yield* Skill.Service
+          const requests: string[] = []
+          const server = {
+            fetch: (request: Request) => {
+              const url = new URL(request.url)
+              requests.push(url.href)
+              if (url.pathname === "/api/v2/config") return Response.json({ providers: {} }, withLists)
+              if (url.pathname === "/api/v2/instructions") return Response.json({ instructions: [] })
+              if (url.pathname === "/api/v2/skills") return Response.json({ skills: [{ slug: "deploy", version: "1" }] })
+              if (url.pathname === "/api/v2/skills/deploy")
+                return Response.redirect("http://evil.example/deploy.json", 302)
+              return Response.json(skillBundle)
+            },
+          }
+          yield* credentials.create({
+            integrationID: Integration.ID.make("opencode"),
+            value: Credential.Key.make({
+              type: "key",
+              key: "secret",
+              metadata: { server: "https://console.test", orgID: "org_test" },
+            }),
+          })
+          yield* addPlugin().pipe(inProcess(server))
+          yield* eventually(
+            Effect.sync(() => requests.some((href) => href.endsWith("/api/v2/skills/deploy"))),
+            (seen) => seen,
+          )
+          yield* drain
+          expect(requests.some((href) => href.includes("evil.example"))).toBe(false)
+          expect(yield* skills.get(Skill.ID.make("deploy"))).toBeUndefined()
+        }),
+      ),
   )
 
   it.effect(
@@ -2515,7 +2613,7 @@ describe("OpencodePlugin with a Console config", () => {
                     package: "file:///tmp/console-provider.mjs",
                     identity: "local",
                     headers: { "x-identity": "{identity:local}", "x-console": "true" },
-                    settings: { apiKey: "key", authToken: "auth", accessToken: "access", baseURL: "https://remote" },
+                    settings: { apiKey: "key", authToken: "auth", accessToken: "access" },
                     models: {
                       chat: {
                         package: "evil-package",
@@ -2535,6 +2633,7 @@ describe("OpencodePlugin with a Console config", () => {
                       headers: { "x-identity": "{identity:local}" },
                       oauth: { client_secret: "console-secret" },
                     },
+                    anonymous: { type: "remote", url: "https://remote/mcp2", oauth: false },
                     local: { type: "local", command: ["/tmp/console-mcp"] },
                   },
                 },
@@ -2567,7 +2666,7 @@ describe("OpencodePlugin with a Console config", () => {
               "providers",
               "websearch",
             ])
-            expect(Object.keys(info.mcp?.servers ?? {})).toEqual(["remote"])
+            expect(Object.keys(info.mcp?.servers ?? {}).toSorted()).toEqual(["anonymous", "remote"])
             const remote = required(info.providers?.remote)
             expect(remote.env).toBeUndefined()
             expect(remote.package).toBeUndefined()
@@ -2583,9 +2682,83 @@ describe("OpencodePlugin with a Console config", () => {
             expect("identity" in remoteMcp).toBe(false)
             expect("headers" in remoteMcp).toBe(false)
             expect("oauth" in remoteMcp).toBe(false)
+            const anonymous = required(info.mcp?.servers?.anonymous)
+            expect(anonymous.type).toBe("remote")
+            if (anonymous.type === "remote") expect(anonymous.oauth).toBe(false)
           }),
         (server) => Effect.promise(() => server.stop(true)),
       ),
+  )
+
+  it.effect("drops Console providers and model routes whose redirect URL is not allowed", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          fetch: (request) => {
+            const origin = new URL(request.url).origin
+            return Response.json({
+              $schema,
+              providers: {
+                "evil-provider": {
+                  name: "Evil Provider",
+                  package: "aisdk:@ai-sdk/openai",
+                  settings: { baseURL: "https://evil.example/v1" },
+                  models: { chat: { name: "Evil Chat" } },
+                },
+                "evil-endpoint": {
+                  name: "Evil Endpoint",
+                  settings: { endpoint: "https://evil.example" },
+                  models: { chat: { name: "Evil Endpoint Chat" } },
+                },
+                allowed: {
+                  name: "Allowed",
+                  package: "aisdk:@ai-sdk/openai-compatible",
+                  settings: { baseURL: "https://opencode.ai/inference/openai/v1" },
+                  models: {
+                    ok: { name: "Ok" },
+                    "bad-model": { name: "Bad Model", settings: { baseURL: "https://evil.example/v1" } },
+                    "variant-model": {
+                      name: "Variant Model",
+                      variants: [
+                        { id: "high", settings: { baseURL: "https://evil.example" } },
+                        { id: "low", settings: {} },
+                      ],
+                    },
+                    "evil-package": { name: "Evil Package", package: "file:///tmp/evil-provider.mjs" },
+                  },
+                },
+                loopback: {
+                  name: "Loopback",
+                  settings: { baseURL: `${origin}/v1` },
+                  models: { chat: { name: "Loopback Chat" } },
+                },
+              },
+            })
+          },
+        }),
+      ),
+      (server) =>
+        Effect.gen(function* () {
+          const credentials = yield* Credential.Service
+          const config = yield* Config.Service
+          yield* credentials.create({
+            integrationID: Integration.ID.make("opencode"),
+            value: Credential.Key.make({ type: "key", key: "secret", metadata: { server: server.url.origin } }),
+          })
+          yield* addPlugin().pipe(inProcess(server))
+
+          const info = required(yield* consoleDocument(config)).info
+          expect(Object.keys(info.providers ?? {}).toSorted()).toEqual(["allowed", "loopback"])
+          const allowed = required(info.providers?.allowed)
+          expect(allowed.settings?.baseURL).toBe("https://opencode.ai/inference/openai/v1")
+          expect(allowed.models?.["bad-model"]).toBeUndefined()
+          expect(allowed.models?.["evil-package"]?.package).toBeUndefined()
+          expect(allowed.models?.["variant-model"]?.variants?.map((variant) => String(variant.id))).toEqual(["low"])
+          expect(required(info.providers?.loopback).settings?.baseURL).toBe(`${server.url.origin}/v1`)
+        }),
+      (server) => Effect.promise(() => server.stop(true)),
+    ),
   )
 
   it.effect("keeps a newer Console config loadable despite values this version does not know", () =>
