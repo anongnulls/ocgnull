@@ -838,12 +838,24 @@ export function installEgressFirewall(): void {
       }
     }
   }
-  const socketPayloadChunks = (payload: unknown): unknown[] =>
-    Array.isArray(payload)
-      ? payload.flatMap((item) =>
-          item && typeof item === "object" && "chunk" in item ? [(item as { chunk?: unknown }).chunk] : [item],
-        )
-      : [payload]
+  const socketPayloadChunks = (
+    payload: unknown,
+    encoding?: unknown,
+  ): Array<{ readonly chunk: unknown; readonly encoding?: BufferEncoding }> => {
+    const items = Array.isArray(payload) ? payload : [payload]
+    return items.flatMap((item) => {
+      if (item && typeof item === "object" && "chunk" in item) {
+        const record = item as { chunk?: unknown; encoding?: unknown }
+        return [
+          {
+            chunk: record.chunk,
+            encoding: typeof record.encoding === "string" ? (record.encoding as BufferEncoding) : undefined,
+          },
+        ]
+      }
+      return [{ chunk: item, encoding: typeof encoding === "string" ? (encoding as BufferEncoding) : undefined }]
+    })
+  }
   const validateRestrictedRequestTarget = (state: RestrictedSocketState, target: string) => {
     if (target.startsWith("/")) {
       assertAllowedUrl(`${state.origin}${target}`)
@@ -882,17 +894,20 @@ export function installEgressFirewall(): void {
     }
     return { chunked, contentLength }
   }
-  const assertRestrictedSocketPayload = (state: RestrictedSocketState, payload: unknown) => {
+  const assertRestrictedSocketPayload = (state: RestrictedSocketState, payload: unknown, encoding?: unknown) => {
     const append = (text: string) => {
       state.buffer += text
       let progressed = true
       while (progressed) {
         progressed = false
         if (state.phase === "headers") {
-          if (state.buffer.length > 65536)
-            throw new EgressBlockedError(`${state.origin}/`, "oversized socket request headers")
           const end = state.buffer.indexOf("\r\n\r\n")
-          if (end === -1) break
+          if (end === -1) {
+            if (state.buffer.length > 65536)
+              throw new EgressBlockedError(`${state.origin}/`, "oversized socket request headers")
+            break
+          }
+          if (end > 65536) throw new EgressBlockedError(`${state.origin}/`, "oversized socket request headers")
           const head = state.buffer.slice(0, end)
           state.buffer = state.buffer.slice(end + 4)
           const { chunked, contentLength } = validateRestrictedRequestHead(state, head)
@@ -959,9 +974,18 @@ export function installEgressFirewall(): void {
         }
       }
     }
-    for (const chunk of socketPayloadChunks(payload)) {
-      if (typeof chunk === "string") append(chunk)
-      else if (chunk instanceof Uint8Array) append(Buffer.from(chunk).toString("latin1"))
+    for (const { chunk, encoding: chunkEncoding } of socketPayloadChunks(payload, encoding)) {
+      if (typeof chunk === "string") {
+        let bytes: Buffer
+        try {
+          bytes = Buffer.from(chunk, chunkEncoding ?? "utf8")
+        } catch {
+          throw new EgressBlockedError(`${state.origin}/`, "invalid socket text encoding")
+        }
+        append(bytes.toString("latin1"))
+      } else if (chunk instanceof Uint8Array) {
+        append(Buffer.from(chunk).toString("latin1"))
+      }
     }
   }
   const guardRestrictedSocketMethod = (proto: Record<string, unknown>, method: string, force = false) => {
@@ -974,7 +998,8 @@ export function installEgressFirewall(): void {
         if (state) {
           const payload = args[0]
           if (restrictedSocketWriteDepth.value === 0 && payload !== undefined && payload !== null && payload !== "") {
-            assertRestrictedSocketPayload(state, payload)
+            const encoding = method === "writev" || method === "_writev" ? undefined : args[1]
+            assertRestrictedSocketPayload(state, payload, encoding)
           }
           restrictedSocketWriteDepth.value += 1
           try {
