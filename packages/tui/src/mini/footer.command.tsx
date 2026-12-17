@@ -470,11 +470,13 @@ export function RunCommandMenuBody(props: {
         action: "agent",
         category: "Agent",
         display: "Switch agent",
+        footer: "/agent",
       },
       {
         action: "model",
         category: "Agent",
         display: "Switch model",
+        footer: "/model",
       },
       ...(props.queued().length > 0
         ? [
@@ -503,6 +505,7 @@ export function RunCommandMenuBody(props: {
               action: "variant.list" as const,
               category: "Agent",
               display: "Switch model variant",
+              footer: "/variant",
               keywords: `variant variants ${props.variants().join(" ")}`,
             },
           ]

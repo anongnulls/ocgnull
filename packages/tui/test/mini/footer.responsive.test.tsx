@@ -368,6 +368,33 @@ test.each([false, true])("wrapped notices reserve space beside a six-line draft 
   }
 })
 
+test("shell prompt text before a picker command stays intact", async () => {
+  const app = await setup()
+  try {
+    await app.settle()
+    app.mockInput.pressKey("!")
+    await app.mockInput.typeText("echo /models")
+    await app.settle()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("echo /models")
+    app.mockInput.pressEnter()
+    await app.settle()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("echo /models")
+    app.mockInput.pressEnter()
+    await app.settle()
+    expect(app.prompts).toMatchObject([{ text: "echo /models", mode: "shell" }])
+
+    app.mockInput.pressKey("!")
+    await app.mockInput.typeText("echo /settings")
+    await app.settle()
+    app.mockInput.pressEnter()
+    await app.settle()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("echo /settings ")
+    expect(app.prompts).toHaveLength(1)
+  } finally {
+    app.cleanup()
+  }
+})
+
 test.each([false, true])("composer and autocomplete share the physical height budget (mono=%s)", async (mono) => {
   const app = await setup(mono)
   const draft = "first\nsecond\nthird\nfourth\nfifth\nsixth"
@@ -430,11 +457,11 @@ test.each([false, true])("composer and autocomplete share the physical height bu
       for (let index = 1; index <= 12; index++) {
         app.mockInput.pressKey("ARROW_DOWN")
         await app.settle()
-        expect(app.selected()).toContain(`/cmd-${String(index).padStart(2, "0")}`)
+        expect(app.selected()).toContain(`/cmd-${String(index - 1).padStart(2, "0")}`)
       }
       for (let index = 0; index < 12; index++) app.mockInput.pressKey("ARROW_UP")
       await app.settle()
-      expect(app.selected()).toContain("/cmd-00")
+      expect(app.selected()).toContain("/agent")
     }
   } finally {
     app.cleanup()

@@ -83,6 +83,26 @@ export function isCompactCommand(input: string): boolean {
   return input.trim().toLowerCase() === "/compact"
 }
 
+export type LocalSlashAction = "settings" | "model" | "agent" | "variant"
+
+const LOCAL_SLASH_ACTIONS = new Map<string, LocalSlashAction>([
+  ["settings", "settings"],
+  ["model", "model"],
+  ["models", "model"],
+  ["agent", "agent"],
+  ["agents", "agent"],
+  ["variant", "variant"],
+  ["variants", "variant"],
+  ["thinking", "variant"],
+  ["effort", "variant"],
+])
+
+export function localSlashAction(input: string): LocalSlashAction | undefined {
+  const text = input.trim().toLowerCase()
+  if (!text.startsWith("/")) return
+  return LOCAL_SLASH_ACTIONS.get(text.slice(1))
+}
+
 export function createPromptHistory(items?: RunPrompt[]): PromptHistoryState {
   const list = (items ?? [])
     .filter((item) => item.text.trim().length > 0 || item.parts.some((part) => part.type === "file"))

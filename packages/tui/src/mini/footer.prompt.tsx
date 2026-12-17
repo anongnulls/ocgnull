@@ -44,6 +44,8 @@ import {
   EXIT_COMMANDS,
   isExitCommand,
   isCompactCommand,
+  localSlashAction,
+  type LocalSlashAction,
   mentionTriggerIndex,
   slashTriggerIndex,
   isNewCommand,
@@ -54,7 +56,13 @@ import {
 import { parseFileLineRange, parseSlashHead, stripFileLineRange } from "../prompt/parse"
 import { Keymap } from "../context/keymap"
 import { realignEditorPromptParts, resolveEditorSlashValue } from "./prompt.editor"
-import { FOOTER_COMPACT_WIDTH, FOOTER_MENU_ROWS, createFooterMenuState, footerRail, type RunFooterMenuItem } from "./footer.menu"
+import {
+  FOOTER_COMPACT_WIDTH,
+  FOOTER_MENU_ROWS,
+  createFooterMenuState,
+  footerRail,
+  type RunFooterMenuItem,
+} from "./footer.menu"
 import type { RunFooterTheme } from "./theme"
 import type {
   FooterQueuedPrompt,
@@ -105,10 +113,13 @@ type Auto = RunFooterMenuItem & {
 type SlashOption = RunFooterMenuItem & {
   kind: "slash"
   name: string
-  action?: "editor" | "settings"
+  aliases?: string[]
+  action?: "editor" | "settings" | "model" | "agent" | "variant"
 }
 
 type PromptOption = Auto | SlashOption
+
+const SHELL_HIDDEN_SLASH_ACTIONS = new Set<string>(["model", "agent", "variant"])
 
 type MenuMode = false | "mention" | "slash"
 
@@ -138,6 +149,9 @@ type PromptInput = {
   onExitRequest?: () => boolean
   onExit: () => void
   onSettings: () => void
+  onModel: () => void
+  onAgent: () => void
+  onVariant: () => void
   onRows: (rows: number) => void
   onStatus: (text: string) => void
 }
@@ -507,7 +521,7 @@ export function createPromptState(input: PromptInput): PromptState {
   )
   const mentionOptions = createMemo(() => [...agents(), ...files(), ...references()])
   const slashOptions = createMemo<SlashOption[]>(() => {
-    const builtins = [
+    const builtins: SlashOption[] = [
       {
         kind: "slash",
         action: "editor" as const,
@@ -522,6 +536,30 @@ export function createPromptState(input: PromptInput): PromptState {
         display: "/settings",
         description: "configure Mini transcript output",
       } satisfies SlashOption,
+      {
+        kind: "slash",
+        action: "model" as const,
+        name: "model",
+        aliases: ["models"],
+        display: "/model",
+        description: "switch model",
+      } satisfies SlashOption,
+      {
+        kind: "slash",
+        action: "agent" as const,
+        name: "agent",
+        aliases: ["agents"],
+        display: "/agent",
+        description: "switch agent",
+      } satisfies SlashOption,
+      {
+        kind: "slash",
+        action: "variant" as const,
+        name: "variant",
+        aliases: ["variants", "thinking", "effort"],
+        display: "/variant",
+        description: "switch model variant",
+      } satisfies SlashOption,
       { kind: "slash", name: "new", display: "/new", description: "start a new session" } satisfies SlashOption,
       {
         kind: "slash",
@@ -533,10 +571,12 @@ export function createPromptState(input: PromptInput): PromptState {
         (name) => ({ kind: "slash", name, display: `/${name}`, description: "close session" }) satisfies SlashOption,
       ),
     ]
-    const hidden = new Set(builtins.map((item) => item.name))
-    return [
+    const hidden = new Set(
+      builtins.flatMap((item) => [item.name, ...(item.aliases ?? [])]).map((name) => name.toLowerCase()),
+    )
+    const entries = [
       ...(input.commands() ?? [])
-        .filter((item) => !hidden.has(item.name))
+        .filter((item) => !hidden.has(item.name.toLowerCase()))
         .map(
           (item) =>
             ({
@@ -548,6 +588,8 @@ export function createPromptState(input: PromptInput): PromptState {
         ),
       ...builtins,
     ].sort((a, b) => a.display.localeCompare(b.display))
+    if (!shell()) return entries
+    return entries.filter((item) => !("action" in item && item.action && SHELL_HIDDEN_SLASH_ACTIONS.has(item.action)))
   })
   const options = createMemo<PromptOption[]>(() => {
     const mixed: PromptOption[] = mode() === "slash" ? slashOptions() : mentionOptions()
@@ -566,7 +608,12 @@ export function createPromptState(input: PromptInput): PromptState {
 
     return fuzzysort
       .go(next, mixed, {
-        keys: [(item) => (item.kind === "mention" ? item.value : item.name).trimEnd(), "display", "description"],
+        keys: [
+          (item) => (item.kind === "mention" ? item.value : item.name).trimEnd(),
+          (item) => (item.kind === "slash" ? (item.aliases?.join(" ") ?? "") : ""),
+          "display",
+          "description",
+        ],
       })
       .map((item) => item.obj)
   })
@@ -1028,6 +1075,23 @@ export function createPromptState(input: PromptInput): PromptState {
     }
   }
 
+  const runLocalSlashAction = (action: LocalSlashAction) => {
+    switch (action) {
+      case "settings":
+        input.onSettings()
+        return
+      case "model":
+        input.onModel()
+        return
+      case "agent":
+        input.onAgent()
+        return
+      case "variant":
+        input.onVariant()
+        return
+    }
+  }
+
   const select = (item?: PromptOption, delivery: RunDelivery = "steer") => {
     const next = item ?? options()[menu.selected()]
     if (!next || !area || area.isDestroyed) {
@@ -1042,9 +1106,18 @@ export function createPromptState(input: PromptInput): PromptState {
         return
       }
 
-      if (next.action === "settings" && !shell()) {
+      if (!shell() && next.action) {
+        if (delivery === "queue") {
+          input.onStatus("this prompt cannot be queued")
+          return
+        }
         cancelAutocomplete()
-        input.onSettings()
+        runLocalSlashAction(next.action)
+        return
+      }
+
+      if (delivery === "queue" && shell()) {
+        input.onStatus("this prompt cannot be queued")
         return
       }
 
@@ -1053,14 +1126,13 @@ export function createPromptState(input: PromptInput): PromptState {
       const local = !shell() && (next.name === "new" || isExitCommand(`/${next.name}`))
       const separator = !shell() && !local && head && /\s/.test(area.plainText[head.end] ?? "") ? "" : " "
       const text = `/${next.name}${separator}`
+      const trigger = at()
+      const deleteStart = shell() || !head ? trigger : 0
+      const deleteEnd = shell() || !head ? cursor : measure(local ? area.plainText : area.plainText.slice(0, head.end))
 
-      deleteCells(
-        area,
-        0,
-        shell() || !head ? cursor : measure(local ? area.plainText : area.plainText.slice(0, head.end)),
-      )
+      deleteCells(area, deleteStart, deleteEnd)
       area.insertText(text)
-      area.cursorOffset = measure(text)
+      area.cursorOffset = deleteStart + measure(text)
       hide()
       syncDraft()
       if (!shell()) {
@@ -1142,6 +1214,7 @@ export function createPromptState(input: PromptInput): PromptState {
     const current = input.view()
     if (current === "command") return false
     if (current === "skill") return false
+    if (current === "agent") return false
     if (current === "model") return false
     if (current === "variant") return false
     if (current === "settings") return false
@@ -1372,13 +1445,14 @@ export function createPromptState(input: PromptInput): PromptState {
     }
 
     const command = next.mode === "shell" ? undefined : selectedCommand(next.text, next.command)
+    const local = command || next.mode === "shell" ? undefined : localSlashAction(next.text)
     if (
       delivery === "queue" &&
       (next.mode === "shell" ||
         isNewCommand(next.text) ||
         isCompactCommand(next.text) ||
         isExitCommand(next.text) ||
-        next.text.trim().toLowerCase() === "/settings")
+        local !== undefined)
     ) {
       input.onStatus("this prompt cannot be queued")
       return
@@ -1388,9 +1462,9 @@ export function createPromptState(input: PromptInput): PromptState {
       return
     }
 
-    if (!command && next.mode !== "shell" && next.text.trim().toLowerCase() === "/settings") {
+    if (local) {
       resetDraft()
-      input.onSettings()
+      runLocalSlashAction(local)
       return
     }
 
