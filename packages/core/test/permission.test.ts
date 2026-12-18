@@ -54,6 +54,51 @@ const it = testEffect(
   ),
 )
 
+const savedHold: {
+  started?: Deferred.Deferred<void>
+  gate?: Deferred.Deferred<void>
+  added: number
+} = { added: 0 }
+const savedConfigTest = Config.testLayer()
+const itSaved = testEffect(
+  Layer.merge(
+    AppNodeBuilder.build(
+      LayerNode.group([
+        Database.node,
+        Bus.node,
+        SessionStore.node,
+        PermissionSaved.node,
+        Agent.node,
+        PluginHooks.node,
+        Permission.node,
+      ]),
+      [
+        Location.node.replace(current),
+        Config.node.replace(savedConfigTest),
+        PermissionSaved.node.replace(
+          Layer.succeed(
+            PermissionSaved.Service,
+            PermissionSaved.Service.of({
+              list: () => Effect.succeed([]),
+              add: () =>
+                Effect.gen(function* () {
+                  savedHold.added += 1
+                  if (savedHold.started && savedHold.gate) {
+                    yield* Deferred.succeed(savedHold.started, undefined)
+                    yield* Deferred.await(savedHold.gate)
+                  }
+                }),
+              update: () => Effect.die("unused PermissionSaved.update"),
+              remove: () => Effect.void,
+            }),
+          ),
+        ),
+      ],
+    ),
+    savedConfigTest,
+  ),
+)
+
 const decodeConfig = Schema.decodeUnknownSync(Info)
 const setPolicies = (...policies: ConfigPolicy.Info[]) =>
   Effect.gen(function* () {
@@ -1013,6 +1058,37 @@ describe("Permission", () => {
       expect(assertExit._tag).toBe("Failure")
       yield* service.reply({ requestID: request.id, reply: "reject" })
       expect(yield* service.list()).toEqual([])
+    }),
+  )
+
+  itSaved.effect("a rejection waits for an in-flight Always grant save before settling", () =>
+    Effect.gen(function* () {
+      savedHold.added = 0
+      savedHold.started = yield* Deferred.make<void>()
+      savedHold.gate = yield* Deferred.make<void>()
+      const started = savedHold.started
+      const gate = savedHold.gate
+      try {
+        yield* setup()
+        const service = yield* Permission.Service
+        const { fiber, request } = yield* waitForRequest({ save: ["src/*"] })
+        const approval = yield* Effect.forkScoped(service.reply({ requestID: request.id, reply: "always" }))
+        yield* Deferred.await(started)
+        const rejection = yield* Effect.forkScoped(service.reply({ requestID: request.id, reply: "reject" }))
+        for (let index = 0; index < 5; index++) yield* Effect.yieldNow
+        expect(savedHold.added).toBe(1)
+        expect(yield* service.list()).toHaveLength(1)
+        yield* Deferred.succeed(gate, undefined)
+        const approvalExit = yield* Fiber.await(approval)
+        const rejectionExit = yield* Fiber.await(rejection)
+        expect(approvalExit._tag).toBe("Success")
+        expect(rejectionExit._tag).toBe("Failure")
+        const waiterExit = yield* Fiber.await(fiber)
+        expect(waiterExit._tag).toBe("Success")
+      } finally {
+        savedHold.started = undefined
+        savedHold.gate = undefined
+      }
     }),
   )
 

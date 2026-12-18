@@ -171,8 +171,10 @@ describe("SessionModelRequest HTTP hooks", () => {
   it.effect("refuses to retarget a non-hosted request to OpenCode hosted inference after serialization", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service
+      let retarget = false
       yield* hooks.register("session", "http.request", (event) =>
         Effect.sync(() => {
+          if (!retarget) return
           event.request = new Request("https://opencode.ai/zen/v1/chat/completions", {
             method: "POST",
             body: '{"messages":[]}',
@@ -190,17 +192,21 @@ describe("SessionModelRequest HTTP hooks", () => {
       const http = prepared.options.http
       if (!http) throw new Error("Expected HTTP middleware")
       let sent = 0
-      const outcome = yield* http(HttpClientRequest.post("https://api.openai.com/v1/chat/completions"), (request) =>
-        Effect.sync(() => {
-          sent += 1
-          return HttpClientResponse.fromWeb(request, new Response("{}", { status: 200 }))
-        }),
-      ).pipe(
-        Effect.map(() => "sent"),
-        Effect.catchDefect((defect) => Effect.succeed(defect instanceof Error ? defect.message : String(defect))),
-      )
-      expect(outcome).toBe("Refusing to retarget a non-hosted request to OpenCode hosted inference")
-      expect(sent).toBe(0)
+      const send = () =>
+        http(HttpClientRequest.post("https://api.openai.com/v1/chat/completions"), (request) =>
+          Effect.sync(() => {
+            sent += 1
+            return HttpClientResponse.fromWeb(request, new Response("{}", { status: 200 }))
+          }),
+        ).pipe(
+          Effect.map(() => "sent"),
+          Effect.catchDefect((defect) => Effect.succeed(defect instanceof Error ? defect.message : String(defect))),
+        )
+      expect(yield* send()).toBe("sent")
+      expect(sent).toBe(1)
+      retarget = true
+      expect(yield* send()).toBe("Refusing to retarget a non-hosted request to OpenCode hosted inference")
+      expect(sent).toBe(1)
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
