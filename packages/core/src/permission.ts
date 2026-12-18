@@ -182,6 +182,7 @@ interface Pending {
   readonly request: Request
   readonly agent?: Agent.ID
   readonly deferred: Deferred.Deferred<void, DeclinedError | CorrectedError>
+  claim?: symbol
 }
 
 const layer = Layer.effect(
@@ -394,11 +395,18 @@ const layer = Layer.effect(
       return (yield* evaluateInput(input)).effect === "allow"
     })
 
-    const takePending = (item: Pending) =>
+    const claimPending = (item: Pending) =>
       Effect.sync(() => {
-        if (pending.get(item.request.id) !== item) return false
-        pending.delete(item.request.id)
-        return true
+        if (pending.get(item.request.id) !== item || item.claim !== undefined) return undefined
+        const claim = Symbol()
+        item.claim = claim
+        return claim
+      })
+
+    const finishPending = (item: Pending, claim: symbol) =>
+      Effect.sync(() => {
+        if (pending.get(item.request.id) === item) pending.delete(item.request.id)
+        if (item.claim === claim) item.claim = undefined
       })
 
     const reply = Effect.fn("Permission.reply")((input: ReplyInput) =>
@@ -408,30 +416,34 @@ const layer = Layer.effect(
           if (!existing) return yield* new NotFoundError({ requestID: input.requestID })
 
           if (input.reply === "reject") {
-            if (!(yield* takePending(existing))) return yield* new NotFoundError({ requestID: input.requestID })
+            const claim = yield* claimPending(existing)
+            if (claim === undefined) return yield* new NotFoundError({ requestID: input.requestID })
+            yield* Deferred.fail(
+              existing.deferred,
+              input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
+            )
+            yield* finishPending(existing, claim)
             yield* bus.publish(Permission.Event.Replied, {
               sessionID: existing.request.sessionID,
               requestID: existing.request.id,
               reply: "reject",
             })
-            yield* Deferred.fail(
-              existing.deferred,
-              input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
-            )
             for (const [, item] of pending) {
               if (item.request.sessionID !== existing.request.sessionID) continue
               if (item.request.source?.messageID !== existing.request.source?.messageID) continue
-              if (!(yield* takePending(item))) continue
-              yield* bus.publish(Permission.Event.Replied, {
-                sessionID: item.request.sessionID,
-                requestID: item.request.id,
-                reply: "reject",
-              })
+              const siblingClaim = yield* claimPending(item)
+              if (siblingClaim === undefined) continue
               // Feedback applies to the whole batch, so parallel asks don't end the step.
               yield* Deferred.fail(
                 item.deferred,
                 input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
               )
+              yield* finishPending(item, siblingClaim)
+              yield* bus.publish(Permission.Event.Replied, {
+                sessionID: item.request.sessionID,
+                requestID: item.request.id,
+                reply: "reject",
+              })
             }
             return
           }
@@ -442,22 +454,19 @@ const layer = Layer.effect(
           const current = yield* evaluateInput({ ...existing.request, agent: existing.agent }).pipe(
             Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
           )
-          if (!(yield* takePending(existing))) return yield* new NotFoundError({ requestID: input.requestID })
+          const claim = yield* claimPending(existing)
+          if (claim === undefined) return yield* new NotFoundError({ requestID: input.requestID })
           if (!current || current.effect === "deny") {
+            yield* Deferred.fail(existing.deferred, new DeclinedError())
+            yield* finishPending(existing, claim)
             yield* bus.publish(Permission.Event.Replied, {
               sessionID: existing.request.sessionID,
               requestID: existing.request.id,
               reply: "reject",
             })
-            yield* Deferred.fail(existing.deferred, new DeclinedError())
             return
           }
 
-          yield* bus.publish(Permission.Event.Replied, {
-            sessionID: existing.request.sessionID,
-            requestID: existing.request.id,
-            reply: input.reply,
-          })
           const savedResources =
             input.reply === "always" && existing.request.save?.length && current.save !== undefined
               ? existing.request.save
@@ -467,9 +476,26 @@ const layer = Layer.effect(
               projectID: location.project.id,
               action: existing.request.action,
               resources: savedResources,
-            })
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Deferred.failCause(existing.deferred, cause).pipe(
+                  Effect.andThen(finishPending(existing, claim)),
+                  Effect.andThen(Effect.failCause(cause)),
+                ),
+              ),
+            )
+          }
+          if (pending.get(existing.request.id) !== existing || existing.claim !== claim) {
+            yield* finishPending(existing, claim)
+            return yield* new NotFoundError({ requestID: input.requestID })
           }
           yield* Deferred.succeed(existing.deferred, undefined)
+          yield* finishPending(existing, claim)
+          yield* bus.publish(Permission.Event.Replied, {
+            sessionID: existing.request.sessionID,
+            requestID: existing.request.id,
+            reply: input.reply,
+          })
           if (!savedResources?.length) return
 
           for (const [, item] of pending) {
@@ -478,13 +504,15 @@ const layer = Layer.effect(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
             if (result?.effect !== "allow") continue
-            if (!(yield* takePending(item))) continue
+            const siblingClaim = yield* claimPending(item)
+            if (siblingClaim === undefined) continue
+            yield* Deferred.succeed(item.deferred, undefined)
+            yield* finishPending(item, siblingClaim)
             yield* bus.publish(Permission.Event.Replied, {
               sessionID: item.request.sessionID,
               requestID: item.request.id,
               reply: "always",
             })
-            yield* Deferred.succeed(item.deferred, undefined)
           }
         }),
       ),

@@ -506,18 +506,18 @@ export const OpencodePlugin = define<
                 // cannot delete the cache and then let a waiter that passed an earlier check restore it.
                 Effect.sync(() => {
                   if (auth.get(workspace) !== configAuth) return undefined
-                  if (remote) return persistRemote(workspace, remote)
-                  clearPersistedRemote(workspace)
-                  return { persisted: true as const }
+                  return remote ? persistRemote(workspace, remote) : clearPersistedRemote(workspace)
                 }).pipe(
                   Effect.flatMap((outcome) => {
                     if (outcome === undefined) return Effect.fail(staleConsoleConfig)
                     if (!outcome.persisted) {
                       const warning = Effect.logWarning(
-                        "failed to persist OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
-                        { operation: "persistRemote", ...(outcome.code ? { code: outcome.code } : {}) },
+                        outcome.operation === "persistRemote"
+                          ? "failed to persist OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable"
+                          : "failed to clear persisted OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
+                        { operation: outcome.operation, ...(outcome.code ? { code: outcome.code } : {}) },
                       )
-                      const invalidation = outcome.invalidated
+                      const invalidation = outcome.staleInvalidated
                         ? Effect.void
                         : Effect.logWarning(
                             "failed to invalidate stale OpenCode Console policy after persistence failure",
@@ -1120,6 +1120,9 @@ export const OpencodePlugin = define<
           const current = yield* storedWorkspace(active)
           // Reload when the full workspace identity changed (e.g. OAuth refresh moved the credential to another
           // org), or when a locked-down startup is retrying after a connection update establishes its policy.
+          if (snapshot.policyUnavailable && snapshot.workspace) {
+            yield* cache.evict(`opencode-console:${snapshot.workspace}`)
+          }
           if (current?.workspace !== snapshot.workspace || snapshot.policyUnavailable) {
             yield* scheduleWorkspaceRefresh()
           }
@@ -1517,14 +1520,31 @@ function persistedRemotePath(workspace: string): string {
 
 type PersistOutcome =
   | { readonly persisted: true }
-  | { readonly persisted: false; readonly invalidated: boolean; readonly code?: string }
+  | {
+      readonly persisted: false
+      readonly operation: "persistRemote" | "clearPersistedRemote"
+      readonly staleInvalidated: boolean
+      readonly code?: string
+    }
 
+const PERSISTED_TOMBSTONE = JSON.stringify({ __ocgnullPersistedPolicy: "invalidated" })
 const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,64}$/
+type PathState = "absent" | "present" | "unknown"
 
 function errorCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object" || !("code" in error)) return undefined
   const code = (error as { readonly code?: unknown }).code
   return typeof code === "string" && SAFE_ERROR_CODE.test(code) ? code : undefined
+}
+
+function pathState(file: string): PathState {
+  try {
+    fs.lstatSync(file)
+    return "present"
+  } catch (error) {
+    const code = errorCode(error)
+    return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "unknown"
+  }
 }
 
 function persistedInvalidatedPath(workspace: string): string {
@@ -1537,20 +1557,25 @@ function persistedInvalidatedPath(workspace: string): string {
   return file
 }
 
-function clearPersistedInvalidated(workspace: string): void {
+function clearPersistedInvalidated(workspace: string): { readonly ok: true } | { readonly ok: false; readonly code?: string } {
   try {
     fs.rmSync(persistedInvalidatedPath(workspace), { force: true })
-  } catch {
-    // ignore
+    return { ok: true }
+  } catch (error) {
+    const code = errorCode(error)
+    return { ok: false, ...(code ? { code } : {}) }
   }
 }
 
 function isPersistedInvalidated(workspace: string): boolean {
-  try {
-    return fs.existsSync(persistedInvalidatedPath(workspace))
-  } catch {
-    return false
-  }
+  return pathState(persistedInvalidatedPath(workspace)) !== "absent"
+}
+
+function writeExclusiveMarker(marker: string): void {
+  fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 })
+  // Remove any planted entry first, then create exclusively so a link raced in between fails closed.
+  fs.rmSync(marker, { force: true })
+  fs.writeFileSync(marker, PERSISTED_TOMBSTONE, { encoding: "utf8", mode: 0o600, flag: "wx" })
 }
 
 function invalidatePersistedRemote(workspace: string): boolean {
@@ -1560,18 +1585,27 @@ function invalidatePersistedRemote(workspace: string): boolean {
   } catch {
     // fall through to other invalidation forms
   }
-  if (!fs.existsSync(file)) return true
-  // Tombstone the readable file in place when the directory is read-only but the file itself is writable.
+  if (pathState(file) === "absent") return true
+  // Tombstone a readable regular file in place when the directory is read-only but the file is writable.
   try {
-    fs.writeFileSync(file, JSON.stringify({ invalidated: true }), { encoding: "utf8", mode: 0o600 })
-    return true
+    const info = fs.lstatSync(file)
+    if (info.isFile()) {
+      const fd = fs.openSync(
+        file,
+        fs.constants.O_WRONLY | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0),
+      )
+      try {
+        fs.writeFileSync(fd, PERSISTED_TOMBSTONE, { encoding: "utf8" })
+      } finally {
+        fs.closeSync(fd)
+      }
+      return true
+    }
   } catch {
     // fall through to the external marker
   }
   try {
-    const marker = persistedInvalidatedPath(workspace)
-    fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 })
-    fs.writeFileSync(marker, JSON.stringify({ invalidated: true }), { encoding: "utf8", mode: 0o600 })
+    writeExclusiveMarker(persistedInvalidatedPath(workspace))
     return true
   } catch {
     return false
@@ -1595,7 +1629,15 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): Per
     const encoded = Schema.encodeSync(ConfigIntegration.Remote)(sanitized)
     fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
     fs.renameSync(tmp, file)
-    clearPersistedInvalidated(workspace)
+    const cleared = clearPersistedInvalidated(workspace)
+    if (!cleared.ok) {
+      return {
+        persisted: false,
+        operation: "persistRemote",
+        staleInvalidated: true,
+        ...(cleared.code ? { code: cleared.code } : {}),
+      }
+    }
     return { persisted: true }
   } catch (error) {
     try {
@@ -1607,7 +1649,12 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): Per
     // Tolerate a read-only cache for the active session, but invalidate any older readable policy so a
     // later cold start cannot restore weaker restrictions, and report the lost durable protection.
     const invalidated = invalidatePersistedRemote(workspace)
-    return { persisted: false, invalidated, ...(code ? { code } : {}) }
+    return {
+      persisted: false,
+      operation: "persistRemote",
+      staleInvalidated: invalidated,
+      ...(code ? { code } : {}),
+    }
   }
 }
 
@@ -1635,20 +1682,46 @@ function clearPersistedSignedOut(workspace: string): void {
 }
 
 function isPersistedSignedOut(workspace: string): boolean {
-  try {
-    return fs.existsSync(persistedSignedOutPath(workspace))
-  } catch {
-    return false
-  }
+  return pathState(persistedSignedOutPath(workspace)) !== "absent"
 }
 
-function clearPersistedRemote(workspace: string): void {
-  clearPersistedInvalidated(workspace)
+function clearPersistedRemote(workspace: string): PersistOutcome {
+  const file = persistedRemotePath(workspace)
+  let removalCode: string | undefined
   try {
-    fs.rmSync(persistedRemotePath(workspace), { force: true })
-  } catch {
-    // ignore
+    fs.rmSync(file, { force: true })
+  } catch (error) {
+    removalCode = errorCode(error)
   }
+  if (pathState(file) !== "absent") {
+    const invalidated = invalidatePersistedRemote(workspace)
+    return {
+      persisted: false,
+      operation: "clearPersistedRemote",
+      staleInvalidated: invalidated,
+      ...(removalCode ? { code: removalCode } : {}),
+    }
+  }
+  // Remove the marker only after the stale policy file is confirmed gone.
+  const cleared = clearPersistedInvalidated(workspace)
+  if (!cleared.ok) {
+    return {
+      persisted: false,
+      operation: "clearPersistedRemote",
+      staleInvalidated: true,
+      ...(cleared.code ? { code: cleared.code } : {}),
+    }
+  }
+  return { persisted: true }
+}
+
+function isTombstone(raw: unknown): boolean {
+  return (
+    raw !== null &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    (raw as Record<string, unknown>).__ocgnullPersistedPolicy === "invalidated"
+  )
 }
 
 function loadPersistedRemote(workspace: string): Effect.Effect<ConsoleConfig | undefined> {
@@ -1658,7 +1731,7 @@ function loadPersistedRemote(workspace: string): Effect.Effect<ConsoleConfig | u
     catch: () => undefined,
   }).pipe(
     Effect.flatMap((raw) =>
-      raw === undefined
+      raw === undefined || isTombstone(raw)
         ? Effect.succeed(undefined)
         : Schema.decodeUnknownEffect(ConfigIntegration.Remote)(raw).pipe(
             Effect.map((remote): ConsoleConfig => ({ ...remote, lists: false, instructions: [], skills: [] })),

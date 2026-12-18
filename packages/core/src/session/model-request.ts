@@ -503,9 +503,10 @@ export const layer = Layer.effect(
         model.ref.providerID === "opencode" ||
         model.ref.providerID === "opencode-go" ||
         (model.model.api.baseURL !== undefined && isOpencodeProviderUrl(model.model.api.baseURL))
-      // Export only a provider-scoped pseudonym of the local lineage so hosted routing keeps its affinity
-      // without receiving the application's local session, parent, or fork-source identifier.
+      // Export only a provider-scoped pseudonym of the local lineage so hosted routing and prompt-cache
+      // keys keep their affinity without receiving the local session, parent, or fork-source identifier.
       const opencodeSession = `ses_${Hash.sha256(`opencode-session:${model.ref.providerID}:${affinity}`).slice(0, 32)}`
+      const baseAffinity = /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity
       const base = ai.request({
         model: model.model,
         http: {
@@ -517,7 +518,7 @@ export const layer = Layer.effect(
           fetch: model.fetch,
         },
         // TODO: Persist cache lineage so nested forks reuse the root session's cache key.
-        affinity: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
+        affinity: sendOpencodeSession ? opencodeSession : baseAffinity,
         cache: model.cache?.ttl === undefined ? undefined : { ttl: model.cache.ttl },
         system: shaped.system,
         messages: boundMedia(
@@ -545,13 +546,27 @@ export const layer = Layer.effect(
         baseURL,
         headers: { ...base.http?.headers },
       })
+      const nextModel =
+        modelHook.baseURL !== undefined && modelHook.baseURL !== baseURL
+          ? LanguageModel.update(base.model, { api: base.model.api.with({ baseURL: modelHook.baseURL }) })
+          : base.model
+      const effectiveBaseURL = nextModel.api.baseURL
+      const effectiveSendOpencodeSession =
+        model.ref.providerID === "opencode" ||
+        model.ref.providerID === "opencode-go" ||
+        (effectiveBaseURL !== undefined && isOpencodeProviderUrl(effectiveBaseURL))
+      const hookedHeaders = { ...modelHook.headers }
+      const hookHasOpencodeSession = Object.keys(hookedHeaders).some(
+        (key) => key.toLowerCase() === "x-opencode-session",
+      )
+      if (!hookHasOpencodeSession && !sendOpencodeSession && effectiveSendOpencodeSession) {
+        hookedHeaders["x-opencode-session"] = opencodeSession
+      }
       const request = {
         ...base,
-        model:
-          modelHook.baseURL !== undefined && modelHook.baseURL !== baseURL
-            ? LanguageModel.update(base.model, { api: base.model.api.with({ baseURL: modelHook.baseURL }) })
-            : base.model,
-        http: { ...base.http, headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers },
+        model: nextModel,
+        affinity: effectiveSendOpencodeSession ? opencodeSession : baseAffinity,
+        http: { ...base.http, headers: Object.keys(hookedHeaders).length === 0 ? undefined : hookedHeaders },
       }
       const hasHttpHooks =
         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||

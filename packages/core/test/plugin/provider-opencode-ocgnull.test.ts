@@ -2085,16 +2085,10 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             const before = yield* policies()
             const beforeDenied =
               ManagedPolicy.toolPolicy(before, { action: "read", resources: ["src/index.ts"] })?.effect === "deny"
+            yield* Effect.sleep("20 millis")
             outage = false
-            // Clicking Connect creates a new active credential; the provider refreshes policy from the update.
-            yield* credentials.create({
-              integrationID: Integration.ID.make("opencode"),
-              value: Credential.Key.make({
-                type: "key",
-                key: "sk_recovery",
-                metadata: { server, orgID, orgName: "Recovery" },
-              }),
-            })
+            // Reconnect recovery updates the active credential without switching it, emitting Updated.
+            yield* credentials.update(credID, { label: "Recovered" })
             let after = before
             for (let attempt = 0; attempt < 100; attempt++) {
               yield* Effect.sleep("20 millis")
@@ -2205,6 +2199,99 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       mode = "outage"
       const third = await runFreshGraph()
       expect(third.models).not.toContain("old-policy-model")
+      expect(
+        ManagedPolicy.toolPolicy(third.policies, { action: "read", resources: ["src/index.ts"] })?.effect,
+      ).toBe("deny")
+    } finally {
+      fs.rmSync(cacheFile, { recursive: true, force: true })
+      fs.rmSync(invalidFile, { force: true })
+    }
+  })
+
+  test("cold restart rejects an in-file tombstone instead of decoding an empty policy", async () => {
+    let mode: "old" | "new" | "outage" = "old"
+    const handler = async (req: Request) => {
+      const url = new URL(req.url)
+      if (url.pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+      if (mode === "outage") return new Response("console outage", { status: 520 })
+      if (mode === "old") {
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "tombstone-old-model": { name: "Tombstone Old Model" } },
+            },
+          },
+        })
+      }
+      return Response.json({ policies: [{ action: "provider.use", resource: "openai", effect: "deny" }] })
+    }
+    const credID = Credential.ID.create()
+    const server = "http://127.0.0.1:19985"
+    const orgID = "wrk_tombstone"
+    const workspace = JSON.stringify([server, `credential:${credID}`, orgID, Hash.sha256("sk_tombstone").slice(0, 16)])
+    const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+    const invalidFile = path.join(Global.Path.state, "opencode-console", `${Hash.sha256(workspace)}.invalid`)
+    fs.rmSync(cacheFile, { recursive: true, force: true })
+    fs.rmSync(invalidFile, { force: true })
+    const runFreshGraph = () =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const credentials = yield* Credential.Service
+            yield* credentials.create({
+              id: credID,
+              integrationID: Integration.ID.make("opencode"),
+              value: Credential.Key.make({
+                type: "key",
+                key: "sk_tombstone",
+                metadata: { server, orgID, orgName: "Tombstone" },
+              }),
+            })
+            yield* addPlugin().pipe(inProcess(handler))
+            const config = yield* Config.Service
+            const models = yield* Model.Service
+            return {
+              policies: (yield* config.entries()).flatMap((entry) =>
+                entry.type === "document" ? (entry.info.policies ?? []) : [],
+              ),
+              models: (yield* models.available()).map((model) => String(model.id)),
+            }
+          }).pipe(Effect.provide(makePluginTestLayer())),
+        ),
+      )
+    try {
+      const first = await runFreshGraph()
+      expect(first.models).toContain("tombstone-old-model")
+
+      mode = "new"
+      const originalRename = fs.renameSync
+      const originalRemove = fs.rmSync
+      ;(fs as { renameSync: typeof fs.renameSync }).renameSync = () => {
+        throw Object.assign(new Error("simulated rename failure"), { code: "EACCES" })
+      }
+      ;(fs as { rmSync: typeof fs.rmSync }).rmSync = ((...args: Parameters<typeof originalRemove>) => {
+        const [path, options] = args
+        if (path === cacheFile) {
+          throw Object.assign(new Error("simulated unlink denial"), { code: "EACCES" })
+        }
+        return originalRemove(path, options)
+      }) as typeof fs.rmSync
+      try {
+        await runFreshGraph()
+      } finally {
+        ;(fs as { renameSync: typeof fs.renameSync }).renameSync = originalRename
+        ;(fs as { rmSync: typeof fs.rmSync }).rmSync = originalRemove
+      }
+      expect(fs.existsSync(cacheFile)).toBe(true)
+      expect(fs.readFileSync(cacheFile, "utf8")).toContain("__ocgnullPersistedPolicy")
+      expect(fs.existsSync(invalidFile)).toBe(false)
+
+      mode = "outage"
+      const third = await runFreshGraph()
+      expect(third.models).not.toContain("tombstone-old-model")
       expect(
         ManagedPolicy.toolPolicy(third.policies, { action: "read", resources: ["src/index.ts"] })?.effect,
       ).toBe("deny")
