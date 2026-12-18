@@ -93,7 +93,7 @@ type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>>
   readonly skills: (typeof ConsoleSkills.Type)["skills"]
 }
 // Each Location has its own snapshot, but explicit sign-out is shared for that workspace.
-type WorkspaceAuth = { readonly signedOut: boolean }
+type WorkspaceAuth = { readonly signedOut: boolean; readonly revokedToken?: string }
 type ConsoleCacheResult =
   | { readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>; readonly auth: WorkspaceAuth | undefined }
   | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
@@ -114,8 +114,11 @@ type PublishOutcome = "published" | "stale" | "retry"
 const ConsoleEvent = {
   SignedOut: Bus.ephemeral({ type: "opencode.console.signed-out", schema: { workspace: Schema.String } }),
 }
-// A connected Console workspace whose restrictions cannot be loaded on startup fails closed across every
-// operation a Console policy can deny, until the Console document or a persisted copy is available.
+// Scope of missing-Console-policy lockdown: a Console document can carry policies for every managed action
+// below (providers, tools, MCP, skills, plugins, web search, integrations, remote pairing, saved approvals),
+// so all of them are potentially Console-authorized and are withheld until a policy is established. Only
+// operations outside those managed actions, plus an explicit OpenCode reconnect (still subject to real
+// managed connect denials), remain available; a persisted policy or successful Console fetch lifts lockdown.
 const consolePolicyUnavailableActions: readonly ConfigPolicy.Action[] = [
   "provider.use",
   "tool.use",
@@ -290,23 +293,48 @@ export const OpencodePlugin = define<
             { operation: outcome.operation, ...(outcome.code ? { code: outcome.code } : {}) },
           )
         : Effect.void
+    // Clear the stored revocation token only when it is still the exact revocation this loader observed.
+    const clearStoredConsoleSignedOut = (workspace: string, connection: ActiveConnection, state: WorkspaceAuth) =>
+      Effect.gen(function* () {
+        const token = state.revokedToken
+        if (!connection || connection.type !== "credential" || token === undefined) return
+        const stored = yield* credentials.get(connection.id)
+        if (!stored || stored.value.type === "external") return
+        if (workspaceKey(connection, stored.value) !== workspace) return
+        const storedToken = stored.value.metadata?.consoleSignedOut
+        if (typeof storedToken !== "string" || storedToken !== token) return
+        yield* credentials
+          .patchMetadata(stored.id, {
+            remove: ["consoleSignedOut"],
+            ifEquals: { consoleSignedOut: token },
+          })
+          .pipe(
+            Effect.catchCause(() =>
+              Effect.logWarning("failed to clear durable OpenCode Console revocation", {
+                operation: "credential.patchMetadata",
+              }).pipe(Effect.asVoid),
+            ),
+          )
+      })
     const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
       if (auth.get(workspace) !== previous || previous?.signedOut) return
-      auth.set(workspace, { signedOut: true })
-      // Keep the revocation independently of the policy cache: a stored credential marked signed out stays
-      // unavailable after restart even when the cache/state directories cannot record a marker.
+      const revokedToken = globalThis.crypto.randomUUID()
+      auth.set(workspace, { signedOut: true, revokedToken })
+      // Keep the revocation independently of the policy cache with an atomic metadata-only SQL patch so a
+      // concurrent OAuth refresh's rotated tokens or organization metadata can never be overwritten.
       const active = yield* ctx.integration.connection.active("opencode")
       if (active?.type === "credential") {
         const stored = yield* credentials.get(active.id)
         if (stored && stored.value.type !== "external" && workspaceKey(active, stored.value) === workspace) {
           yield* credentials
-            .update(stored.id, {
-              value: {
-                ...stored.value,
-                metadata: { ...(stored.value.metadata ?? {}), consoleSignedOut: true },
-              } as Credential.Value,
-            })
-            .pipe(Effect.ignore)
+            .patchMetadata(stored.id, { set: { consoleSignedOut: revokedToken } })
+            .pipe(
+              Effect.catchCause(() =>
+                Effect.logWarning("failed to persist durable OpenCode Console revocation", {
+                  operation: "credential.patchMetadata",
+                }).pipe(Effect.as(false)),
+              ),
+            )
         }
       }
       persistSignedOut(workspace)
@@ -362,10 +390,12 @@ export const OpencodePlugin = define<
       if (connection.type === "credential") {
         const stored = yield* credentials.get(connection.id)
         if (!stored || stored.value.type === "external") return undefined
+        const token = stored.value.metadata?.consoleSignedOut
         return {
           workspace: workspaceKey(connection, stored.value),
           organization: organizationName(stored.value),
-          revoked: stored.value.metadata?.consoleSignedOut === true,
+          revoked: typeof token === "string",
+          revokedToken: typeof token === "string" ? token : undefined,
         }
       }
       const envKey = process.env[connection.name]
@@ -375,6 +405,7 @@ export const OpencodePlugin = define<
         workspace: workspaceKey(connection, envCred),
         organization: undefined,
         revoked: false,
+        revokedToken: undefined,
       }
     })
 
@@ -452,9 +483,16 @@ export const OpencodePlugin = define<
       // Determine stored workspace identity before token refresh so a transient refresh transport error
       // still preserves same-workspace policies (never falling back to connection-only matching).
       const preResolved = yield* storedWorkspace(connection)
+      if (preResolved?.revoked) {
+        const current = auth.get(preResolved.workspace)
+        if (!current?.signedOut) {
+          auth.set(preResolved.workspace, { signedOut: true, revokedToken: preResolved.revokedToken })
+        } else if (current.revokedToken === undefined && preResolved.revokedToken !== undefined) {
+          auth.set(preResolved.workspace, { ...current, revokedToken: preResolved.revokedToken })
+        }
+      }
       const authAtCredentialResolution = preResolved ? auth.get(preResolved.workspace) : undefined
       let startupClearFailure: PersistOutcome | undefined
-      let recoveredDurableSignout = false
       let resolvedWorkspace: string | undefined = preResolved?.workspace
       let resolvedOrg: string | undefined = preResolved?.organization
       const loaded = yield* ctx.integration.connection.resolve(connection).pipe(
@@ -475,7 +513,10 @@ export const OpencodePlugin = define<
           let configAuth = auth.get(workspace)
           const durableRevoked = preResolved?.revoked === true && preResolved.workspace === workspace
           if (!configAuth && (isPersistedSignedOut(workspace) || durableRevoked)) {
-            configAuth = { signedOut: true }
+            configAuth = {
+              signedOut: true,
+              ...(durableRevoked && preResolved?.revokedToken ? { revokedToken: preResolved.revokedToken } : {}),
+            }
             auth.set(workspace, configAuth)
             const cleared = clearPersistedRemote(workspace)
             if (!cleared.persisted && !cleared.staleInvalidated) startupClearFailure = cleared
@@ -500,16 +541,19 @@ export const OpencodePlugin = define<
               load: Effect.suspend(() => {
                 const atStart = auth.get(workspace)
                 return fetchConfig(http, credential).pipe(
-                  Effect.map((remote) => {
-                    // A request started before a sign-out cannot republish its result.
-                    if (auth.get(workspace) !== atStart) return { failed: staleConsoleConfig }
-                    if (atStart?.signedOut) {
-                      auth.set(workspace, { signedOut: false })
-                      clearPersistedSignedOut(workspace)
-                      recoveredDurableSignout = true
-                    }
-                    return { remote, auth: auth.get(workspace) }
-                  }),
+                  Effect.flatMap((remote) =>
+                    Effect.gen(function* () {
+                      // A request started before a sign-out cannot republish its result.
+                      if (auth.get(workspace) !== atStart) return { failed: staleConsoleConfig }
+                      // Only an authenticated config response recovers a sign-out; a 404 (undefined) does not.
+                      if (atStart?.signedOut && remote !== undefined) {
+                        auth.set(workspace, { signedOut: false })
+                        clearPersistedSignedOut(workspace)
+                        yield* clearStoredConsoleSignedOut(workspace, connection, atStart)
+                      }
+                      return { remote, auth: auth.get(workspace) }
+                    }),
+                  ),
                   Effect.catch((cause): Effect.Effect<ConsoleCacheResult, unknown> => {
                     if (auth.get(workspace) !== atStart) return Effect.fail(staleConsoleConfig)
                     if (isSignedOutCause(cause))
@@ -764,20 +808,6 @@ export const OpencodePlugin = define<
         ),
       )
       if (startupClearFailure) yield* warnClearFailure(startupClearFailure)
-      if (recoveredDurableSignout && connection.type === "credential") {
-        const stored = yield* credentials.get(connection.id)
-        if (
-          stored &&
-          stored.value.type !== "external" &&
-          stored.value.metadata?.consoleSignedOut === true &&
-          preResolved?.workspace !== undefined
-        ) {
-          const { consoleSignedOut: _cleared, ...metadata } = stored.value.metadata
-          yield* credentials
-            .update(stored.id, { value: { ...stored.value, metadata } as Credential.Value })
-            .pipe(Effect.ignore)
-        }
-      }
       return loaded
     })
     // The Console document as config layered it. Its providers apply at this plugin's position in the provider chain,

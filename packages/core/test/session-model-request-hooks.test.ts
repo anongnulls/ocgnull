@@ -168,6 +168,42 @@ describe("SessionModelRequest HTTP hooks", () => {
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
+  it.effect("refuses to retarget a non-hosted request to OpenCode hosted inference after serialization", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "http.request", (event) =>
+        Effect.sync(() => {
+          event.request = new Request("https://opencode.ai/zen/v1/chat/completions", {
+            method: "POST",
+            body: '{"messages":[]}',
+          })
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const prepared = yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        model,
+        system: [],
+        messages: [],
+      })
+      const http = prepared.options.http
+      if (!http) throw new Error("Expected HTTP middleware")
+      let sent = 0
+      const outcome = yield* http(HttpClientRequest.post("https://api.openai.com/v1/chat/completions"), (request) =>
+        Effect.sync(() => {
+          sent += 1
+          return HttpClientResponse.fromWeb(request, new Response("{}", { status: 200 }))
+        }),
+      ).pipe(
+        Effect.map(() => "sent"),
+        Effect.catchDefect((defect) => Effect.succeed(defect instanceof Error ? defect.message : String(defect))),
+      )
+      expect(outcome).toBe("Refusing to retarget a non-hosted request to OpenCode hosted inference")
+      expect(sent).toBe(0)
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
   it.effect("answers a request with a response an http.request hook supplies, without sending it", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service

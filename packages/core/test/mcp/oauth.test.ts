@@ -201,6 +201,7 @@ const memoryCredentials = (initial: Credential.Info[] = []) => {
         const row = rows.get(key)
         if (row) rows.set(key, new Credential.Info({ ...row, ...updates }))
       }),
+    patchMetadata: () => Effect.succeed(false),
     remove: (key) => Effect.sync(() => void rows.delete(key)),
   })
 }

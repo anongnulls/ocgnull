@@ -183,6 +183,7 @@ interface Pending {
   readonly agent?: Agent.ID
   readonly deferred: Deferred.Deferred<void, DeclinedError | CorrectedError>
   claim?: symbol
+  claimReleased?: Deferred.Deferred<void>
   settled?: boolean
 }
 
@@ -204,6 +205,13 @@ const layer = Layer.effect(
     const close = Effect.gen(function* () {
       closed = true
       const items = Array.from(pending.values())
+      const releases = items.flatMap((item) => {
+        const released = item.claimReleased
+        item.claim = undefined
+        item.claimReleased = undefined
+        item.settled = true
+        return released ? [released] : []
+      })
       pending.clear()
       yield* Effect.forEach(items, (item) =>
         bus
@@ -214,6 +222,7 @@ const layer = Layer.effect(
           })
           .pipe(Effect.ensuring(Deferred.fail(item.deferred, new DeclinedError()))),
       )
+      yield* Effect.forEach(releases, (released) => Deferred.succeed(released, undefined).pipe(Effect.asVoid))
     }).pipe(Effect.uninterruptible)
     yield* Effect.addFinalizer(() => close)
 
@@ -247,6 +256,19 @@ const layer = Layer.effect(
       const parent = source && parents.get(source.id)
       return parent ? { ...source, id: parent } : source
     }
+
+    // Reads the current hard deny and save policy without running the evaluate hook again.
+    const policySnapshot = Effect.fnUntraced(function* (input: AssertInput) {
+      const statements = ManagedPolicy.statements(yield* config.entries())
+      const base = yield* configured(input.sessionID, input.agent)
+      if (PermissionPolicy.evaluateAll(base, input.action, input.resources, options) === "deny")
+        return { denied: true, saveDenied: true }
+      const policy = ManagedPolicy.toolPolicy(statements, input, options)
+      return {
+        denied: policy?.effect === "deny",
+        saveDenied: ManagedPolicy.saveDenied(statements, input, options),
+      }
+    })
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
       const statements = ManagedPolicy.statements(yield* config.entries())
@@ -396,29 +418,42 @@ const layer = Layer.effect(
       return (yield* evaluateInput(input)).effect === "allow"
     })
 
-    const claimPending = (item: Pending) =>
-      Effect.sync(() => {
+    const claimPending = Effect.fnUntraced(function* (item: Pending) {
+      const released = yield* Deferred.make<void>()
+      return yield* Effect.sync(() => {
         if (pending.get(item.request.id) !== item || item.claim !== undefined || item.settled) return undefined
-        const claim = Symbol()
-        item.claim = claim
-        return claim
+        item.claim = Symbol()
+        item.claimReleased = released
+        return released
       })
+    })
 
     const takeSettled = (item: Pending, allowClaimed = false) =>
-      Effect.sync(() => {
-        if (pending.get(item.request.id) !== item || item.settled) return false
-        if (!allowClaimed && item.claim !== undefined) return false
-        item.settled = true
-        pending.delete(item.request.id)
-        item.claim = undefined
+      Effect.gen(function* () {
+        const taken = yield* Effect.sync(() => {
+          if (pending.get(item.request.id) !== item || item.settled) return false
+          if (!allowClaimed && item.claim !== undefined) return false
+          item.settled = true
+          pending.delete(item.request.id)
+          item.claim = undefined
+          return true
+        })
+        if (!taken) return false
+        const released = item.claimReleased
+        item.claimReleased = undefined
+        if (released) yield* Deferred.succeed(released, undefined).pipe(Effect.asVoid)
         return true
       })
 
-    const rejectItem = (item: Pending, message?: string) =>
+    const rejectItem = (item: Pending, message?: string, ownClaim = false) =>
       Effect.gen(function* () {
-        // A rejection supersedes an in-flight approval claim: the waiter is declined now, and the
-        // late approval will observe the settled item and skip its approval event.
-        if (!(yield* takeSettled(item, true))) return false
+        // Wait for an in-flight approval's claim so a rejection never settles while the Always grant is
+        // being written; once rejection returns success, no late approval can release that waiter.
+        if (!ownClaim && pending.get(item.request.id) === item && !item.settled && item.claim !== undefined) {
+          const released = item.claimReleased
+          if (released) yield* Deferred.await(released)
+        }
+        if (!(yield* takeSettled(item, ownClaim))) return false
         yield* Deferred.fail(
           item.deferred,
           message ? new CorrectedError({ feedback: message }) : new DeclinedError(),
@@ -458,13 +493,20 @@ const layer = Layer.effect(
           )
           const claim = yield* claimPending(existing)
           if (claim === undefined) return yield* new NotFoundError({ requestID: input.requestID })
-          if (!current || current.effect === "deny") {
-            yield* rejectItem(existing)
+          const latest = yield* policySnapshot({ ...existing.request, agent: existing.agent }).pipe(
+            Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
+            Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
+          )
+          if (!current || current.effect === "deny" || latest.denied) {
+            yield* rejectItem(existing, undefined, true)
             return
           }
 
           const savedResources =
-            input.reply === "always" && existing.request.save?.length && current.save !== undefined
+            input.reply === "always" &&
+            existing.request.save?.length &&
+            current.save !== undefined &&
+            !latest.saveDenied
               ? existing.request.save
               : undefined
           if (savedResources?.length) {

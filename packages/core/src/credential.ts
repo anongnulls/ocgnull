@@ -1,6 +1,6 @@
 export * as Credential from "./credential.js"
 
-import { asc, desc, eq, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, sql, type SQL } from "drizzle-orm"
 import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Schema } from "effect"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
@@ -76,6 +76,18 @@ export interface Interface {
   readonly activate: (id: ID) => Effect.Effect<void>
   /** Updates the label or secret value of a stored credential. */
   readonly update: (id: ID, updates: Partial<Pick<Info, "label" | "value">>) => Effect.Effect<void>
+  /**
+   * Atomically patches only the JSON metadata object, preserving credential material and optional
+   * expected-value checks as part of the same SQL update.
+   */
+  readonly patchMetadata: (
+    id: ID,
+    update: {
+      readonly set?: Readonly<Record<string, unknown>>
+      readonly remove?: readonly string[]
+      readonly ifEquals?: Readonly<Record<string, unknown>>
+    },
+  ) => Effect.Effect<boolean>
   /** Removes a stored credential. */
   readonly remove: (id: ID) => Effect.Effect<void>
 }
@@ -306,6 +318,28 @@ const layer = Layer.effect(
             { integrationID: credential.integrationID, credentialID: id },
             { global: true },
           )
+      }),
+      patchMetadata: Effect.fn("Credential.patchMetadata")(function* (id, input) {
+        if (input.set === undefined && input.remove === undefined) return false
+        let metadata = sql`${CredentialTable.value}`
+        for (const [key, value] of Object.entries(input.set ?? {})) {
+          metadata = sql`json_set(${metadata}, ${`$.metadata.${key}`}, json_quote(${value}))`
+        }
+        for (const key of input.remove ?? []) {
+          metadata = sql`json_remove(${metadata}, ${`$.metadata.${key}`})`
+        }
+        const conditions: SQL[] = [eq(CredentialTable.id, id)]
+        for (const [key, value] of Object.entries(input.ifEquals ?? {})) {
+          conditions.push(sql`json_extract(${CredentialTable.value}, ${`$.metadata.${key}`}) = ${value}`)
+        }
+        const updated = yield* db
+          .update(CredentialTable)
+          .set({ value: metadata })
+          .where(and(...conditions)!)
+          .returning({ id: CredentialTable.id })
+          .get()
+          .pipe(logFailure("credential metadata patch failed", { credentialID: id }))
+        return updated !== undefined
       }),
       remove: Effect.fn("Credential.remove")(function* (id) {
         const removed = yield* db
