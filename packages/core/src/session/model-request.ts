@@ -581,6 +581,13 @@ export const layer = Layer.effect(
                   .trigger("session", "http.response", { ...scope, request: before.request, response })
                   .pipe(Effect.map((after) => HttpClientResponse.fromWeb(sent, after.response)))
               if (before.response) return yield* reply(HttpClientRequest.fromWeb(before.request), before.response)
+              // The body was serialized before http.request hooks run; a non-hosted model carries the local lineage
+              // as its affinity, so it must never be retargeted to OpenCode hosted inference after serialization.
+              if (!effectiveSendOpencodeSession && isOpencodeProviderUrl(before.request.url)) {
+                return yield* Effect.die(
+                  new Error("Refusing to retarget a non-hosted request to OpenCode hosted inference"),
+                )
+              }
               // A hook that kept the request object cannot have replaced its body, so the original body is sent as is.
               // Reading it back would hold a second full copy of the request, screenshots included, for the whole call.
               const sent =

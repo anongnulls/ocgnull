@@ -283,11 +283,34 @@ export const OpencodePlugin = define<
     const cache = yield* SharedCache.Service
     const auth = workspaceAuth.get(cache) ?? new Map<string, WorkspaceAuth>()
     workspaceAuth.set(cache, auth)
+    const warnClearFailure = (outcome: PersistOutcome) =>
+      !outcome.persisted && !outcome.staleInvalidated
+        ? Effect.logWarning(
+            "failed to clear persisted OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
+            { operation: outcome.operation, ...(outcome.code ? { code: outcome.code } : {}) },
+          )
+        : Effect.void
     const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
       if (auth.get(workspace) !== previous || previous?.signedOut) return
       auth.set(workspace, { signedOut: true })
+      // Keep the revocation independently of the policy cache: a stored credential marked signed out stays
+      // unavailable after restart even when the cache/state directories cannot record a marker.
+      const active = yield* ctx.integration.connection.active("opencode")
+      if (active?.type === "credential") {
+        const stored = yield* credentials.get(active.id)
+        if (stored && stored.value.type !== "external" && workspaceKey(active, stored.value) === workspace) {
+          yield* credentials
+            .update(stored.id, {
+              value: {
+                ...stored.value,
+                metadata: { ...(stored.value.metadata ?? {}), consoleSignedOut: true },
+              } as Credential.Value,
+            })
+            .pipe(Effect.ignore)
+        }
+      }
       persistSignedOut(workspace)
-      clearPersistedRemote(workspace)
+      yield* warnClearFailure(clearPersistedRemote(workspace))
       yield* cache.evict(`opencode-console:${workspace}`)
       yield* bus.publish(ConsoleEvent.SignedOut, { workspace }, { global: true })
     })
@@ -330,7 +353,7 @@ export const OpencodePlugin = define<
     const orgRefresh = yield* FiberHandle.make<void, never>()
     const integrationRetry = yield* FiberHandle.make<void, never>()
     let integrationRetryAttempt = 0
-    let scheduleWorkspaceRefresh: () => Effect.Effect<void> = () => Effect.void
+    let scheduleWorkspaceRefresh: (force?: boolean) => Effect.Effect<void> = () => Effect.void
     let scheduleIntegrationRetry: () => Effect.Effect<void> = () => Effect.void
 
     // Reads the stored workspace identity (server, connection key, orgID) without triggering OAuth token refresh.
@@ -342,6 +365,7 @@ export const OpencodePlugin = define<
         return {
           workspace: workspaceKey(connection, stored.value),
           organization: organizationName(stored.value),
+          revoked: stored.value.metadata?.consoleSignedOut === true,
         }
       }
       const envKey = process.env[connection.name]
@@ -350,6 +374,7 @@ export const OpencodePlugin = define<
       return {
         workspace: workspaceKey(connection, envCred),
         organization: undefined,
+        revoked: false,
       }
     })
 
@@ -407,7 +432,7 @@ export const OpencodePlugin = define<
     const load = Effect.fn("OpencodePlugin.load")(function* (maxAge: Duration.Input = pollInterval, force = false) {
       const connection = yield* ctx.integration.connection.active("opencode")
       if (!connection) {
-        if (snapshot.workspace) clearPersistedRemote(snapshot.workspace)
+        if (snapshot.workspace) yield* warnClearFailure(clearPersistedRemote(snapshot.workspace))
         reported = undefined
         const directGo = yield* loadDirectGoCatalog(maxAge, force)
         return {
@@ -428,9 +453,11 @@ export const OpencodePlugin = define<
       // still preserves same-workspace policies (never falling back to connection-only matching).
       const preResolved = yield* storedWorkspace(connection)
       const authAtCredentialResolution = preResolved ? auth.get(preResolved.workspace) : undefined
+      let startupClearFailure: PersistOutcome | undefined
+      let recoveredDurableSignout = false
       let resolvedWorkspace: string | undefined = preResolved?.workspace
       let resolvedOrg: string | undefined = preResolved?.organization
-      return yield* ctx.integration.connection.resolve(connection).pipe(
+      const loaded = yield* ctx.integration.connection.resolve(connection).pipe(
         Effect.flatMap((credential): Effect.Effect<typeof snapshot, unknown> => {
           if (!credential || credential.type === "external")
             return loadDirectGoCatalog(maxAge, force).pipe(
@@ -446,10 +473,12 @@ export const OpencodePlugin = define<
           resolvedWorkspace = workspace
           resolvedOrg = organizationName(credential)
           let configAuth = auth.get(workspace)
-          if (!configAuth && isPersistedSignedOut(workspace)) {
+          const durableRevoked = preResolved?.revoked === true && preResolved.workspace === workspace
+          if (!configAuth && (isPersistedSignedOut(workspace) || durableRevoked)) {
             configAuth = { signedOut: true }
             auth.set(workspace, configAuth)
-            clearPersistedRemote(workspace)
+            const cleared = clearPersistedRemote(workspace)
+            if (!cleared.persisted && !cleared.staleInvalidated) startupClearFailure = cleared
           }
           // Each list has its own cache entry, so a failing or malformed one keeps its last copy, or none, and never
           // holds back the config and its policies. `SharedCache` already logs the failure.
@@ -477,6 +506,7 @@ export const OpencodePlugin = define<
                     if (atStart?.signedOut) {
                       auth.set(workspace, { signedOut: false })
                       clearPersistedSignedOut(workspace)
+                      recoveredDurableSignout = true
                     }
                     return { remote, auth: auth.get(workspace) }
                   }),
@@ -733,6 +763,22 @@ export const OpencodePlugin = define<
           }),
         ),
       )
+      if (startupClearFailure) yield* warnClearFailure(startupClearFailure)
+      if (recoveredDurableSignout && connection.type === "credential") {
+        const stored = yield* credentials.get(connection.id)
+        if (
+          stored &&
+          stored.value.type !== "external" &&
+          stored.value.metadata?.consoleSignedOut === true &&
+          preResolved?.workspace !== undefined
+        ) {
+          const { consoleSignedOut: _cleared, ...metadata } = stored.value.metadata
+          yield* credentials
+            .update(stored.id, { value: { ...stored.value, metadata } as Credential.Value })
+            .pipe(Effect.ignore)
+        }
+      }
+      return loaded
     })
     // The Console document as config layered it. Its providers apply at this plugin's position in the provider chain,
     // while the rest of the document merges through config.
@@ -971,7 +1017,8 @@ export const OpencodePlugin = define<
       }
       return outcome
     })
-    const refresh = () => loading.withPermit(load().pipe(Effect.andThen(apply)))
+    const refresh = (force = false) =>
+      loading.withPermit((force ? load(pollInterval, true) : load()).pipe(Effect.andThen(apply)))
     const needsSkillRetry = (next: typeof snapshot) =>
       skillRetry !== undefined &&
       skillRetry.owner === owner(next) &&
@@ -1078,8 +1125,8 @@ export const OpencodePlugin = define<
         { onlyIfMissing: true },
       )
     })
-    scheduleWorkspaceRefresh = () =>
-      FiberHandle.run(orgRefresh, refresh().pipe(Effect.andThen(poll()))).pipe(Effect.asVoid)
+    scheduleWorkspaceRefresh = (force = false) =>
+      FiberHandle.run(orgRefresh, refresh(force).pipe(Effect.andThen(poll()))).pipe(Effect.asVoid)
     if (initialOutcome === "retry") {
       yield* scheduleIntegrationRetry()
     } else if (initialOutcome === "stale") {
@@ -1120,11 +1167,9 @@ export const OpencodePlugin = define<
           const current = yield* storedWorkspace(active)
           // Reload when the full workspace identity changed (e.g. OAuth refresh moved the credential to another
           // org), or when a locked-down startup is retrying after a connection update establishes its policy.
-          if (snapshot.policyUnavailable && snapshot.workspace) {
-            yield* cache.evict(`opencode-console:${snapshot.workspace}`)
-          }
+          // A forced refresh bypasses a cached failure while still joining an in-flight fetch.
           if (current?.workspace !== snapshot.workspace || snapshot.policyUnavailable) {
-            yield* scheduleWorkspaceRefresh()
+            yield* scheduleWorkspaceRefresh(snapshot.policyUnavailable)
           }
         }),
       ),
@@ -1571,11 +1616,22 @@ function isPersistedInvalidated(workspace: string): boolean {
   return pathState(persistedInvalidatedPath(workspace)) !== "absent"
 }
 
-function writeExclusiveMarker(marker: string): void {
+function writeExclusiveMarker(marker: string): boolean {
   fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 })
-  // Remove any planted entry first, then create exclusively so a link raced in between fails closed.
-  fs.rmSync(marker, { force: true })
-  fs.writeFileSync(marker, PERSISTED_TOMBSTONE, { encoding: "utf8", mode: 0o600, flag: "wx" })
+  try {
+    // Create exclusively so an existing marker or a planted symlink is never followed or replaced.
+    const fd = fs.openSync(marker, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
+    try {
+      fs.writeFileSync(fd, PERSISTED_TOMBSTONE, { encoding: "utf8" })
+    } finally {
+      fs.closeSync(fd)
+    }
+    return true
+  } catch (error) {
+    // Any existing entry (including a link) already makes offline readers fail closed; keep it in place.
+    if (pathState(marker) !== "absent") return true
+    throw error
+  }
 }
 
 function invalidatePersistedRemote(workspace: string): boolean {
@@ -1605,8 +1661,7 @@ function invalidatePersistedRemote(workspace: string): boolean {
     // fall through to the external marker
   }
   try {
-    writeExclusiveMarker(persistedInvalidatedPath(workspace))
-    return true
+    return writeExclusiveMarker(persistedInvalidatedPath(workspace))
   } catch {
     return false
   }

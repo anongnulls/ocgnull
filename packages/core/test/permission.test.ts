@@ -26,7 +26,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { ShellParse } from "@opencode/core/shell/parse"
 import { Tool } from "@opencode/core/tool"
 import { Wildcard } from "@opencode/core/util/wildcard"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { location } from "./fixture/location"
 import { makeWorker } from "./fixture/machine-worker"
 import { testEffect } from "./lib/effect"
@@ -942,6 +942,38 @@ describe("Permission", () => {
           ),
         ).toBe(true)
       expect(yield* service.list()).toEqual([])
+    }),
+  )
+
+  it.effect("publishes a terminal rejection event when saving an Always approval fails", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const events: Array<{ requestID: string; reply: string }> = []
+      const unsubscribe = yield* bus.listen((event) => {
+        if (event.type === Permission.Event.Replied.type) {
+          const data = event.data as { requestID: string; reply: string }
+          events.push({ requestID: data.requestID, reply: data.reply })
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unsubscribe)
+      yield* db
+        .run(sql`CREATE TRIGGER fail_permission BEFORE INSERT ON permission BEGIN SELECT RAISE(ABORT, 'save failed'); END`)
+        .pipe(Effect.orDie)
+      try {
+        const { service: scoped, fiber, request } = yield* waitForRequest({ save: ["src/*"] })
+        const replyExit = yield* Effect.exit(scoped.reply({ requestID: request.id, reply: "always" }))
+        expect(replyExit._tag).toBe("Failure")
+        const waiterExit = yield* Fiber.await(fiber)
+        expect(waiterExit._tag).toBe("Failure")
+        expect(yield* service.list()).toEqual([])
+        expect(events.some((event) => event.requestID === request.id && event.reply === "reject")).toBe(true)
+      } finally {
+        yield* db.run(sql`DROP TRIGGER IF EXISTS fail_permission`).pipe(Effect.orDie)
+      }
     }),
   )
 

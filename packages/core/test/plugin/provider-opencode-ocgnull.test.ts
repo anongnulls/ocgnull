@@ -1577,6 +1577,144 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     }),
   )
 
+  it.effect("keeps credential revocation across outage even when cache markers cannot be written", () =>
+    Effect.gen(function* () {
+      let mode: "active" | "signed-out" | "unavailable" = "active"
+      const handler = (req: Request) => {
+        if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+        if (mode === "signed-out") return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+        if (mode === "unavailable") return new Response(null, { status: 520 })
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "durable-revocation-model": { name: "Durable Revocation Model" } },
+            },
+          },
+        })
+      }
+      const bus = yield* Bus.Service
+      const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const cache = yield* SharedCache.Service
+      const server = "http://127.0.0.1:19982"
+      const orgID = "wrk_durable_revocation"
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_durable_revocation",
+          metadata: { server, orgID, orgName: "Durable Revocation" },
+        }),
+      })
+      const workspace = JSON.stringify([
+        server,
+        `credential:${created.id}`,
+        orgID,
+        Hash.sha256("sk_durable_revocation").slice(0, 16),
+      ])
+      const remoteFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+      const markerFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.signed-out`)
+      const invalidFile = path.join(Global.Path.state, "opencode-console", `${Hash.sha256(workspace)}.invalid`)
+      fs.rmSync(remoteFile, { recursive: true, force: true })
+      fs.rmSync(markerFile, { force: true })
+      fs.rmSync(invalidFile, { force: true })
+      const sharedLayer = (sharedCache = cache) =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, sharedCache)),
+        ])
+      const visible = () =>
+        Effect.gen(function* () {
+          const models = yield* Model.Service
+          return (yield* models.available()).some((model) => model.id === "durable-revocation-model")
+        })
+      const originalWrite = fs.writeFileSync
+      const originalRemove = fs.rmSync
+      const originalOpen = fs.openSync
+      const originalMkdir = fs.mkdirSync
+      const blocked = (target: unknown) => String(target).includes("opencode-console")
+      try {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(true)
+          }).pipe(Effect.provide(sharedLayer())),
+        )
+        expect(fs.existsSync(remoteFile)).toBe(true)
+        // Block all policy-cache/state writes and deletes while Console revokes the credential.
+        const fsMutable = fs as unknown as {
+          writeFileSync: typeof fs.writeFileSync
+          rmSync: typeof fs.rmSync
+          openSync: typeof fs.openSync
+          mkdirSync: typeof fs.mkdirSync
+        }
+        fsMutable.writeFileSync = ((...args: Parameters<typeof originalWrite>) => {
+          if (blocked(args[0])) throw Object.assign(new Error("blocked"), { code: "EACCES" })
+          return originalWrite(...args)
+        }) as typeof fs.writeFileSync
+        fsMutable.rmSync = ((...args: Parameters<typeof originalRemove>) => {
+          if (blocked(args[0])) throw Object.assign(new Error("blocked"), { code: "EACCES" })
+          return originalRemove(...args)
+        }) as typeof fs.rmSync
+        fsMutable.openSync = ((...args: Parameters<typeof originalOpen>) => {
+          if (blocked(args[0])) throw Object.assign(new Error("blocked"), { code: "EACCES" })
+          return originalOpen(...args)
+        }) as typeof fs.openSync
+        fsMutable.mkdirSync = ((...args: Parameters<typeof originalMkdir>) => {
+          if (blocked(args[0])) throw Object.assign(new Error("blocked"), { code: "EACCES" })
+          return originalMkdir(...args)
+        }) as typeof fs.mkdirSync
+        mode = "signed-out"
+        yield* cache.expire
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(false)
+          }).pipe(Effect.provide(sharedLayer())),
+        )
+        expect((yield* credentials.get(created.id))?.value.metadata?.consoleSignedOut).toBe(true)
+        expect(fs.existsSync(remoteFile)).toBe(true)
+        expect(fs.existsSync(markerFile)).toBe(false)
+      } finally {
+        const fsMutable = fs as unknown as {
+          writeFileSync: typeof fs.writeFileSync
+          rmSync: typeof fs.rmSync
+          openSync: typeof fs.openSync
+          mkdirSync: typeof fs.mkdirSync
+        }
+        fsMutable.writeFileSync = originalWrite
+        fsMutable.rmSync = originalRemove
+        fsMutable.openSync = originalOpen
+        fsMutable.mkdirSync = originalMkdir
+      }
+      try {
+        // A fresh process during an outage has a new SharedCache and a readable old remote file, but must honor
+        // the durable credential revocation instead of restoring workspace providers.
+        mode = "unavailable"
+        const freshCacheLayer = makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+        ])
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(false)
+          }).pipe(Effect.provide(freshCacheLayer)),
+        )
+      } finally {
+        fs.rmSync(remoteFile, { recursive: true, force: true })
+        fs.rmSync(markerFile, { force: true })
+        fs.rmSync(invalidFile, { force: true })
+      }
+    }),
+  )
+
   it.effect("direct 401 SignedOutError clears cached Console config and Config.integration Failed does not advance snapshot", () =>
     Effect.gen(function* () {
       let configMode: "ok" | "401" = "ok"
