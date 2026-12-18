@@ -18,8 +18,16 @@ import { httpClient } from "@opencode/util/effect/app-node-platform"
 import { Global } from "@opencode/util/global"
 import { Hash } from "@opencode/util/hash"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { ManagedPolicy } from "@opencode/core/managed-policy"
+import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
+import { Permission } from "@opencode/core/permission"
+import { Project } from "@opencode/core/project"
+import { ProjectTable } from "@opencode/core/project/sql"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Session } from "@opencode/core/session"
+import { SessionTable } from "@opencode/core/session/sql"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { OpencodePlugin } from "@opencode/core/plugin/provider/opencode"
@@ -1946,11 +1954,50 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             yield* addPlugin().pipe(inProcess(handler))
             const config = yield* Config.Service
             const models = yield* Model.Service
+            const policies = (yield* config.entries()).flatMap((entry) =>
+              entry.type === "document" ? (entry.info.policies ?? []) : [],
+            )
+            const db = (yield* Database.Service).db
+            const sessionID = Session.ID.make("ses_policy_loss")
+            yield* db
+              .insert(ProjectTable)
+              .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+              .onConflictDoNothing()
+              .run()
+              .pipe(Effect.orDie)
+            yield* db
+              .insert(SessionTable)
+              .values({
+                id: sessionID,
+                project_id: Project.ID.global,
+                slug: "policy-loss",
+                directory: "/project",
+                title: "policy loss",
+                version: "test",
+                agent: Agent.ID.make("build"),
+              })
+              .onConflictDoNothing()
+              .run()
+              .pipe(Effect.orDie)
+            const agents = yield* Agent.Service
+            yield* agents.transform((editor) => {
+              editor.update(Agent.defaultID, (agent) => {
+                agent.permissions = [{ action: "*", resource: "*", effect: "allow" }]
+              })
+            })
+            const permission = yield* Permission.Service
+            const toolDenied = yield* permission
+              .assertNotDenied({ sessionID, action: "read", resources: ["src/index.ts"] })
+              .pipe(
+                Effect.as(false),
+                Effect.catchTag("Permission.BlockedError", () => Effect.succeed(true)),
+              )
             return {
-              policies: (yield* config.entries()).flatMap((entry) => entry.info.policies ?? []),
+              policies,
+              toolDenied,
               models: (yield* models.available()).map((model) => String(model.id)),
             }
-          }).pipe(Effect.provide(makePluginTestLayer())),
+          }).pipe(Effect.provide(makePluginTestLayer(Permission.node))),
         ),
       )
 
@@ -1961,6 +2008,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "deny",
         ),
       ).toBe(true)
+      expect(online.toolDenied).toBe(false)
       expect(online.models).toContain("policy-loss-model")
       expect(fs.statSync(cacheFile).isDirectory()).toBe(true)
 
@@ -1968,13 +2016,15 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       outage = true
       const offline = await runFreshGraph()
       expect(offline.models).not.toContain("policy-loss-model")
+      expect(offline.toolDenied).toBe(true)
+      expect(ManagedPolicy.decision(offline.policies, "integration.connect", "opencode")).toBe("allow")
+      expect(ManagedPolicy.decision(offline.policies, "integration.connect", "github")).toBe("deny")
       for (const action of [
         "provider.use",
         "tool.use",
         "experimental.tool.auto",
         "experimental.permission.save",
         "experimental.server.pair",
-        "integration.connect",
         "integration.use",
         "mcp.use",
         "skill.use",
@@ -1989,6 +2039,178 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       }
     } finally {
       fs.rmSync(cacheFile, { recursive: true, force: true })
+    }
+  })
+
+  test("locked-down startup retries Console policy after a connection update", async () => {
+    let outage = true
+    const handler = async (req: Request) => {
+      const url = new URL(req.url)
+      if (url.pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+      if (outage) return new Response("console outage", { status: 520 })
+      return Response.json({ policies: [{ action: "provider.use", resource: "openai", effect: "deny" }] })
+    }
+    const credID = Credential.ID.create()
+    const server = "http://127.0.0.1:19987"
+    const orgID = "wrk_recovery"
+    const workspace = JSON.stringify([server, `credential:${credID}`, orgID, Hash.sha256("sk_recovery").slice(0, 16)])
+    const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+    const invalidFile = path.join(Global.Path.state, "opencode-console", `${Hash.sha256(workspace)}.invalid`)
+    fs.rmSync(cacheFile, { recursive: true, force: true })
+    fs.rmSync(invalidFile, { force: true })
+    try {
+      const result = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const credentials = yield* Credential.Service
+            yield* credentials.create({
+              id: credID,
+              integrationID: Integration.ID.make("opencode"),
+              value: Credential.Key.make({
+                type: "key",
+                key: "sk_recovery",
+                metadata: { server, orgID, orgName: "Recovery" },
+              }),
+            })
+            yield* addPlugin().pipe(inProcess(handler))
+            const config = yield* Config.Service
+            const policies = () =>
+              config
+                .entries()
+                .pipe(
+                  Effect.map((entries) =>
+                    entries.flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : [])),
+                  ),
+                )
+            const before = yield* policies()
+            const beforeDenied =
+              ManagedPolicy.toolPolicy(before, { action: "read", resources: ["src/index.ts"] })?.effect === "deny"
+            outage = false
+            // Clicking Connect creates a new active credential; the provider refreshes policy from the update.
+            yield* credentials.create({
+              integrationID: Integration.ID.make("opencode"),
+              value: Credential.Key.make({
+                type: "key",
+                key: "sk_recovery",
+                metadata: { server, orgID, orgName: "Recovery" },
+              }),
+            })
+            let after = before
+            for (let attempt = 0; attempt < 100; attempt++) {
+              yield* Effect.sleep("20 millis")
+              after = yield* policies()
+              if (!after.some((p) => p.action === "tool.use" && p.resource === "*" && p.effect === "deny")) break
+            }
+            return {
+              beforeDenied,
+              beforeConnect: ManagedPolicy.decision(before, "integration.connect", "opencode"),
+              after,
+              afterDenied:
+                ManagedPolicy.toolPolicy(after, { action: "read", resources: ["src/index.ts"] })?.effect === "deny",
+            }
+          }).pipe(Effect.provide(makePluginTestLayer())),
+        ),
+      )
+      expect(result.beforeDenied).toBe(true)
+      expect(result.beforeConnect).toBe("allow")
+      expect(result.afterDenied).toBe(false)
+      expect(
+        result.after.some(
+          (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "deny",
+        ),
+      ).toBe(true)
+    } finally {
+      fs.rmSync(cacheFile, { recursive: true, force: true })
+      fs.rmSync(invalidFile, { force: true })
+    }
+  })
+
+  test("does not restore an older policy after a failed replacement", async () => {
+    let mode: "old" | "new" | "outage" = "old"
+    const handler = async (req: Request) => {
+      const url = new URL(req.url)
+      if (url.pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+      if (mode === "outage") return new Response("console outage", { status: 520 })
+      if (mode === "old") {
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "old-policy-model": { name: "Old Policy Model" } },
+            },
+          },
+        })
+      }
+      return Response.json({ policies: [{ action: "provider.use", resource: "openai", effect: "deny" }] })
+    }
+    const credID = Credential.ID.create()
+    const server = "http://127.0.0.1:19986"
+    const orgID = "wrk_stale_policy"
+    const workspace = JSON.stringify([server, `credential:${credID}`, orgID, Hash.sha256("sk_stale").slice(0, 16)])
+    const cacheFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+    const invalidFile = path.join(Global.Path.state, "opencode-console", `${Hash.sha256(workspace)}.invalid`)
+    fs.rmSync(cacheFile, { recursive: true, force: true })
+    fs.rmSync(invalidFile, { force: true })
+    const runFreshGraph = () =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const credentials = yield* Credential.Service
+            yield* credentials.create({
+              id: credID,
+              integrationID: Integration.ID.make("opencode"),
+              value: Credential.Key.make({
+                type: "key",
+                key: "sk_stale",
+                metadata: { server, orgID, orgName: "Stale" },
+              }),
+            })
+            yield* addPlugin().pipe(inProcess(handler))
+            const config = yield* Config.Service
+            const models = yield* Model.Service
+            return {
+              policies: (yield* config.entries()).flatMap((entry) =>
+                entry.type === "document" ? (entry.info.policies ?? []) : [],
+              ),
+              models: (yield* models.available()).map((model) => String(model.id)),
+            }
+          }).pipe(Effect.provide(makePluginTestLayer())),
+        ),
+      )
+    try {
+      const first = await runFreshGraph()
+      expect(first.models).toContain("old-policy-model")
+      expect(fs.statSync(cacheFile).isFile()).toBe(true)
+
+      mode = "new"
+      const originalRename = fs.renameSync
+      ;(fs as { renameSync: typeof fs.renameSync }).renameSync = () => {
+        throw Object.assign(new Error("simulated rename failure"), { code: "EACCES" })
+      }
+      let second: Awaited<ReturnType<typeof runFreshGraph>>
+      try {
+        second = await runFreshGraph()
+      } finally {
+        ;(fs as { renameSync: typeof fs.renameSync }).renameSync = originalRename
+      }
+      expect(
+        second.policies.some(
+          (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "deny",
+        ),
+      ).toBe(true)
+      expect(fs.existsSync(cacheFile)).toBe(false)
+
+      mode = "outage"
+      const third = await runFreshGraph()
+      expect(third.models).not.toContain("old-policy-model")
+      expect(
+        ManagedPolicy.toolPolicy(third.policies, { action: "read", resources: ["src/index.ts"] })?.effect,
+      ).toBe("deny")
+    } finally {
+      fs.rmSync(cacheFile, { recursive: true, force: true })
+      fs.rmSync(invalidFile, { force: true })
     }
   })
 

@@ -201,7 +201,9 @@ const layer = Layer.effect(
 
     const close = Effect.gen(function* () {
       closed = true
-      yield* Effect.forEach(Array.from(pending.values()), (item) =>
+      const items = Array.from(pending.values())
+      pending.clear()
+      yield* Effect.forEach(items, (item) =>
         bus
           .publish(Permission.Event.Replied, {
             sessionID: item.request.sessionID,
@@ -210,7 +212,6 @@ const layer = Layer.effect(
           })
           .pipe(Effect.ensuring(Deferred.fail(item.deferred, new DeclinedError()))),
       )
-      pending.clear()
     }).pipe(Effect.uninterruptible)
     yield* Effect.addFinalizer(() => close)
 
@@ -333,9 +334,13 @@ const layer = Layer.effect(
           }
           if (pending.has(request.id)) return yield* new AlreadyExistsError({ requestID: request.id })
           pending.set(request.id, item)
-          yield* bus
-            .publish(Permission.Event.Asked, request)
-            .pipe(Effect.onError(() => Effect.sync(() => pending.delete(request.id))))
+          yield* bus.publish(Permission.Event.Asked, request).pipe(
+            Effect.onError(() =>
+              Effect.sync(() => {
+                if (pending.get(request.id) === item) pending.delete(request.id)
+              }),
+            ),
+          )
           return item
         }),
       )
@@ -369,7 +374,7 @@ const layer = Layer.effect(
               Effect.catchTag("Permission.DeclinedError", (error) => Effect.die(error)),
               Effect.ensuring(
                 Effect.sync(() => {
-                  pending.delete(item.request.id)
+                  if (pending.get(item.request.id) === item) pending.delete(item.request.id)
                 }),
               ),
             )
@@ -389,45 +394,34 @@ const layer = Layer.effect(
       return (yield* evaluateInput(input)).effect === "allow"
     })
 
+    const takePending = (item: Pending) =>
+      Effect.sync(() => {
+        if (pending.get(item.request.id) !== item) return false
+        pending.delete(item.request.id)
+        return true
+      })
+
     const reply = Effect.fn("Permission.reply")((input: ReplyInput) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
           const existing = pending.get(input.requestID)
           if (!existing) return yield* new NotFoundError({ requestID: input.requestID })
-          let approval: { readonly save?: readonly string[] } | undefined
-          if (input.reply !== "reject") {
-            // Policy can change while a prompt is pending (for example, a Console deny rule arrives).
-            // Recheck this exact request before releasing the waiting tool or saving a broad approval.
-            const current = yield* evaluateInput({ ...existing.request, agent: existing.agent }).pipe(
-              Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
-            )
-            if (!current || current.effect === "deny") {
-              yield* bus.publish(Permission.Event.Replied, {
-                sessionID: existing.request.sessionID,
-                requestID: existing.request.id,
-                reply: "reject",
-              })
-              yield* Deferred.fail(existing.deferred, new DeclinedError())
-              pending.delete(input.requestID)
-              return
-            }
-            approval = current
-          }
-          yield* bus.publish(Permission.Event.Replied, {
-            sessionID: existing.request.sessionID,
-            requestID: existing.request.id,
-            reply: input.reply,
-          })
 
           if (input.reply === "reject") {
+            if (!(yield* takePending(existing))) return yield* new NotFoundError({ requestID: input.requestID })
+            yield* bus.publish(Permission.Event.Replied, {
+              sessionID: existing.request.sessionID,
+              requestID: existing.request.id,
+              reply: "reject",
+            })
             yield* Deferred.fail(
               existing.deferred,
               input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
             )
-            pending.delete(input.requestID)
-            for (const [id, item] of pending) {
+            for (const [, item] of pending) {
               if (item.request.sessionID !== existing.request.sessionID) continue
               if (item.request.source?.messageID !== existing.request.source?.messageID) continue
+              if (!(yield* takePending(item))) continue
               yield* bus.publish(Permission.Event.Replied, {
                 sessionID: item.request.sessionID,
                 requestID: item.request.id,
@@ -438,13 +432,34 @@ const layer = Layer.effect(
                 item.deferred,
                 input.message ? new CorrectedError({ feedback: input.message }) : new DeclinedError(),
               )
-              pending.delete(id)
             }
             return
           }
 
+          // Policy can change while a prompt is pending (for example, a Console deny rule arrives).
+          // Recheck this exact request before claiming its single settlement; a rejection or newer prompt
+          // using the same ID means this reply no longer owns the waiter.
+          const current = yield* evaluateInput({ ...existing.request, agent: existing.agent }).pipe(
+            Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
+          )
+          if (!(yield* takePending(existing))) return yield* new NotFoundError({ requestID: input.requestID })
+          if (!current || current.effect === "deny") {
+            yield* bus.publish(Permission.Event.Replied, {
+              sessionID: existing.request.sessionID,
+              requestID: existing.request.id,
+              reply: "reject",
+            })
+            yield* Deferred.fail(existing.deferred, new DeclinedError())
+            return
+          }
+
+          yield* bus.publish(Permission.Event.Replied, {
+            sessionID: existing.request.sessionID,
+            requestID: existing.request.id,
+            reply: input.reply,
+          })
           const savedResources =
-            input.reply === "always" && existing.request.save?.length && approval?.save !== undefined
+            input.reply === "always" && existing.request.save?.length && current.save !== undefined
               ? existing.request.save
               : undefined
           if (savedResources?.length) {
@@ -455,22 +470,21 @@ const layer = Layer.effect(
             })
           }
           yield* Deferred.succeed(existing.deferred, undefined)
-          pending.delete(input.requestID)
           if (!savedResources?.length) return
 
-          for (const [id, item] of pending) {
+          for (const [, item] of pending) {
             if (item.request.metadata?.required === true) continue
             const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
             if (result?.effect !== "allow") continue
+            if (!(yield* takePending(item))) continue
             yield* bus.publish(Permission.Event.Replied, {
               sessionID: item.request.sessionID,
               requestID: item.request.id,
               reply: "always",
             })
             yield* Deferred.succeed(item.deferred, undefined)
-            pending.delete(id)
           }
         }),
       ),

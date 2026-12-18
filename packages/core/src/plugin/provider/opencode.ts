@@ -129,9 +129,15 @@ const consolePolicyUnavailableActions: readonly ConfigPolicy.Action[] = [
   "plugin.use",
   "websearch.use",
 ]
-const consolePolicyUnavailable = consolePolicyUnavailableActions.map(
-  (action): ConfigPolicy.Info => ({ action, resource: "*", effect: "deny" }),
-)
+const consolePolicyUnavailable: ConfigPolicy.Info[] = [
+  ...consolePolicyUnavailableActions
+    .filter((action) => action !== "integration.connect")
+    .map((action): ConfigPolicy.Info => ({ action, resource: "*", effect: "deny" })),
+  // Keep every other integration blocked, but allow a user-triggered reconnect to the Console so it can
+  // establish the workspace policy again. A real managed deny still outranks this document.
+  { action: "integration.connect", resource: "*", effect: "deny" },
+  { action: "integration.connect", resource: "opencode", effect: "allow" },
+]
 
 const signedOutMessage = "Reconnect OpenCode Console to continue"
 const ssoMessage = (organization: string | undefined) =>
@@ -506,11 +512,19 @@ export const OpencodePlugin = define<
                 }).pipe(
                   Effect.flatMap((outcome) => {
                     if (outcome === undefined) return Effect.fail(staleConsoleConfig)
-                    if (!outcome.persisted)
-                      return Effect.logWarning(
+                    if (!outcome.persisted) {
+                      const warning = Effect.logWarning(
                         "failed to persist OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
-                        { cause: outcome.error },
-                      ).pipe(Effect.as(remote))
+                        { operation: "persistRemote", ...(outcome.code ? { code: outcome.code } : {}) },
+                      )
+                      const invalidation = outcome.invalidated
+                        ? Effect.void
+                        : Effect.logWarning(
+                            "failed to invalidate stale OpenCode Console policy after persistence failure",
+                            { operation: "invalidatePersistedRemote" },
+                          )
+                      return warning.pipe(Effect.andThen(invalidation), Effect.as(remote))
+                    }
                     return Effect.succeed(remote)
                   }),
                 ),
@@ -628,19 +642,7 @@ export const OpencodePlugin = define<
               resolvedWorkspace !== undefined &&
               resolvedWorkspace === snapshot.workspace &&
               currentAuth === snapshot.auth
-            if (sameWorkspace) {
-              if (snapshot.policyUnavailable)
-                return {
-                  remote: undefined,
-                  connection,
-                  organization: snapshot.organization,
-                  workspace: snapshot.workspace,
-                  auth: snapshot.auth,
-                  policyUnavailable: true,
-                  catalog: {},
-                  catalogSources: {},
-                  directGoConnection: undefined,
-                }
+            if (sameWorkspace && !snapshot.policyUnavailable) {
               const catalog = { ...snapshot.catalog }
               const catalogSources = { ...(snapshot.catalogSources ?? {}) }
               let directGoConnection = snapshot.directGoConnection
@@ -1116,9 +1118,9 @@ export const OpencodePlugin = define<
         Effect.gen(function* () {
           const active = yield* ctx.integration.connection.active("opencode")
           const current = yield* storedWorkspace(active)
-          // Reload only when the full workspace identity changed (e.g. OAuth refresh moved the credential
-          // to another org); same-org token rotations keep the current Console config.
-          if (current?.workspace !== snapshot.workspace) {
+          // Reload when the full workspace identity changed (e.g. OAuth refresh moved the credential to another
+          // org), or when a locked-down startup is retrying after a connection update establishes its policy.
+          if (current?.workspace !== snapshot.workspace || snapshot.policyUnavailable) {
             yield* scheduleWorkspaceRefresh()
           }
         }),
@@ -1513,7 +1515,68 @@ function persistedRemotePath(workspace: string): string {
   return file
 }
 
-type PersistOutcome = { readonly persisted: true } | { readonly persisted: false; readonly error: unknown }
+type PersistOutcome =
+  | { readonly persisted: true }
+  | { readonly persisted: false; readonly invalidated: boolean; readonly code?: string }
+
+const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,64}$/
+
+function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object" || !("code" in error)) return undefined
+  const code = (error as { readonly code?: unknown }).code
+  return typeof code === "string" && SAFE_ERROR_CODE.test(code) ? code : undefined
+}
+
+function persistedInvalidatedPath(workspace: string): string {
+  const cacheRoot = path.resolve(Global.Path.state, "opencode-console")
+  const digest = Hash.sha256(workspace)
+  const file = path.resolve(cacheRoot, `${digest}.invalid`)
+  if (path.dirname(file) !== cacheRoot) {
+    throw new Error("Persisted cache invalidation path escapes state directory")
+  }
+  return file
+}
+
+function clearPersistedInvalidated(workspace: string): void {
+  try {
+    fs.rmSync(persistedInvalidatedPath(workspace), { force: true })
+  } catch {
+    // ignore
+  }
+}
+
+function isPersistedInvalidated(workspace: string): boolean {
+  try {
+    return fs.existsSync(persistedInvalidatedPath(workspace))
+  } catch {
+    return false
+  }
+}
+
+function invalidatePersistedRemote(workspace: string): boolean {
+  const file = persistedRemotePath(workspace)
+  try {
+    fs.rmSync(file, { force: true })
+  } catch {
+    // fall through to other invalidation forms
+  }
+  if (!fs.existsSync(file)) return true
+  // Tombstone the readable file in place when the directory is read-only but the file itself is writable.
+  try {
+    fs.writeFileSync(file, JSON.stringify({ invalidated: true }), { encoding: "utf8", mode: 0o600 })
+    return true
+  } catch {
+    // fall through to the external marker
+  }
+  try {
+    const marker = persistedInvalidatedPath(workspace)
+    fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(marker, JSON.stringify({ invalidated: true }), { encoding: "utf8", mode: 0o600 })
+    return true
+  } catch {
+    return false
+  }
+}
 
 function persistRemote(workspace: string, remote: ConfigIntegration.Remote): PersistOutcome {
   const file = persistedRemotePath(workspace)
@@ -1532,6 +1595,7 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): Per
     const encoded = Schema.encodeSync(ConfigIntegration.Remote)(sanitized)
     fs.writeFileSync(tmp, JSON.stringify(encoded), { encoding: "utf8", mode: 0o600 })
     fs.renameSync(tmp, file)
+    clearPersistedInvalidated(workspace)
     return { persisted: true }
   } catch (error) {
     try {
@@ -1539,9 +1603,11 @@ function persistRemote(workspace: string, remote: ConfigIntegration.Remote): Per
     } catch {
       // ignore
     }
-    // Tolerate a read-only cache for the active session, but report the lost durable protection so
-    // a later cold start can fail closed without a saved policy.
-    return { persisted: false, error }
+    const code = errorCode(error)
+    // Tolerate a read-only cache for the active session, but invalidate any older readable policy so a
+    // later cold start cannot restore weaker restrictions, and report the lost durable protection.
+    const invalidated = invalidatePersistedRemote(workspace)
+    return { persisted: false, invalidated, ...(code ? { code } : {}) }
   }
 }
 
@@ -1577,6 +1643,7 @@ function isPersistedSignedOut(workspace: string): boolean {
 }
 
 function clearPersistedRemote(workspace: string): void {
+  clearPersistedInvalidated(workspace)
   try {
     fs.rmSync(persistedRemotePath(workspace), { force: true })
   } catch {
@@ -1585,7 +1652,7 @@ function clearPersistedRemote(workspace: string): void {
 }
 
 function loadPersistedRemote(workspace: string): Effect.Effect<ConsoleConfig | undefined> {
-  if (isPersistedSignedOut(workspace)) return Effect.succeed(undefined)
+  if (isPersistedSignedOut(workspace) || isPersistedInvalidated(workspace)) return Effect.succeed(undefined)
   return Effect.try({
     try: () => JSON.parse(fs.readFileSync(persistedRemotePath(workspace), "utf8")),
     catch: () => undefined,

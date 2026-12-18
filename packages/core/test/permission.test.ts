@@ -945,6 +945,45 @@ describe("Permission", () => {
     }),
   )
 
+  it.effect("a rejection during policy recheck wins and a late approval leaves a reused prompt alone", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const hooks = yield* PluginHooks.Service
+      const saved = yield* PermissionSaved.Service
+      const { fiber, request } = yield* waitForRequest({ save: ["src/*"] })
+      const started = yield* Deferred.make<void>()
+      const gate = yield* Deferred.make<void>()
+      let blockNext = true
+      yield* hooks.register("permission", "evaluate", () =>
+        blockNext
+          ? Effect.gen(function* () {
+              blockNext = false
+              yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(gate)
+            })
+          : Effect.void,
+      )
+      const approvals = yield* service.reply({ requestID: request.id, reply: "always" }).pipe(Effect.forkScoped)
+      yield* Deferred.await(started)
+      yield* service.reply({ requestID: request.id, reply: "reject" })
+      const successor = yield* service.ask(
+        assertion({ id: request.id, resources: ["src/other.ts"], save: ["src/*"] }),
+      )
+      expect(successor.effect).toBe("ask")
+      expect((yield* service.get(request.id))?.resources).toEqual(["src/other.ts"])
+      yield* Deferred.succeed(gate, undefined)
+      const approvalExit = yield* Fiber.await(approvals)
+      expect(approvalExit._tag).toBe("Failure")
+      expect((yield* service.get(request.id))?.resources).toEqual(["src/other.ts"])
+      expect(yield* saved.list()).toEqual([])
+      const assertExit = yield* Fiber.await(fiber)
+      expect(assertExit._tag).toBe("Failure")
+      yield* service.reply({ requestID: request.id, reply: "reject" })
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
   it.effect("rechecks save policy before recording an Always approval", () =>
     Effect.gen(function* () {
       yield* setup()
