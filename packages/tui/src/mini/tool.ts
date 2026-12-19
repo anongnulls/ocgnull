@@ -1193,6 +1193,7 @@ export function toolStructuredFinal(commit: StreamCommit): boolean {
 
 /** Compact one-line summary for a collapsed tool entry. */
 export function toolCollapsedText(commit: StreamCommit): string {
+  const oneLine = (value: string) => value.replace(/\r\n?|\n/g, " ").replace(/\s+/g, " ").trim()
   const state = commit.toolState ?? commit.part?.state.status
   const marker = state === "error" ? "✖" : state === "running" || state === "streaming" ? "…" : "✓"
   if (commit.part) {
@@ -1201,12 +1202,12 @@ export function toolCollapsedText(commit: StreamCommit): string {
       state === "error"
         ? (commit.toolError ?? (commit.part.state.status === "error" ? commit.part.state.error.message : ""))
         : ""
-    const description = info.description ? ` · ${info.description}` : ""
-    return `${marker} ${info.title || commit.part.name}${description}${error ? ` · ${error}` : ""}`
+    const description = info.description ? " · " + oneLine(info.description) : ""
+    return oneLine(marker + " " + (info.title || commit.part.name)) + description + (error ? " · " + oneLine(error) : "")
   }
-  if (commit.shell) return `${marker} $ ${commit.shell.command}`
+  if (commit.shell) return oneLine(marker + " $ " + commit.shell.command)
   const line = commit.toolError || commit.text.trim() || commit.tool || "tool"
-  return `${marker} ${line}`
+  return oneLine(marker + " " + line)
 }
 
 export function toolInlineInfo(part: SessionMessageAssistantTool, directory?: string): ToolInline {

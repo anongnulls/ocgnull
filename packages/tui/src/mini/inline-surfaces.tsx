@@ -288,6 +288,10 @@ export function InlineTerminalSurface(props: {
   const keymap = Keymap.use()
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal<string>()
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
 
   const entries = () => terminals.get(props.sessionID).terminals
   const selectedID = () => terminals.get(props.sessionID).selectedTerminalID ?? props.initialPtyID ?? entries().at(-1)?.id
@@ -302,11 +306,13 @@ export function InlineTerminalSurface(props: {
     void (async () => {
       try {
         await terminals.checked()
+        if (disposed) return
         if (!terminals.available()) {
           setError("Persistent terminals are unavailable on this server.")
           return
         }
         await terminals.refresh(props.sessionID)
+        if (disposed) return
         const list = entries()
         if (props.initialPtyID && list.some((item) => item.id === props.initialPtyID)) {
           await terminals.selectTerminal(props.sessionID, props.initialPtyID)
@@ -316,9 +322,9 @@ export function InlineTerminalSurface(props: {
           await terminals.selectTerminal(props.sessionID, list.at(-1)!.id)
         }
       } catch (cause) {
-        fail(cause)
+        if (!disposed) fail(cause)
       } finally {
-        setLoading(false)
+        if (!disposed) setLoading(false)
       }
     })()
   })
@@ -386,6 +392,10 @@ export function InlineTerminalListSurface(props: {
   const toast = useToast()
   const dialog = useDialog()
   const client = useClient()
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
   const [result, { refetch }] = createResource(
     () => props.sessionID,
     async (sessionID) => {
@@ -397,16 +407,22 @@ export function InlineTerminalListSurface(props: {
   )
 
   const open = async (ptyID?: string) => {
+    if (disposed) return
+    if (ptyID) {
+      await terminals.selectTerminal(props.sessionID, ptyID).catch(() => undefined)
+      if (disposed) return
+    }
     dialog.clear()
-    if (ptyID) await terminals.selectTerminal(props.sessionID, ptyID).catch(() => undefined)
     props.nav.open("terminal", { ptyID })
   }
   const create = async () => {
+    if (disposed) return
     try {
       const terminal = await terminals.newTerminal(props.sessionID)
+      if (disposed) return
       await open(terminal.id)
     } catch (cause) {
-      toast.show({ variant: "error", message: errorMessage(cause) })
+      if (!disposed) toast.show({ variant: "error", message: errorMessage(cause) })
     }
   }
   const remove = async (ptyID: string) => {
@@ -443,7 +459,7 @@ export function InlineTerminalListSurface(props: {
 
   return (
     <Show
-      when={result() ?? result.error}
+      when={result.error ?? result()}
       fallback={<box padding={2}><text fg={theme.text.muted}>Loading terminals…</text></box>}
     >
       <Show
@@ -873,7 +889,13 @@ export function InlineScriptsSurface(props: { sessionID: string; onClose: () => 
       return data.job.list(sessionID).filter((job) => job.kind === "codemode" && job.sessionID === sessionID)
     },
   )
-  const entries = createMemo(() => result() ?? [])
+  const entries = createMemo(() => {
+    if (result() === undefined) return []
+    if (data.session.get(props.sessionID)?.parentID) return []
+    return data.job
+      .list(props.sessionID)
+      .filter((job) => job.kind === "codemode" && job.sessionID === props.sessionID)
+  })
   const options = createMemo((): DialogSelectOption<string>[] =>
     entries().map((job) => ({
       title: scriptLabel(data.session.message.list(props.sessionID), job),
@@ -910,6 +932,7 @@ export function InlineSubagentsSurface(props: { sessionID: string; onClose: () =
   const data = useData()
   const client = useClient()
   const route = useRoute()
+  const toast = useToast()
   const [filter, updateFilter] = useStorage().memory("inline-subagents-filter", { initial: { active: true } })
   createResource(
     () => props.sessionID,
@@ -943,11 +966,38 @@ export function InlineSubagentsSurface(props: { sessionID: string; onClose: () =
       footer: entry.status === "running" || entry.jobs.length > 0 ? "running" : entry.status,
     })),
   )
-  const interrupt = (sessionID?: string) => {
+  const interrupt = async (sessionID?: string) => {
     const entry = entries().find((item) => item.sessionID === sessionID)
     if (!entry) return
-    if (entry.status === "running") void client.api.session.interrupt({ sessionID: entry.sessionID }).catch(() => undefined)
-    entry.jobs.forEach((id) => void client.api.experimental.job.cancel({ id }).catch(() => undefined))
+    const failures: string[] = []
+    const tasks: Promise<void>[] = []
+    if (entry.status === "running") {
+      tasks.push(
+        client.api.session.interrupt({ sessionID: entry.sessionID }).then(
+          () => {},
+          (cause: unknown) => {
+            failures.push("interrupt session: " + errorMessage(cause))
+          },
+        ),
+      )
+    }
+    for (const id of entry.jobs) {
+      tasks.push(
+        client.api.experimental.job.cancel({ id }).then(
+          () => {},
+          (cause: unknown) => {
+            failures.push("cancel job " + id + ": " + errorMessage(cause))
+          },
+        ),
+      )
+    }
+    await Promise.all(tasks)
+    if (failures.length === 0) return
+    const partial = failures.length < tasks.length
+    toast.show({
+      variant: "error",
+      message: (partial ? "Some interrupt requests failed: " : "Failed to interrupt: ") + failures.join("; "),
+    })
   }
   return (
     <DialogSelect<string>
@@ -973,7 +1023,7 @@ export function InlineSubagentsSurface(props: { sessionID: string; onClose: () =
           title: "interrupt",
           command: "subagent.interrupt",
           bind: "x",
-          onTrigger: (option) => interrupt(option.value),
+          onTrigger: (option) => void interrupt(option.value),
         },
       ]}
     />

@@ -314,6 +314,7 @@ export type InlineSetup = {
   onSessionLocation?: (location: LocationRef) => void
   onPromptInsert?: (prompt: InlinePromptInput) => void
   onPromptClear?: () => void
+  onSessionDraft?: (sessionID: string, prompt: RunPrompt) => void
   onOverlayChange?: (open: boolean) => void
   onGoalStatus?: (goal?: string) => void
 }

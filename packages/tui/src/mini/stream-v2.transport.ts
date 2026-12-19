@@ -942,9 +942,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     )
   }
 
-  const expandedTool = (messageID: string, partID: string) =>
-    input.isExpanded?.(expansionKey.tool(messageID, partID)) ??
-    input.isExpanded?.(expansionKey.message(messageID)) === true
+  const toolExpansionOverride = (messageID: string, partID: string): boolean | undefined => {
+    const tool = input.isExpanded?.(expansionKey.tool(messageID, partID))
+    if (tool !== undefined) return tool
+    return input.isExpanded?.(expansionKey.message(messageID))
+  }
 
   const renderTool = (messageID: string, item: SessionMessageAssistantTool, visible = true) => {
     const render = visible && showTools()
@@ -961,7 +963,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.tools.set(key, { part, output: "", version: 0, started: false })
       return
     }
-    const collapsed = collapsedTools() && !expandedTool(messageID, part.id)
+    const expansion = toolExpansionOverride(messageID, part.id)
+    const collapsed = expansion === undefined ? collapsedTools() : !expansion
     const current = state.tools.get(key)
     const output = toolOutputText(part.name, toolDisplayContent(part.state))
     const prefix = current ? output.startsWith(current.output) : false
@@ -2044,7 +2047,6 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.activeCompaction = undefined
       state.shellEnded.clear()
       state.errors.clear()
-      state.tps.reset()
       pendingGroup = undefined
       await hydrate(attempt, { render: true })
     } catch (error) {

@@ -230,7 +230,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     location?: (location: import("@opencode/client/promise").LocationRef) => void
     updateConfig?: (update: (draft: any) => void) => Promise<Config.Info>
     takeEditorContext?: () => { text: string; sent: () => void } | undefined
+    sessionDraft?: (sessionID: string, prompt: RunPrompt) => void
   } = {}
+  const sessionDrafts = new Map<string, { prompt: RunPrompt; cursor?: number }>()
   const ctx = await input.boot()
   const runtimeController = new AbortController()
   const session = {
@@ -303,6 +305,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     onInlineReplay: () => requestReplay(true),
     onPromptInsert: (prompt) => inlineHooks.insert?.(prompt),
     onPromptClear: () => inlineHooks.clear?.(),
+    onInlineSessionDraft: (sessionID, prompt) => inlineHooks.sessionDraft?.(sessionID, prompt),
     onMiniSettingChange: config
       ? async (change) => {
           const applyUpdate = inlineHooks.updateConfig ?? ((update: (draft: any) => void) => config.update(update))
@@ -532,6 +535,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   inlineHooks.clear = () => {
     footer.appendPrompt?.({ text: "" })
   }
+  inlineHooks.sessionDraft = (sessionID, prompt) => {
+    sessionDrafts.set(sessionID, { prompt: promptCopy(prompt), cursor: Infinity })
+  }
   const firstPaint = footer.idle().catch(() => {})
   const offRuntimeClose = footer.onClose(() => {
     state.demo?.interrupt()
@@ -583,9 +589,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         if (footer.isClosed || runtimeController.signal.aborted) return
         state.sessionID = next.sessionID
         state.sessionTitle = next.sessionTitle ?? state.sessionTitle
-        shell.setTitle(state.sessionTitle)
         state.agent = next.agent
         state.location = next.location
+        shell.setTitle(state.sessionTitle)
         state.model = next.model
         state.activeVariant = next.variant
         footer.event({ type: "agent", agent: state.agent })
@@ -642,9 +648,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       state.fresh = false
       state.sessionID = created.sessionID
       state.sessionTitle = created.sessionTitle
-      shell.setTitle(state.sessionTitle)
       state.agent = created.agent ?? state.agent
       state.location = created.location ?? state.location
+      shell.setTitle(state.sessionTitle)
       state.model = created.model ?? state.model
       state.variants = variantsFor(state.providers, state.model)
       state.activeVariant = created.variant ?? state.activeVariant
@@ -1185,7 +1191,6 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     requestReplay()
   }
 
-  const sessionDrafts = new Map<string, { prompt: RunPrompt; cursor?: number }>()
   const saveCurrentDraft = () => {
     const id = state.sessionID
     if (!id || id === "dummy") return
@@ -1212,8 +1217,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       state.shown = false
       state.sessionID = ""
       state.sessionTitle = undefined
-      shell.setTitle(undefined)
       state.location = target
+      shell.setTitle(undefined)
       state.history = []
       state.localRows = []
       includeFiles = true
@@ -1308,9 +1313,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       state.selectSubagent = undefined
       state.sessionID = info.id
       state.sessionTitle = info.title
-      shell.setTitle(info.title)
       state.agent = info.agent ?? state.agent
       state.location = info.location as LocationRef
+      shell.setTitle(info.title)
       state.model = info.model ? { providerID: info.model.providerID, modelID: info.model.id } : state.model
       state.variants = variantsFor(state.providers, state.model)
       const resumed = await resolveSessionInfo(state.sdk, info.id, state.model, runtimeController.signal)

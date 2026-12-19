@@ -1204,13 +1204,18 @@ function InlineBridge(props: {
             }}
             onRevert={async ({ messageID, prompt }) => {
               await client.api.session.revert.stage({ sessionID: targetSession, messageID })
+              const stillActive = route.data.type === "session" && route.data.sessionID === targetSession
               if (prompt) {
                 const restored = promptInfoToRunPrompt(prompt)
-                if (props.replacePrompt) props.replacePrompt(restored)
-                else setup.onPromptInsert?.({ prompt: restored })
+                if (stillActive) {
+                  if (props.replacePrompt) props.replacePrompt(restored)
+                  else setup.onPromptInsert?.({ prompt: restored })
+                } else {
+                  setup.onSessionDraft?.(targetSession, restored)
+                }
                 recordRestoredDraft(targetSession, restored)
               }
-              setup.onReplay?.()
+              if (stillActive) setup.onReplay?.()
             }}
           />
         ))
@@ -1218,7 +1223,19 @@ function InlineBridge(props: {
       case "diff":
       case "diff.open":
         dialog.replace(
-          () => <InlineDiffSurface sessionID={targetSession} onClose={() => dialog.clear()} />,
+          () => (
+            <InlineDiffSurface
+              sessionID={targetSession}
+              location={
+                route.data.type === "session"
+                  ? undefined
+                  : route.data.type === "home"
+                    ? (route.data.location ?? location.ref ?? data.location.default())
+                    : (location.ref ?? data.location.default())
+              }
+              onClose={() => dialog.clear()}
+            />
+          ),
           undefined,
           { size: "full" },
         )
@@ -1573,8 +1590,11 @@ function InlineBridge(props: {
           toast.show({ message: "Nothing to stash", variant: "info" })
           return true
         }
+        const sessionAtStash = activeSessionID()
         try {
           await promptStash.push({ prompt: runPromptToPromptInfo(prompt) })
+          const current = props.getPrompt?.()
+          if (activeSessionID() !== sessionAtStash || !current || !promptSame(current, prompt)) return true
           if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
           else setup.onPromptClear?.()
         } catch (error) {
@@ -1627,14 +1647,16 @@ function InlineBridge(props: {
           if (id) {
             await client.api.session.move({ sessionID: id, directory })
             await data.session.sync(id).catch(() => undefined)
+            if (activeSessionID() !== id) return true
             const moved = data.session.get(id)?.location
             if (moved) {
               location.set(moved)
               setup.onSessionLocation?.(moved)
             }
-            toast.show({ message: `Changed directory to ${directory}`, variant: "success" })
+            toast.show({ message: "Changed directory to " + directory, variant: "success" })
           } else {
             const next = await client.api.location.get({ location: { directory } })
+            if (activeSessionID() !== id) return true
             const target = { directory: next.directory }
             location.set(target)
             route.navigate({ type: "home", location: target })
@@ -1814,14 +1836,18 @@ function InlineBridge(props: {
         }
         try {
           const restored = await restorePrompt(message)
+          const restoredRun = promptInfoToRunPrompt(restored)
+          const applyRestored = () => {
+            if (activeSessionID() === id) insertPrompt(restored)
+            else setup.onSessionDraft?.(id, restoredRun)
+          }
           const pending = data.session.pending
             .list(id)
             .some((item) => item.type === "user" && item.id === message.id)
           if (pending) {
             await client.api.session.inbox.cancel({ sessionID: id, inboxID: message.id })
-            insertPrompt(restored)
-            recordRestoredDraft(id, promptInfoToRunPrompt(restored))
-            setup.onReplay?.()
+            applyRestored()
+            if (activeSessionID() === id) setup.onReplay?.()
             return true
           }
           await client.api.session.interrupt({ sessionID: id })
@@ -1829,9 +1855,9 @@ function InlineBridge(props: {
             { sessionID: id },
           )
           await client.api.session.revert.stage({ sessionID: id, messageID: message.id })
-          insertPrompt(restored)
-          recordRestoredDraft(id, promptInfoToRunPrompt(restored))
-          setup.onReplay?.()
+          recordRestoredDraft(id, restoredRun)
+          applyRestored()
+          if (activeSessionID() === id) setup.onReplay?.()
           toast.show({ message: "Reverted to previous message", variant: "info" })
         } catch (error) {
           notifyError(error, "Failed to undo")

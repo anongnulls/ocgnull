@@ -549,6 +549,7 @@ export function InlineSettingsSurface(props: { initialSetting?: string } = {}) {
       searchInTitle
       titlePlaceholder="Search settings"
       options={options()}
+      current={props.initialSetting !== undefined ? settingIndex(props.initialSetting) : undefined}
       preserveSelection
       filterThreshold={0.7}
       onMove={(option) => setSelected(option.value)}

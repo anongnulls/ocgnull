@@ -38,7 +38,7 @@ export type FormBodyState = {
 
 export function createFormBodyState(form: FormInfo): FormBodyState {
   const initial = formInitialValues(form.fields)
-  const first = formActiveFields(form, initial.answers)[0] ?? form.fields[0]
+  const first = formActiveFields(form, initial.answers)[0]
   return {
     formID: form.id,
     field: 0,

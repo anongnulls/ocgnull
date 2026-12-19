@@ -5,6 +5,7 @@ import {
   formAcknowledge,
   formActiveFields,
   formAnswer,
+  formConfirm,
   formCommitInput,
   formCurrent,
   formInput,
@@ -152,4 +153,13 @@ describe("Mini form state", () => {
     expect(formActiveFields(form, {} as Record<string, never>).map((field) => field.key)).toEqual([])
     expect(formAnswer(form, { ...state, answers: {} as Record<string, never> })).toEqual({})
   })
+})
+
+test("hidden-only forms start with confirmation instead of an imagined text field", () => {
+  const form = request([{ key: "secret", type: "string", hidden: true, default: "token" }])
+  const state = createFormBodyState(form)
+  expect(formActiveFields(form, state.answers)).toEqual([])
+  expect(state.editing).toBe(false)
+  expect(formConfirm(form, state)).toBe(true)
+  expect(formAnswer(form, state)).toEqual({ secret: "token" })
 })

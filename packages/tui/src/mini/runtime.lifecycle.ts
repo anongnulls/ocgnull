@@ -94,6 +94,7 @@ export type LifecycleInput = {
   onInlineReplay?: () => void
   onPromptInsert?: (prompt: InlinePromptInput) => void
   onPromptClear?: () => void
+  onInlineSessionDraft?: (sessionID: string, prompt: RunPrompt) => void
   onMiniSettingChange?: (change: MiniSettingChange) => Promise<MiniSettings>
   onPermissionReply: (input: PermissionReply) => void | Promise<void>
   onFormReply: (input: FormReply) => void | Promise<void>
@@ -297,6 +298,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
           onPromptInsert: (prompt: InlinePromptInput) =>
             input.onPromptInsert?.(prompt),
           onPromptClear: () => input.onPromptClear?.(),
+          onSessionDraft: (sessionID, prompt) => input.onInlineSessionDraft?.(sessionID, prompt),
           onOverlayChange: (open: boolean) => footer?.setOverlay(open),
           onGoalStatus: (goal?: string) => footer?.setGoal(goal),
         } satisfies InlineSetup)

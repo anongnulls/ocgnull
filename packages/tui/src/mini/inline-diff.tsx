@@ -22,7 +22,7 @@ const VCS_DIFF_CONTEXT_LINES = 12
 
 type DiffMemory = { source?: DiffMode; bases: Record<string, string> }
 
-export function InlineDiffSurface(props: { sessionID?: string; onClose: () => void }) {
+export function InlineDiffSurface(props: { sessionID?: string; location?: LocationRef; onClose: () => void }) {
   const client = useClient()
   const data = useData()
   const config = useConfig()
@@ -39,10 +39,12 @@ export function InlineDiffSurface(props: { sessionID?: string; onClose: () => vo
   const location = createMemo(
     () => {
       const id = sessionID()
-      return id ? (data.session.get(id)?.location ?? data.location.default()) : data.location.default()
+      return id
+        ? (data.session.get(id)?.location ?? data.location.default())
+        : (props.location ?? data.location.default())
     },
     undefined,
-    { equals: (a, b) => a.directory === b.directory },
+    { equals: (a, b) => locationKey(a) === locationKey(b) },
   )
   const baseKey = createMemo(() =>
     JSON.stringify([locationKey(location()), data.location.vcs.info(location())?.branch.current]),

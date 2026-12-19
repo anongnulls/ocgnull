@@ -11,6 +11,8 @@ import {
   toolExpanded,
 } from "../../src/mini/transcript"
 import { messageHistoryRows, messageHistoryText } from "../../src/mini/inline-history"
+import { createTpsTracker } from "../../src/mini/tps"
+import { toolCollapsedText } from "../../src/mini/tool"
 import { resolveMiniSettings } from "../../src/mini/runtime.boot"
 import type { MiniSettings } from "../../src/mini/types"
 
@@ -125,4 +127,83 @@ test("prompt paste metadata copies, appends, expands, and deduplicates", () => {
   expect(expanded.pasted).toBeUndefined()
   const history = createPromptHistory([prompt as any])
   expect(history.items[0]?.pasted).toEqual([pasted])
+})
+
+test("explicit collapse overrides win over show mode and initial target expansion", () => {
+  const message = toolMessage("msg_1", "read", "part_1", "a.ts") as any
+  const key = expansionKey.message("msg_1")
+  const overrides = new Map([[key, false]])
+  expect(messageHistoryText(message, { ...settings, tools: "show" }, overrides)).toBe("Tool read (completed) path: a.ts")
+  const rows = messageHistoryRows([message], { ...settings, tools: "show", grouping: "none" }, overrides)
+  expect(rows[0]).toMatchObject({ kind: "entry", expanded: false })
+})
+
+test("hidden tool mode omits narration immediately preceding tool calls", () => {
+  const message = {
+    id: "msg_hide",
+    type: "assistant" as const,
+    agent: "build",
+    model: { providerID: "test", id: "model" },
+    time: { created: 1, completed: 2 },
+    content: [
+      { type: "text" as const, text: "Checking files" },
+      {
+        type: "tool" as const,
+        id: "part_hide",
+        name: "read",
+        time: { created: 1, ran: 1, completed: 2 },
+        state: { status: "completed" as const, input: { path: "a.ts" }, content: [], metadata: {} },
+      },
+      { type: "text" as const, text: "Final answer" },
+    ],
+  }
+  const text = messageHistoryText(message as any, { ...settings, tools: "hide" })
+  expect(text).not.toContain("Checking files")
+  expect(text).toContain("Final answer")
+})
+
+test("target expansion does not defeat an explicit collapse override", () => {
+  const first = toolMessage("msg_1", "read", "part_1", "a.ts")
+  const second = toolMessage("msg_2", "grep", "part_2", "b.ts")
+  const key = expansionKey.explorationGroup("msg_1", "part_1")
+  const rows = messageHistoryRows([first as any, second as any], settings, new Map([[key, false]]), "msg_1")
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({ kind: "group", expanded: false, text: "▸ Explored: 1 read, 1 search" })
+})
+
+test("tps tracker includes zero-token measured durations in weighted totals", () => {
+  const tracker = createTpsTracker()
+  tracker.started(0)
+  tracker.firstToken(0)
+  tracker.streamed(1000)
+  expect(tracker.ended({ output: 0, reasoning: 0 })).toBeUndefined()
+  tracker.started(1000)
+  tracker.firstToken(1000)
+  tracker.streamed(2000)
+  expect(tracker.ended({ output: 100, reasoning: 0 })).toBe(50)
+})
+
+test("collapsed tool summaries normalize multiline commands and errors", () => {
+  const text = toolCollapsedText({
+    kind: "tool",
+    source: "tool",
+    phase: "final",
+    text: "",
+    tool: "shell",
+    toolState: "error",
+    toolError: "first line\nsecond line",
+    shell: { command: "echo one\necho two" },
+  } as any)
+  expect(text).toBe("✖ $ echo one echo two")
+  const error = toolCollapsedText({
+    kind: "tool",
+    source: "tool",
+    phase: "final",
+    text: "",
+    tool: "custom",
+    toolState: "error",
+    toolError: "boom\nstack",
+  } as any)
+  expect(error).not.toContain("\n")
+  expect(error).toContain("boom stack")
 })

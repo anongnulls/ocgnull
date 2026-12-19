@@ -763,7 +763,7 @@ export function createPromptState(input: PromptInput): PromptState {
     const stale = tracked !== marks.size || retained.length !== parts.length
     parts = retained
     if (stale) {
-      restoreParts(retained)
+      restoreMentionMarks(retained)
     }
   }
 
@@ -797,11 +797,14 @@ export function createPromptState(input: PromptInput): PromptState {
     })
   }
 
-  const restoreParts = (value: RunPromptPart[]) => {
-    clearParts()
+  const restoreMentionMarks = (value: RunPromptPart[]) => {
+    if (area && !area.isDestroyed) {
+      for (const item of area.extmarks.getAllForTypeId(type)) area.extmarks.delete(item.id)
+    }
     parts = value
       .filter((item): item is Mention => item.type === "file" || item.type === "agent" || item.type === "skill")
       .map((item) => structuredClone(item))
+    marks = new Map()
     setDraftParts(parts)
     if (!area || area.isDestroyed || type === 0) {
       return
@@ -824,6 +827,11 @@ export function createPromptState(input: PromptInput): PromptState {
       })
       marks.set(id, idx)
     })
+  }
+
+  const restoreParts = (value: RunPromptPart[]) => {
+    clearParts()
+    restoreMentionMarks(value)
   }
 
   const restore = (value: RunPrompt, cursor = Infinity) => {
@@ -1080,12 +1088,12 @@ export function createPromptState(input: PromptInput): PromptState {
         return (
           (mark.end === cursor || mark.end + 1 === cursor) &&
           index !== undefined &&
-          pasted[index]?.text === compactText
+          pasted[index]?.text === content
         )
       })
       if (adjacent && expandPastedMark(adjacent.id)) return
     }
-    insertPastedText(virtualText === undefined ? compactText : content, virtualText ?? `[Pasted ~${lineCount} lines]`)
+    insertPastedText(content, virtualText ?? `[Pasted ~${lineCount} lines]`)
   }
 
   const paste = (text?: string) => {
@@ -1316,9 +1324,13 @@ export function createPromptState(input: PromptInput): PromptState {
         return
       }
 
+      const local = !shell() && (next.name === "new" || next.name === "clear" || isExitCommand(`/${next.name}`))
+      if (delivery === "queue" && (local || next.name === "compact")) {
+        input.onStatus("this prompt cannot be queued")
+        return
+      }
       const cursor = area.cursorOffset
       const head = parseSlashHead(area.plainText)
-      const local = !shell() && (next.name === "new" || next.name === "clear" || isExitCommand(`/${next.name}`))
       const separator = !shell() && !local && head && /\s/.test(area.plainText[head.end] ?? "") ? "" : " "
       const text = `/${next.name}${separator}`
       const trigger = at()

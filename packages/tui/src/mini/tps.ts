@@ -18,7 +18,7 @@ export function stepTokensPerSecond(step: TpsStep) {
   if (step.streamed === undefined) return
   const duration = Math.max(0, step.streamed - (step.firstToken ?? step.started))
   if (step.firstToken !== undefined && duration < MIN_DECODE_WINDOW_MS) return
-  if (!step.output || step.output <= 0 || duration <= 0) return
+  if (step.output === undefined || step.output < 0 || duration <= 0) return
   return {
     output: step.output,
     duration,
