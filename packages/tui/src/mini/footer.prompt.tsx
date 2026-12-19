@@ -165,6 +165,7 @@ type PromptInput = {
   onAgent: () => void
   onVariant: () => void
   onInlineCommand?: (name: string, args: string) => boolean | Promise<boolean>
+  editorContextPending?: () => boolean
   onRows: (rows: number) => void
   onStatus: (text: string) => void
 }
@@ -1693,6 +1694,10 @@ export function createPromptState(input: PromptInput): PromptState {
       }
     }
     const local = command || next.mode === "shell" ? undefined : localSlashAction(next.text)
+    if (delivery === "queue" && input.editorContextPending?.() === true) {
+      input.onStatus("editor context cannot be queued")
+      return
+    }
     if (
       delivery === "queue" &&
       (next.mode === "shell" ||

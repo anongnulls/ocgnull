@@ -967,9 +967,11 @@ function InlineBridge(props: {
   createEffect(() => {
     const enabled = configState.data.prompt?.editor !== false
     const selection = enabled ? editor.selection() : undefined
+    const pending = selection ? editor.labelState() === "pending" : false
     setup.onEditorContextLabel?.(
-      selection ? (editor.labelState() === "pending" ? "◆ " : "") + editorContextFileLabel(selection) : undefined,
+      selection ? (pending ? "◆ " : "") + editorContextFileLabel(selection) : undefined,
     )
+    setup.onEditorContextPending?.(pending)
   })
   const updateConfig = async (update: (draft: any) => void) => {
     try {
@@ -978,9 +980,9 @@ function InlineBridge(props: {
       toast.show({ title: "Failed to save settings", message: errorMessage(error), variant: "error" })
     }
   }
-  const restoredForRedo = new Map<string, RunPrompt>()
-  const recordRestoredDraft = (sessionID: string, restored: RunPrompt) => {
-    restoredForRedo.set(sessionID, promptCopy(restored))
+  const restoredForRedo = new Map<string, { prompt: RunPrompt; revertMessageID?: string }>()
+  const recordRestoredDraft = (sessionID: string, restored: RunPrompt, revertMessageID?: string) => {
+    restoredForRedo.set(sessionID, { prompt: promptCopy(restored), revertMessageID })
   }
   let suspendedFocus: { focus?: () => void; blur?: () => void; isDestroyed?: boolean } | null = null
   createEffect(() => {
@@ -1203,7 +1205,7 @@ function InlineBridge(props: {
               )
             }}
             onRevert={async ({ messageID, prompt }) => {
-              await client.api.session.revert.stage({ sessionID: targetSession, messageID })
+              const staged = await client.api.session.revert.stage({ sessionID: targetSession, messageID })
               const stillActive = route.data.type === "session" && route.data.sessionID === targetSession
               if (prompt) {
                 const restored = promptInfoToRunPrompt(prompt)
@@ -1213,7 +1215,7 @@ function InlineBridge(props: {
                 } else {
                   setup.onSessionDraft?.(targetSession, restored)
                 }
-                recordRestoredDraft(targetSession, restored)
+                recordRestoredDraft(targetSession, restored, staged?.messageID)
               }
               if (stillActive) setup.onReplay?.()
             }}
@@ -1845,17 +1847,31 @@ function InlineBridge(props: {
             .list(id)
             .some((item) => item.type === "user" && item.id === message.id)
           if (pending) {
-            await client.api.session.inbox.cancel({ sessionID: id, inboxID: message.id })
-            applyRestored()
-            if (activeSessionID() === id) setup.onReplay?.()
-            return true
+            let cancelled = false
+            try {
+              await client.api.session.inbox.cancel({ sessionID: id, inboxID: message.id })
+              cancelled = true
+            } catch (error) {
+              await data.session.sync(id).catch(() => undefined)
+              await data.session.message.sync(id).catch(() => undefined)
+              const delivered = data.session.message.list(id).some((item) => item.id === message.id)
+              if (!delivered) {
+                notifyError(error, "Failed to cancel queued prompt")
+                return true
+              }
+            }
+            if (cancelled) {
+              applyRestored()
+              if (activeSessionID() === id) setup.onReplay?.()
+              return true
+            }
           }
           await client.api.session.interrupt({ sessionID: id })
           await (client.api.experimental.session as { wait?: (input: { sessionID: string }) => Promise<unknown> }).wait?.(
             { sessionID: id },
           )
-          await client.api.session.revert.stage({ sessionID: id, messageID: message.id })
-          recordRestoredDraft(id, restoredRun)
+          const staged = await client.api.session.revert.stage({ sessionID: id, messageID: message.id })
+          recordRestoredDraft(id, restoredRun, staged?.messageID)
           applyRestored()
           if (activeSessionID() === id) setup.onReplay?.()
           toast.show({ message: "Reverted to previous message", variant: "info" })
@@ -1869,12 +1885,15 @@ function InlineBridge(props: {
         const id = activeSessionID()
         if (!id) return true
         try {
+          const marker = restoredForRedo.get(id)
+          await data.session.sync(id).catch(() => undefined)
+          const currentRevert = data.session.get(id)?.revert?.messageID
           await client.api.session.revert.clear({ sessionID: id })
-          const restored = restoredForRedo.get(id)
-          if (restored) {
+          if (marker) {
             restoredForRedo.delete(id)
+            const matched = !!marker.revertMessageID && currentRevert === marker.revertMessageID
             const current = props.getPrompt?.()
-            if (activeSessionID() === id && current && promptSame(current, restored)) {
+            if (matched && activeSessionID() === id && current && promptSame(current, marker.prompt)) {
               if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
               else setup.onPromptClear?.()
             }

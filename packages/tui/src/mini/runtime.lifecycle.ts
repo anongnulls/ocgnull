@@ -216,6 +216,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       setProgramStatus: (status) => !renderer.isDestroyed && renderer.setProgramStatus(status),
     },
   })
+  let editorContextPending = false
   let titleEnabled = input.resolvedConfig?.terminal?.title ?? true
   let currentTitle: string | undefined = input.sessionTitle
   let titleOwned = false
@@ -299,6 +300,9 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
             input.onPromptInsert?.(prompt),
           onPromptClear: () => input.onPromptClear?.(),
           onSessionDraft: (sessionID, prompt) => input.onInlineSessionDraft?.(sessionID, prompt),
+          onEditorContextPending: (pending) => {
+            editorContextPending = pending
+          },
           onOverlayChange: (open: boolean) => footer?.setOverlay(open),
           onGoalStatus: (goal?: string) => footer?.setGoal(goal),
         } satisfies InlineSetup)
@@ -342,6 +346,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     onVariantSelect: input.onVariantSelect,
     onInterrupt: input.onInterrupt,
     onQueuedPromptAction: input.onQueuedPromptAction,
+    editorContextPending: () => editorContextPending,
     onEditorOpen: async ({ value }) => {
       if (closed || renderer.isDestroyed) {
         return

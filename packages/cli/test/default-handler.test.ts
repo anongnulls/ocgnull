@@ -16,10 +16,10 @@ let onStartMismatch = true
 let miniError: Error | undefined
 
 const originals = {
-  mini: await import("../src/mini"),
-  tui: await import("@opencode/tui"),
-  preflight: await import("../src/services/update-preflight"),
-  serverConnection: await import("../src/services/server-connection"),
+  mini: { ...(await import("../src/mini")) },
+  tui: { ...(await import("@opencode/tui")) },
+  preflight: { ...(await import("../src/services/update-preflight")) },
+  serverConnection: { ...(await import("../src/services/server-connection")) },
 }
 
 mock.module("../src/mini", () => ({

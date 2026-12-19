@@ -15,6 +15,7 @@ import { useDialog } from "../ui/dialog"
 import { DialogSelect, type DialogSelectOption } from "../ui/dialog-select"
 import { DialogOpen } from "../component/dialog-open"
 import { useToast } from "../ui/toast"
+import { useInteractivity } from "../context/interactivity"
 import { DialogShellOutput } from "../component/dialog-shell-output"
 import { DialogErrorDetails } from "../component/dialog-error-details"
 import { TodoItem } from "../component/todo-item"
@@ -286,6 +287,7 @@ export function InlineTerminalSurface(props: {
   const toast = useToast()
   const shortcuts = Keymap.useShortcuts()
   const keymap = Keymap.use()
+  const interactive = useInteractivity()
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal<string>()
   let disposed = false
@@ -343,6 +345,7 @@ export function InlineTerminalSurface(props: {
     keymap.intercept(
       "key",
       ({ event, consume }) => {
+        if (!interactive()) return
         if (event.name.toLowerCase() !== "escape") {
           lastEscape = 0
           return

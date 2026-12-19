@@ -136,6 +136,7 @@ type RunFooterViewProps = {
   onComposer?: (composer: import("./footer.prompt").PromptState) => void
   promptHistory?: () => { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined
   editorContextLabel?: () => string | undefined
+  editorContextPending?: () => boolean
   inline?: boolean
 }
 
@@ -435,6 +436,7 @@ export function RunFooterView(props: RunFooterViewProps) {
     onAgent: openAgent,
     onVariant: openVariant,
     onInlineCommand: props.onInlineCommand,
+    editorContextPending: props.editorContextPending,
     onRows: setPromptRows,
     onStatus: props.onStatus,
   })

@@ -233,6 +233,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     sessionDraft?: (sessionID: string, prompt: RunPrompt) => void
   } = {}
   const sessionDrafts = new Map<string, { prompt: RunPrompt; cursor?: number }>()
+  const admissionOrigins = new Map<string, { sessionID: string; freshContext: number; fresh: boolean }>()
   const ctx = await input.boot()
   const runtimeController = new AbortController()
   const session = {
@@ -1217,6 +1218,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       state.shown = false
       state.sessionID = ""
       state.sessionTitle = undefined
+      const movedLocation =
+        target.directory !== state.location.directory || target.workspaceID !== state.location.workspaceID
       state.location = target
       shell.setTitle(undefined)
       state.history = []
@@ -1235,6 +1238,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         patch: { phase: "idle", usage: undefined, tps: undefined, first: true, status: "", notice: "" },
       })
       syncInline()
+      if (movedLocation) void requestCatalogRefresh()
       footer.replacePrompt?.({ text: "", parts: [] })
       await shell.resetForReplay()
       await state.demo?.start()
@@ -1400,10 +1404,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           previousDraft ? promptCopy(previousDraft) : { text: "", parts: [] },
           previousCursor,
         )
-        if (previous.sessionID && !footer.isClosed) {
+        if (!footer.isClosed) {
           try {
+            await footer.idle().catch(() => {})
             await shell.resetForReplay()
-            await ensureStream({ failInitialHydration: true })
+            if (previous.sessionID) await ensureStream({ failInitialHydration: true })
           } catch (restoreError) {
             const restoreMessage = errorMessage(restoreError)
             if (footer.inline)
@@ -1453,6 +1458,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       initialInput: input.initialInput,
       trace: log,
       onSend: (prompt, emittedUser) => {
+        if (prompt.messageID) {
+          admissionOrigins.set(prompt.messageID, {
+            sessionID: state.sessionID,
+            freshContext: state.freshContext,
+            fresh: !state.sessionID,
+          })
+        }
         state.shown = true
         state.history.push({ ...prompt, delivery: undefined })
         // Pending inputs can still be cancelled; only replay rows already printed.
@@ -1467,22 +1479,50 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         }
       },
       admit: async (prompt, delivery, signal) => {
+        const origin = prompt.messageID ? admissionOrigins.get(prompt.messageID) : undefined
+        if (prompt.messageID) admissionOrigins.delete(prompt.messageID)
+        const expected = origin ?? { sessionID: state.sessionID, freshContext: state.freshContext, fresh: false }
+        const preserve = () => {
+          const source = expected.sessionID
+          if (source) sessionDrafts.set(source, { prompt: promptCopy(prompt), cursor: Infinity })
+          if (footer.inline)
+            footer.inline.notify({
+              title: "Queued prompt not sent",
+              message: "The session changed before the prompt was admitted; it was kept as a draft.",
+              variant: "warning",
+            })
+          else footer.event({ type: "stream.patch", patch: { status: "queued prompt not sent: session changed" } })
+        }
+        const activeOrigin = () =>
+          expected.fresh
+            ? state.freshContext === expected.freshContext && (state.sessionID === "" || state.fresh === false)
+            : state.sessionID === expected.sessionID
         await state.switching?.catch(() => {})
+        if (!activeOrigin()) return preserve()
         await modelTask
+        if (!activeOrigin()) return preserve()
         const next = await ensureStream()
-        await sendEditorContext(prompt)
-        await next.handle.admitPromptTurn(
-          {
-            agent: state.agent,
-            model: state.model,
-            variant: state.activeVariant,
-            prompt,
-            files: input.files,
-            includeFiles: false,
-            signal,
-          },
-          delivery,
-        )
+        const targetID = state.sessionID
+        const stillOrigin = () =>
+          expected.fresh ? state.sessionID === targetID && state.freshContext === expected.freshContext : state.sessionID === expected.sessionID
+        if (!stillOrigin()) return preserve()
+        try {
+          await next.handle.admitPromptTurn(
+            {
+              agent: state.agent,
+              model: state.model,
+              variant: state.activeVariant,
+              prompt,
+              files: input.files,
+              includeFiles: false,
+              signal,
+            },
+            delivery,
+          )
+        } catch (error) {
+          if (!stillOrigin()) return preserve()
+          throw error
+        }
       },
       onAdmissionError: renderPromptError,
       onCompact: async () => {
@@ -1512,12 +1552,36 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
         const turn = Promise.withResolvers<void>()
         activeTurn = turn.promise
+        const origin = prompt.messageID ? admissionOrigins.get(prompt.messageID) : undefined
+        if (prompt.messageID) admissionOrigins.delete(prompt.messageID)
+        const expected = origin ?? { sessionID: state.sessionID, freshContext: state.freshContext, fresh: !state.sessionID }
+        const preserve = () => {
+          if (expected.sessionID) sessionDrafts.set(expected.sessionID, { prompt: promptCopy(prompt), cursor: Infinity })
+          if (footer.inline)
+            footer.inline.notify({
+              title: "Prompt not sent",
+              message: "The session changed before the prompt was submitted; it was kept as a draft.",
+              variant: "warning",
+            })
+          else footer.event({ type: "stream.patch", patch: { status: "prompt not sent: session changed" } })
+        }
+        const originActive = () =>
+          expected.fresh ? state.freshContext === expected.freshContext : state.sessionID === expected.sessionID
         await state.switching?.catch(() => {})
+        if (!originActive() || (expected.fresh && state.sessionID && state.fresh !== true)) {
+          turn.resolve()
+          if (activeTurn === turn.promise) activeTurn = undefined
+          return preserve()
+        }
 
         try {
           await modelTask
+          if (!originActive()) return preserve()
           const next = await ensureStream()
+          const targetID = state.sessionID
+          if (expected.fresh ? state.freshContext !== expected.freshContext : state.sessionID !== expected.sessionID) return preserve()
           await sendEditorContext(prompt)
+          if (targetID !== state.sessionID) return preserve()
           await next.handle.runPromptTurn(
             {
               agent: state.agent,

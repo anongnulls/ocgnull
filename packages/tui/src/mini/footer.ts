@@ -111,6 +111,7 @@ type RunFooterOptions = {
   onInterrupt?: () => void
   onQueuedPromptAction?: (action: QueuedPromptAction, inboxID: string) => Promise<void>
   onEditorOpen: (input: { value: string }) => Promise<string | undefined>
+  editorContextPending?: () => boolean
   onSubagentSelect?: (sessionID: string | undefined) => void
   onSubagentInterrupt?: (sessionID: string) => void
   subscribeThemeSignal: (listener: () => void) => () => void
@@ -458,6 +459,7 @@ export class RunFooter implements FooterApi {
               onComposer: (state) => setPromptState(() => state),
               promptHistory: footer.promptHistoryApi,
               editorContextLabel: footer.editorContextLabelSignal,
+              editorContextPending: options.editorContextPending,
               inline: !!options.inline,
             })
             if (!options.inline) return view

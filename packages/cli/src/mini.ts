@@ -211,7 +211,13 @@ export function createReservedSessionTarget(input: {
       } catch (error) {
         throw new SessionTargetMutationError(error)
       }
-      const target = cached.target
+      const target: SessionTarget = {
+        ...cached.target,
+        agent: next.agent ?? cached.target.agent,
+        model: next.model
+          ? { providerID: next.model.providerID, id: next.model.modelID, variant: next.variant }
+          : cached.target.model,
+      }
       cached = undefined
       input.clearReservedID()
       return output(target)
@@ -232,7 +238,10 @@ export function createReservedSessionTarget(input: {
       model: next.model
         ? { providerID: next.model.providerID, id: next.model.modelID, variant: next.variant }
         : undefined,
-      prepare: input.prepare,
+      prepare: async (preparedInput) => {
+        const prepared = await input.prepare(preparedInput)
+        return { ...prepared, agent: preparedInput.agent ?? prepared.agent }
+      },
       signal,
       onCreated: (created) => {
         cached = { target: created, context, reserved: id !== undefined }

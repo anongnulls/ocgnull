@@ -315,6 +315,7 @@ export type InlineSetup = {
   onPromptInsert?: (prompt: InlinePromptInput) => void
   onPromptClear?: () => void
   onSessionDraft?: (sessionID: string, prompt: RunPrompt) => void
+  onEditorContextPending?: (pending: boolean) => void
   onOverlayChange?: (open: boolean) => void
   onGoalStatus?: (goal?: string) => void
 }

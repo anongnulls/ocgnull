@@ -134,6 +134,11 @@ export default Runtime.handler(Commands, (input) =>
           ),
         catch: (cause) => new Error(errorMessage(cause)),
       })) !== undefined
+    if (input.fork) {
+      if (!input.continue && !session)
+        return yield* Effect.fail(new Error("--fork requires --continue or --session"))
+      if (session && !sessionExists) return yield* Effect.fail(new Error("Session not found"))
+    }
     const updater = yield* Updater.Service
     let installing: string | undefined
     let latest: Updater.RunResult | undefined

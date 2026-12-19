@@ -150,7 +150,11 @@ export function DialogPair() {
   }
 
   return (
-    <DialogLayout header={<DialogHeader title="Pair" />} legacyFooter={<text fg={theme.text.muted}>o open · c copy · r reload · esc close</text>}>
+    <DialogLayout
+      header={<DialogHeader title="Pair" />}
+      footer={{ children: <text fg={theme.text.muted}>o open · c copy · r reload · esc close</text> }}
+      legacyFooter={<text fg={theme.text.muted}>o open · c copy · r reload · esc close</text>}
+    >
       <Show
         when={loadError()}
         fallback={
