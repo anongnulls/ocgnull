@@ -1578,6 +1578,108 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     }),
   )
 
+  it.effect("retries clearing the signed-out marker after a failed removal and survives an offline restart", () =>
+    Effect.gen(function* () {
+      let mode: "active" | "signed-out" | "unavailable" = "active"
+      const handler = (req: Request) => {
+        if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+        if (mode === "signed-out") return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+        if (mode === "unavailable") return new Response(null, { status: 520 })
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "marker-retry-model": { name: "Marker Retry Model" } },
+            },
+          },
+        })
+      }
+      const bus = yield* Bus.Service
+      const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const cache = yield* SharedCache.Service
+      const server = "http://127.0.0.1:19979"
+      const orgID = "wrk_marker_retry"
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_marker_retry",
+          metadata: { server, orgID, orgName: "Marker Retry" },
+        }),
+      })
+      const workspace = JSON.stringify([
+        server,
+        `credential:${created.id}`,
+        orgID,
+        Hash.sha256("sk_marker_retry").slice(0, 16),
+      ])
+      const remoteFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+      const markerFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.signed-out`)
+      fs.rmSync(remoteFile, { recursive: true, force: true })
+      fs.rmSync(markerFile, { force: true })
+      const sharedLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, cache)),
+        ])
+      const freshLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+        ])
+      const load = (layer: ReturnType<typeof sharedLayer>) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            const models = yield* Model.Service
+            return (yield* models.available()).some((model) => model.id === "marker-retry-model")
+          }).pipe(Effect.provide(layer)),
+        )
+      const originalRemove = fs.rmSync
+      try {
+        expect(yield* load(sharedLayer())).toBe(true)
+        expect(fs.existsSync(remoteFile)).toBe(true)
+        mode = "signed-out"
+        yield* cache.expire
+        expect(yield* load(sharedLayer())).toBe(false)
+        expect(fs.existsSync(markerFile)).toBe(true)
+        expect(typeof (yield* credentials.get(created.id))?.value.metadata?.consoleSignedOut).toBe("string")
+        // Reauthenticate while marker removal is denied. Recovery succeeds, but cleanup must stay pending.
+        mode = "active"
+        yield* cache.expire
+        const fsMutable = fs as unknown as { rmSync: typeof fs.rmSync }
+        fsMutable.rmSync = ((...args: Parameters<typeof originalRemove>) => {
+          const [target, options] = args
+          if (target === markerFile) throw Object.assign(new Error("simulated unlink denial"), { code: "EACCES" })
+          return originalRemove(target, options)
+        }) as typeof fs.rmSync
+        try {
+          expect(yield* load(sharedLayer())).toBe(true)
+        } finally {
+          fsMutable.rmSync = originalRemove
+        }
+        expect(fs.existsSync(markerFile)).toBe(true)
+        expect((yield* credentials.get(created.id))?.value.metadata?.consoleSignedOut).toBeUndefined()
+        // A later successful load retries cleanup and removes the marker.
+        yield* cache.expire
+        expect(yield* load(sharedLayer())).toBe(true)
+        expect(fs.existsSync(markerFile)).toBe(false)
+        // A cold offline restart now restores the persisted policy instead of reading a stale sign-out marker.
+        mode = "unavailable"
+        expect(yield* load(freshLayer())).toBe(true)
+      } finally {
+        fs.rmSync(remoteFile, { recursive: true, force: true })
+        fs.rmSync(markerFile, { force: true })
+      }
+    }),
+  )
+
   it.effect("keeps credential revocation across outage even when cache markers cannot be written", () =>
     Effect.gen(function* () {
       let mode: "active" | "signed-out" | "unavailable" | "missing" = "active"

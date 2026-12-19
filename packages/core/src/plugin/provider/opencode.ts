@@ -728,8 +728,7 @@ export const OpencodePlugin = define<
                     const tokens = configAuth.recoveredTokens ?? []
                     const cleared =
                       tokens.length === 0 ? true : yield* clearStoredConsoleSignedOut(workspace, connection, tokens)
-                    if (cleared) {
-                      clearPersistedSignedOut(workspace)
+                    if (cleared && clearPersistedSignedOut(workspace)) {
                       pendingSignoutCleanup.delete(configAuth)
                     }
                   }
@@ -1891,12 +1890,13 @@ function persistSignedOut(workspace: string): void {
   }
 }
 
-function clearPersistedSignedOut(workspace: string): void {
+function clearPersistedSignedOut(workspace: string): boolean {
   try {
     fs.rmSync(persistedSignedOutPath(workspace), { force: true })
   } catch {
-    // ignore
+    // Confirm absence below; a remaining marker must keep cleanup pending.
   }
+  return pathState(persistedSignedOutPath(workspace)) === "absent"
 }
 
 function isPersistedSignedOut(workspace: string): boolean {

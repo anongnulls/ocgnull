@@ -5,7 +5,7 @@ import path from "path"
 import { isDeepStrictEqual } from "node:util"
 import { isRecord } from "@opencode/util/record"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
-import { Context, Effect, Exit, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
+import { Cause, Context, Duration, Effect, Exit, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
 import { App } from "./app.js"
 import { Credential } from "./credential.js"
@@ -166,6 +166,7 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
+      const retainedIntegrationNotification = yield* FiberHandle.make<void, never>()
       let managedLockdown: ReturnType<typeof ManagedPolicy.statements> = []
       let managedPolicyCount = 0
       let pendingIntegrationNotification = false
@@ -611,10 +612,51 @@ export const layer = (options?: Options) =>
         (effect) => updateLock.withPermit(effect),
       )
 
-      const publishRetainedIntegrationUpdate = Effect.gen(function* () {
+      // Publish an update for a retained integration document. On transient publication failure, acknowledge the
+      // retained state immediately and keep retrying in the background so listeners such as ConfigMcpPlugin catch up
+      // even when no later integration call or background poll occurs.
+      const tryPublishRetainedIntegrationUpdate = Effect.fnUntraced(function* (
+        integrationID: ConfigIntegration.Document["integrationID"],
+      ) {
+        return yield* Effect.gen(function* () {
+          if (!pendingIntegrationNotification) return true
+          yield* bus.publish(Event.Updated, {})
+          pendingIntegrationNotification = false
+          return true
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : Effect.logError("failed to publish retained integration update", { integrationID, cause }).pipe(
+                  Effect.as(false),
+                ),
+          ),
+        )
+      })
+      const publishRetainedIntegrationUpdate = Effect.fnUntraced(function* (
+        integrationID: ConfigIntegration.Document["integrationID"],
+      ) {
         pendingIntegrationNotification = true
-        yield* bus.publish(Event.Updated, {})
-        pendingIntegrationNotification = false
+        if (yield* tryPublishRetainedIntegrationUpdate(integrationID)) return
+        yield* FiberHandle.run(
+          retainedIntegrationNotification,
+          Effect.gen(function* () {
+            let attempt = 0
+            while (true) {
+              const delay = Math.min(60_000, 1_000 * 2 ** Math.min(attempt, 6))
+              attempt += 1
+              yield* Effect.sleep(Duration.millis(delay))
+              const published = yield* reloadLock.withPermit(
+                Effect.gen(function* () {
+                  if (!pendingIntegrationNotification) return true
+                  return yield* tryPublishRetainedIntegrationUpdate(integrationID)
+                }),
+              )
+              if (published) return
+            }
+          }),
+          { onlyIfMissing: true },
+        ).pipe(Effect.asVoid)
       })
       const retainRequestedIntegration = Effect.fnUntraced(function* (
         integrationID: ConfigIntegration.Document["integrationID"],
@@ -654,11 +696,7 @@ export const layer = (options?: Options) =>
           configs = remaining
         }
         integrationResults = nextResults
-        yield* publishRetainedIntegrationUpdate.pipe(
-          Effect.catchCause((cause) =>
-            Effect.logError("failed to publish retained integration update", { integrationID, cause }),
-          ),
-        )
+        yield* publishRetainedIntegrationUpdate(integrationID)
         return document ? nextResults.get(integrationID)! : ({ _tag: "Cleared" } as const)
       })
 
@@ -680,13 +718,7 @@ export const layer = (options?: Options) =>
             if (verify && !(yield* verify)) {
               return { _tag: "Failed" as const }
             }
-            if (pendingIntegrationNotification) {
-              yield* publishRetainedIntegrationUpdate.pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logError("failed to publish retained integration update", { integrationID, cause }),
-                ),
-              )
-            }
+            if (pendingIntegrationNotification) yield* publishRetainedIntegrationUpdate(integrationID)
             if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
               const previousIntegrations = new Map(integrations)
               const previousResults = integrationResults

@@ -64,6 +64,7 @@ function testLayer(
   credentialNode = emptyCredentialNode,
   wellknownNode = emptyWellknownNode,
   options?: Config.Options,
+  busLayer?: Layer.Layer<Bus.Service>,
 ) {
   const locationLayer = Layer.succeed(
     Location.Service,
@@ -81,6 +82,7 @@ function testLayer(
     Credential.node.replace(credentialNode),
     WellKnown.node.replace(wellknownNode),
     Watcher.node.replace(watcher),
+    ...(busLayer ? [Bus.node.replace(busLayer)] : []),
   ])
   // Merge the watcher layer by reference so Watcher.Test resolves to the same
   // memoized instance the built graph uses.
@@ -605,6 +607,74 @@ describe("Config", () => {
         )
       }),
     ),
+  )
+
+  it.effect("recovers retained integration notifications after publication failures for replacement and clearing", () =>
+    withTempDir((tmp) => {
+      const global = path.join(tmp.path, "global")
+      const project = tmp.path
+      let failures = 0
+      let updates = 0
+      const bus = Bus.Service.of({
+        publish: ((definition: { readonly type: string }, data: unknown) => {
+          if (definition.type === Event.Updated.type) {
+            if (failures > 0) {
+              failures -= 1
+              return Effect.die(new Error("simulated config.updated publication failure"))
+            }
+            updates += 1
+          }
+          return Effect.succeed({ id: "evt_test", created: 0, type: definition.type, data })
+        }) as unknown as Bus.Interface["publish"],
+        publishAll: (() => Effect.die("unused")) as Bus.Interface["publishAll"],
+        subscribe: (() => Stream.empty) as Bus.Interface["subscribe"],
+        log: (() => Stream.empty) as Bus.Interface["log"],
+        listen: (() => Effect.die("unused")) as Bus.Interface["listen"],
+        project: (() => Effect.die("unused")) as Bus.Interface["project"],
+        replay: (() => Effect.die("unused")) as Bus.Interface["replay"],
+        remove: (() => Effect.die("unused")) as Bus.Interface["remove"],
+        claim: (() => Effect.die("unused")) as Bus.Interface["claim"],
+      })
+      return Effect.gen(function* () {
+        yield* Effect.promise(() => fs.mkdir(global, { recursive: true }))
+        const integrationID = Integration.ID.make("opencode")
+        const document = (name: string) =>
+          ConfigIntegration.make({
+            integrationID,
+            connection: { type: "env", name: "OPENCODE_API_KEY" },
+            info: decodeInfo({ providers: { remote: { name } } }),
+          })
+        const names = (entries: readonly Entry[]) =>
+          entries.flatMap((entry) => (entry.type === "document" ? [entry.info.providers?.remote?.name] : []))
+        const config = yield* Config.Service
+        failures = 2
+        expect(yield* config.integration!(integrationID, document("retained"))).toMatchObject({ _tag: "Applied" })
+        expect(updates).toBe(0)
+        expect(names(yield* config.entries())).toEqual(["retained"])
+        yield* advance(() => updates === 1)
+        expect(updates).toBe(1)
+        failures = 2
+        expect(yield* config.integration!(integrationID, undefined)).toEqual({ _tag: "Cleared" })
+        expect(updates).toBe(1)
+        expect(names(yield* config.entries())).toEqual([])
+        yield* advance(() => updates === 2)
+        expect(updates).toBe(2)
+      }).pipe(
+        Effect.provide(
+          testLayer(
+            project,
+            global,
+            project,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            Layer.succeed(Bus.Service, bus),
+          ),
+        ),
+      )
+    }),
   )
 
   it.live("ranks integration policies below managed policies and above user and project policies", () =>
