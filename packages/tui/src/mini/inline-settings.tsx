@@ -7,7 +7,7 @@ import { DialogSelect, DialogSelectChoice } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { DialogThemeList, themeLabel } from "../component/dialog-theme-list"
 import { resolveMiniSettings } from "./runtime.boot"
-import { matchMiniVerbosity, verbosityChange, verbosityLabel } from "./verbosity"
+import { matchMiniVerbosity, verbosityChange, verbosityLabel, verbosityPreset } from "./verbosity"
 
 type InlineSetting = {
   title: string
@@ -508,10 +508,11 @@ export function InlineSettingsSurface() {
     try {
       if (setting.verbosity) {
         const change = verbosityChange(resolvedMini(), direction < 0 ? -1 : 1)
-        if (!change) return
+        if (!change || change.key !== "verbosity") return
+        const preset = verbosityPreset(change.value)
         await config.update((draft) => {
           if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
-          ;(draft.mini as Record<string, unknown>)[change.key] = change.value
+          Object.assign(draft.mini, preset)
         })
         return
       }

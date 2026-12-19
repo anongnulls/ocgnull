@@ -59,24 +59,46 @@ export function formUnsupported(form: FormInfo): string | undefined {
 
 type FormCondition = { key: string; op: "eq" | "neq"; value: FormValue }
 
-/** Fields active for the current answers. Inactive conditional fields are neither shown nor submitted. */
+function formFieldHidden(field: FormField | Record<string, unknown>) {
+  return "hidden" in field && field.hidden === true
+}
+
+function formFieldActive(
+  field: FormField,
+  conditions: readonly FormCondition[] | undefined,
+  activeAnswers: Record<string, FormValue | undefined>,
+) {
+  if (!conditions || conditions.length === 0) return true
+  return conditions.every((condition) => {
+    // Only earlier active fields count; an inactive or unanswered referenced field is unanswered.
+    const value = activeAnswers[condition.key]
+    if (value === undefined) return false
+    const hit = Array.isArray(value)
+      ? value.some((item) => item === condition.value)
+      : value === condition.value
+    return condition.op === "eq" ? hit : !hit
+  })
+}
+
+/** Interactive fields active for the current answers. Inactive and hidden fields are neither shown nor answerable. */
 export function formActiveFields(form: FormInfo, answers: Record<string, FormValue | undefined>) {
   const activeAnswers: Record<string, FormValue | undefined> = {}
   return form.fields.filter((field) => {
     if (field.type === "external") return true
     const conditions = (field as FormField & { when?: readonly FormCondition[] }).when
-    if (!conditions || conditions.length === 0) {
-      activeAnswers[field.key] = answers[field.key]
-      return true
-    }
-    const active = conditions.every((condition) => {
-      const value = activeAnswers[condition.key] ?? answers[condition.key]
-      if (value === undefined) return false
-      const hit = Array.isArray(value)
-        ? value.some((item) => item === condition.value)
-        : value === condition.value
-      return condition.op === "eq" ? hit : !hit
-    })
+    const active = formFieldActive(field, conditions, activeAnswers)
+    if (active) activeAnswers[field.key] = answers[field.key]
+    return active && !formFieldHidden(field)
+  })
+}
+
+/** Fields whose answers belong in the reply: active fields plus hidden fields carrying a default. */
+function formAnswerFields(form: FormInfo, answers: Record<string, FormValue | undefined>) {
+  const activeAnswers: Record<string, FormValue | undefined> = {}
+  return form.fields.filter((field) => {
+    if (field.type === "external") return true
+    const conditions = (field as FormField & { when?: readonly FormCondition[] }).when
+    const active = formFieldActive(field, conditions, activeAnswers)
     if (active) activeAnswers[field.key] = answers[field.key]
     return active
   })
@@ -137,6 +159,7 @@ export function formSetExternalReady(state: FormBodyState, key: string): FormBod
 
 export function formInput(state: FormBodyState, field: FormField | undefined) {
   if (!field || field.type === "external") return ""
+  if (field.type === "multiselect") return state.custom[field.key] ?? ""
   return state.custom[field.key] ?? formDisplay(field, state.answers[field.key])
 }
 
@@ -149,6 +172,7 @@ export function formValidate(form: FormInfo, state: FormBodyState): string | und
   const unsupported = formUnsupported(form)
   if (unsupported) return unsupported
   for (const field of formActiveFields(form, state.answers)) {
+    if (formFieldHidden(field)) continue
     if (field.type === "external") {
       if (state.answers[field.key] !== true) return `Acknowledge ${formLabel(field)}`
       continue
@@ -161,7 +185,7 @@ export function formValidate(form: FormInfo, state: FormBodyState): string | und
 export function formAnswer(form: FormInfo, state: FormBodyState): FormAnswer | undefined {
   if (formValidate(form, state)) return
   return Object.fromEntries(
-    formActiveFields(form, state.answers).flatMap((field) => {
+    formAnswerFields(form, state.answers).flatMap((field) => {
       const value = state.answers[field.key]
       return value === undefined ? [] : [[field.key, value] as const]
     }),

@@ -154,6 +154,7 @@ export function RunPermissionBody(props: {
   const width = () => size().width
   const compact = () => width() < 56 || size().height < 12
   const [state, setState] = createSignal(createPermissionBodyState(props.request))
+  const [error, setError] = createSignal("")
   const stage = createMemo(() => state().stage)
   const info = createMemo(() => permissionInfo(props.request, props.directory?.(), props.mono))
   const ft = createMemo(() => toolFiletype(info().file))
@@ -207,6 +208,7 @@ export function RunPermissionBody(props: {
   })
 
   const submit = async (next: PermissionReply) => {
+    setError("")
     setState((prev) => ({
       ...prev,
       submitting: true,
@@ -214,11 +216,12 @@ export function RunPermissionBody(props: {
 
     try {
       await props.onReply(next)
-    } catch {
+    } catch (cause) {
       setState((prev) => ({
         ...prev,
         submitting: false,
       }))
+      setError(cause instanceof Error ? cause.message : "Could not send the permission response")
     }
   }
 
@@ -323,6 +326,11 @@ export function RunPermissionBody(props: {
           <span style={{ fg: props.theme.permission }}>{props.mono ? "! " : "△ "}</span>
           {title()}
         </text>
+        <Show when={error()}>
+          <text fg={props.theme.error} wrapMode="word" flexShrink={0}>
+            {error()}
+          </text>
+        </Show>
         <Show when={!compact() && stage() === "reject"}>
           <text fg={props.theme.muted}>Explain what to do differently</text>
         </Show>

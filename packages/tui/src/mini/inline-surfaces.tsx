@@ -141,6 +141,7 @@ export function InlineSidebarSurface(props: {
     priority: 2,
     commands: [
       { bind: "escape,q", title: "Close sidebar", group: "Sidebar", run: close },
+      { id: "session.sidebar.toggle", title: "Close sidebar", group: "Sidebar", run: close },
       { bind: "t", title: "Toggle todo list", group: "Sidebar", run: () => setTodoOpen((v) => !v) },
       { bind: "m", title: "Open MCP servers", group: "Sidebar", run: () => openAndClose("mcps") },
       { bind: "u", title: "Open usage limits", group: "Sidebar", run: () => openAndClose("usage") },
@@ -277,6 +278,7 @@ export function InlineTerminalSurface(props: {
   sessionID: string
   initialPtyID?: string
   createNew?: boolean
+  onSelectList?: () => void
   onClose: () => void
 }) {
   const terminals = useSessionTerminals()
@@ -321,29 +323,12 @@ export function InlineTerminalSurface(props: {
     })()
   })
 
-  const cycle = async (delta: number) => {
-    const list = entries()
-    if (list.length === 0) return
-    const currentID = selectedID()
-    const index = Math.max(0, list.findIndex((item) => item.id === currentID))
-    const next = (index + delta + list.length * 2) % (list.length + 1)
-    try {
-      if (next === list.length) {
-        await terminals.newTerminal(props.sessionID)
-        return
-      }
-      await terminals.selectTerminal(props.sessionID, list[next]!.id)
-    } catch (cause) {
-      fail(cause)
-    }
-  }
-
   Keymap.createLayer(() => ({
     mode: "global",
     commands: [
       { id: "terminal.toggle", title: "Close terminal", group: "Terminal", run: () => props.onClose() },
       { id: "terminal.close", title: "Close terminal", group: "Terminal", run: () => props.onClose() },
-      { id: "terminal.select", title: "Next terminal", group: "Terminal", run: () => void cycle(1) },
+      { id: "terminal.select", title: "Select terminal", group: "Terminal", run: () => props.onSelectList?.() },
     ],
   }))
 
@@ -503,6 +488,7 @@ export function InlineStatsSurface(props: { onClose: () => void }) {
   const client = useClient()
   const theme = useTheme()
   const dialog = useDialog()
+  const [scroll, setScroll] = createSignal<ScrollBoxRenderable>()
   const [result] = createResource(() => {
     const now = new Date()
     return client.api.experimental.session.stats({
@@ -518,11 +504,21 @@ export function InlineStatsSurface(props: { onClose: () => void }) {
   Keymap.createLayer(() => ({
     mode: "modal",
     priority: 2,
-    commands: [{ bind: "escape,q", title: "Close stats", group: "Stats", run: close }],
+    commands: [
+      { bind: "escape,q", title: "Close stats", group: "Stats", run: close },
+      { bind: "up,k", title: "Scroll up", group: "Stats", run: () => scroll()?.scrollBy(-1) },
+      { bind: "down,j", title: "Scroll down", group: "Stats", run: () => scroll()?.scrollBy(1) },
+      { bind: "pageup", title: "Page up", group: "Stats", run: () => scroll()?.scrollBy(-10) },
+      { bind: "pagedown", title: "Page down", group: "Stats", run: () => scroll()?.scrollBy(10) },
+      { bind: "home", title: "Top", group: "Stats", run: () => scroll()?.scrollTo(0) },
+      { bind: "end", title: "Bottom", group: "Stats", run: () => scroll()?.scrollTo(Infinity) },
+    ],
   }))
   return (
     <box width="100%" height="100%" backgroundColor={theme.background.base} flexDirection="column">
       <scrollbox
+        ref={setScroll}
+        focused
         flexGrow={1}
         contentOptions={{ alignItems: "center", justifyContent: "center", minHeight: "100%", paddingTop: 1, paddingBottom: 1 }}
       >

@@ -62,6 +62,8 @@ type StreamInput = {
   signal?: AbortSignal
   onCatalogRefresh?: (signal?: AbortSignal) => unknown | Promise<unknown>
   contextLimit?: (model: NonNullable<RunInput["model"]>) => number | undefined
+  autoAccept?: () => boolean
+  onAutoAcceptError?: (error: unknown) => void
 }
 
 export type SessionTurnInput = {
@@ -563,11 +565,39 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   })
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
 
+  const autoApproved = new Set<string>()
+  const autoFailed = new Set<string>()
+  const autoReply = (request: PermissionRequest) => {
+    if (!input.autoAccept?.()) return false
+    if (request.metadata?.required === true) return false
+    if (autoApproved.has(request.id)) return true
+    if (autoFailed.has(request.id)) return false
+    autoApproved.add(request.id)
+    void sdk.permission
+      .reply({ sessionID: request.sessionID, decision: "once", requestID: request.id })
+      .catch((error) => {
+        autoApproved.delete(request.id)
+        autoFailed.add(request.id)
+        input.onAutoAcceptError?.(error)
+        syncBlockers()
+      })
+    return true
+  }
+  const blockerPermission = () => {
+    const descendant = subagents.snapshot()
+    for (const request of [...state.permissions, ...descendant.permissions]) {
+      if (autoApproved.has(request.id)) continue
+      if (autoReply(request)) continue
+      return request
+    }
+    return undefined
+  }
+
   const reportProgramStatus = () => {
     if (!input.onProgramStatus || state.closed) return
     const descendant = subagents.snapshot()
     const blocked = pickBlockerView({
-      permission: state.permissions[0] ?? descendant.permissions[0],
+      permission: blockerPermission(),
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
     })
     const title = input.getSessionTitle?.()
@@ -686,7 +716,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (state.closed || controller.signal.aborted || input.footer.isClosed) return
     const descendant = subagents.snapshot()
     const next = pickBlockerView({
-      permission: state.permissions[0] ?? descendant.permissions[0],
+      permission: blockerPermission(),
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
     })
     const unchanged =
@@ -1455,6 +1485,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     if (event.type === "permission.replied") {
       state.permissions = state.permissions.filter((item) => item.id !== event.data.requestID)
+      autoApproved.delete(event.data.requestID)
+      autoFailed.delete(event.data.requestID)
       pruneToolSources()
       syncBlockers()
       return

@@ -1,8 +1,10 @@
 /** @jsxImportSource @opentui/solid */
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { TextAttributes, type InputRenderable, type ScrollBoxRenderable } from "@opentui/core"
+import { useKeyboard } from "@opentui/solid"
 import type { SessionMessageInfo } from "@opencode/client"
 import { useData } from "../context/data"
+import { useConfig } from "../config"
 import { useTheme } from "../context/theme"
 import { useClipboard } from "../context/clipboard"
 import { Keymap } from "../context/keymap"
@@ -13,47 +15,79 @@ import { useSessionFindExperiment } from "../config"
 import { Locale } from "../util/locale"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { errorMessage } from "../util/error"
+import { resolveMiniSettings } from "./runtime.boot"
+import type { MiniSettings } from "./types"
 
-export function messageHistoryText(message: SessionMessageInfo): string {
+const EXPANSION = new Map<string, Set<string>>()
+
+function toolSummary(message: SessionMessageInfo, part: Extract<Extract<SessionMessageInfo, { type: "assistant" }>["content"][number], { type: "tool" }>, settings: MiniSettings) {
+  const input =
+    typeof part.state.input === "object" && part.state.input
+      ? Object.entries(part.state.input)
+          .slice(0, 4)
+          .map(([key, value]) => key + ": " + (typeof value === "string" ? value : JSON.stringify(value)))
+          .join(" ")
+      : ""
+  const output =
+    "output" in part.state && typeof part.state.output === "string"
+      ? part.state.output
+      : "error" in part.state && typeof part.state.error === "string"
+        ? part.state.error
+        : ""
+  if (settings.tools === "collapsed") return "Tool " + part.name + " (" + part.state.status + ")" + (input ? " " + input : "")
+  const showOutput = settings.shell_output === "show" || !["shell", "bash"].includes(part.name)
+  return (
+    "Tool " +
+    part.name +
+    " (" +
+    part.state.status +
+    ") " +
+    input +
+    (showOutput && output ? (input ? "\n" : "") + output : "")
+  )
+}
+
+export function messageHistoryText(
+  message: SessionMessageInfo,
+  settings: MiniSettings = resolveMiniSettings(),
+  expanded?: ReadonlySet<string>,
+) {
   switch (message.type) {
     case "user":
       return message.text
-    case "assistant":
-      return message.content
-        .flatMap((part) => {
-          if (part.type === "text") return [part.text]
-          if (part.type === "reasoning") return [`Reasoning: ${part.text}`]
-          if (part.type === "tool") {
-            const input =
-              typeof part.state.input === "object" && part.state.input
-                ? Object.entries(part.state.input)
-                    .slice(0, 4)
-                    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
-                    .join(" ")
-                : ""
-            const output =
-              "output" in part.state && typeof part.state.output === "string"
-                ? part.state.output
-                : "error" in part.state && typeof part.state.error === "string"
-                  ? part.state.error
-                  : ""
-            return [`Tool ${part.name} (${part.state.status}) ${input}${input && output ? "\n" : ""}${output}`]
+    case "assistant": {
+      const isExpanded = expanded?.has(message.id) === true
+      const lines = message.content.flatMap((part) => {
+        if (part.type === "text") return [part.text]
+        if (part.type === "reasoning") return settings.thinking === "hide" ? [] : ["Reasoning: " + part.text]
+        if (part.type === "tool") {
+          if (settings.tools === "hide") return []
+          const summary = toolSummary(message, part, settings)
+          if (settings.tools === "collapsed" && !isExpanded) {
+            const first = summary.split("\n")[0] ?? summary
+            return [first]
           }
-          return []
-        })
-        .join("\n")
-        .trim()
+          return [summary]
+        }
+        return []
+      })
+      return lines.join("\n").trim()
+    }
+    case "shell": {
+      const body = settings.shell_output === "show" ? "\n" + (message.output?.output ?? "") : ""
+      return "$ " + message.command + body
+    }
     case "compaction":
-      if (message.status === "failed") return `Compaction failed: ${message.error.message}`
+      if (message.status === "failed") return "Compaction failed: " + message.error.message
       return message.summary ?? ""
     case "system":
       return "text" in message && typeof message.text === "string" ? message.text : message.type
     case "synthetic":
       return message.text
     case "agent-switched":
-      return `Agent switched to ${message.agent}`
+      return "Agent switched to " + message.agent
     case "model-switched":
-      return `Model switched to ${message.model.providerID}/${message.model.id}`
+      return "Model switched to " + message.model.providerID + "/" + message.model.id
     default:
       return "text" in message && typeof message.text === "string" ? message.text : message.type
   }
@@ -65,6 +99,8 @@ function messageRole(message: SessionMessageInfo) {
       return "You"
     case "assistant":
       return "Assistant"
+    case "shell":
+      return "Shell"
     case "compaction":
       return "Compaction"
     case "system":
@@ -82,12 +118,22 @@ function messageTime(message: SessionMessageInfo) {
     : ""
 }
 
+function historyMessages(data: ReturnType<typeof useData>, sessionID: string) {
+  const all = data.session.message.list(sessionID)
+  const revertID = data.session.get(sessionID)?.revert?.messageID
+  if (!revertID) return all
+  const index = all.findIndex((message) => message.id === revertID)
+  return index < 0 ? all : all.slice(0, index)
+}
+
 export function InlineHistorySurface(props: {
   sessionID: string
   nav: { open(name: string, props?: Record<string, unknown>): boolean }
+  initialTarget?: string
   onClose: () => void
 }) {
   const data = useData()
+  const config = useConfig()
   const theme = useTheme()
   const clipboard = useClipboard()
   const toast = useToast()
@@ -98,24 +144,31 @@ export function InlineHistorySurface(props: {
   const [searching, setSearching] = createSignal(false)
   const [selected, setSelected] = createSignal(0)
   const [scroll, setScroll] = createSignal<ScrollBoxRenderable>()
+  const [loadingOlder, setLoadingOlder] = createSignal(false)
+  const [error, setError] = createSignal("")
+  const [expanded, setExpanded] = createSignal<Set<string>>(new Set(EXPANSION.get(props.sessionID) ?? []))
   let input: InputRenderable | undefined
   const nodes = new Map<number, { y: number; height: number }>()
-
-  const messages = createMemo(() => data.session.message.list(props.sessionID))
+  const settings = createMemo(() => resolveMiniSettings(config.data))
+  const messages = createMemo(() => historyMessages(data, props.sessionID))
   const entries = createMemo(() =>
     messages()
-      .map((message) => ({ message, text: messageHistoryText(message) }))
-      .filter((entry) => entry.text.trim().length > 0 || entry.message.type === "compaction"),
+      .map((message) => ({
+        message,
+        text: messageHistoryText(message, settings(), expanded()),
+      }))
+      .filter((entry) => entry.text.trim().length > 0 || entry.message.type === "compaction" || entry.message.type === "shell"),
   )
   const filtered = createMemo(() => {
     const needle = query().trim().toLowerCase()
     if (!needle) return entries()
     return entries().filter((entry) => {
-      const haystack = `${messageRole(entry.message)} ${entry.text} ${entry.message.id}`.toLowerCase()
+      const haystack = (messageRole(entry.message) + " " + entry.text + " " + entry.message.id).toLowerCase()
       return haystack.includes(needle)
     })
   })
   const selectedEntry = createMemo(() => filtered()[selected()])
+  const older = () => data.session.message.more(props.sessionID)
 
   const ensureVisible = (index: number) => {
     const view = scroll()
@@ -147,6 +200,48 @@ export function InlineHistorySurface(props: {
       .then(() => toast.show({ message: "Message copied to clipboard", variant: "success" }))
       .catch((cause: unknown) => toast.show({ message: errorMessage(cause), variant: "error" }))
   }
+  const toggleExpand = () => {
+    const entry = selectedEntry()
+    if (!entry) return
+    const next = new Set(expanded())
+    if (next.has(entry.message.id)) next.delete(entry.message.id)
+    else next.add(entry.message.id)
+    EXPANSION.set(props.sessionID, next)
+    setExpanded(next)
+  }
+  const loadOlder = async (all = false) => {
+    if (loadingOlder() || !older()) return
+    setLoadingOlder(true)
+    setError("")
+    try {
+      await data.session.message.loadMore(props.sessionID, { all })
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setLoadingOlder(false)
+    }
+  }
+
+  let targetApplied = false
+  let targetLoadRequested = false
+  createEffect(() => {
+    const target = props.initialTarget
+    if (!target) return
+    const list = filtered()
+    const index = list.findIndex((entry) => entry.message.id === target)
+    if (index >= 0) {
+      if (!targetApplied) {
+        targetApplied = true
+        setSelected(index)
+        queueMicrotask(() => ensureVisible(index))
+      }
+      return
+    }
+    if (!targetLoadRequested && !loadingOlder() && older()) {
+      targetLoadRequested = true
+      void loadOlder(true)
+    }
+  })
 
   createEffect(() => {
     filtered()
@@ -174,15 +269,17 @@ export function InlineHistorySurface(props: {
     enabled: () => !searching(),
     commands: [
       { bind: "escape,q", title: "Close history", group: "History", run: close },
-      { bind: "up,k", title: "Previous message", group: "History", run: () => move(-1) },
-      { bind: "down,j", title: "Next message", group: "History", run: () => move(1) },
-      { bind: "pageup", title: "Page up", group: "History", run: () => scroll()?.scrollBy(-10) },
-      { bind: "pagedown", title: "Page down", group: "History", run: () => scroll()?.scrollBy(10) },
-      { bind: "home", title: "Top", group: "History", run: () => scroll()?.scrollTo(0) },
-      { bind: "end", title: "Bottom", group: "History", run: () => scroll()?.scrollTo(Infinity) },
+      { id: "session.message.previous", bind: "up,k", title: "Previous message", group: "History", run: () => move(-1) },
+      { id: "session.message.next", bind: "down,j", title: "Next message", group: "History", run: () => move(1) },
+      { id: "session.page.up", bind: "pageup", title: "Page up", group: "History", run: () => scroll()?.scrollBy(-10) },
+      { id: "session.page.down", bind: "pagedown", title: "Page down", group: "History", run: () => scroll()?.scrollBy(10) },
+      { id: "session.first", bind: "home", title: "Top", group: "History", run: () => scroll()?.scrollTo(0) },
+      { id: "session.last", bind: "end", title: "Bottom", group: "History", run: () => scroll()?.scrollTo(Infinity) },
+      { id: "messages.copy", title: "Copy message", group: "History", run: copySelected },
       { bind: "return", title: "Message actions", group: "History", run: () => openActions(selectedEntry()) },
       { bind: "f,slash", title: "Search history", group: "History", run: () => setSearching(true) },
-      { bind: "c", title: "Copy message", group: "History", run: copySelected },
+      { bind: "tab", title: "Expand or collapse tools", group: "History", run: toggleExpand },
+      { bind: "g", title: "Load older history", group: "History", run: () => void loadOlder() },
       { bind: "x", title: "Clear search", group: "History", run: () => setQuery("") },
     ],
   }))
@@ -195,11 +292,11 @@ export function InlineHistorySurface(props: {
           <span style={{ fg: theme.text.muted }}>
             {" "}
             · {filtered().length} of {entries().length}
-            {query() ? ` · “${query()}”` : ""}
+            {query() ? " · " + query() : ""}
           </span>
         </text>
         <text fg={theme.text.muted} wrapMode="none">
-          {searching() ? "type to filter · enter/esc done" : "f search · enter actions · c copy · esc close"}
+          {searching() ? "type to filter · enter/esc done" : "f search · enter actions · c copy · tab expand · g older · esc close"}
         </text>
       </box>
       <Show when={searching()}>
@@ -220,10 +317,21 @@ export function InlineHistorySurface(props: {
           />
         </box>
       </Show>
+      <Show when={loadingOlder() || error() || older()}>
+        <box flexShrink={0} flexDirection="row">
+          <text fg={error() ? theme.text.feedback.error.base : theme.text.muted} wrapMode="none">
+            {loadingOlder()
+              ? "Loading older history…"
+              : error()
+                ? "Could not load older history: " + error() + " · g retry"
+                : "Older history available · g load older"}
+          </text>
+        </box>
+      </Show>
       <scrollbox
         ref={setScroll}
         flexGrow={1}
-        maxHeight={Math.max(6, dimensions().height - 8)}
+        maxHeight={Math.max(6, dimensions().height - 9)}
         scrollbarOptions={{ visible: false }}
       >
         <Show
@@ -233,6 +341,7 @@ export function InlineHistorySurface(props: {
           <For each={filtered()}>
             {(entry, index) => {
               const active = () => index() === selected()
+              const target = () => props.initialTarget === entry.message.id
               return (
                 <box
                   ref={(node) => {
@@ -253,9 +362,12 @@ export function InlineHistorySurface(props: {
                       {messageRole(entry.message)}
                     </text>
                     <text fg={theme.text.muted}>{messageTime(entry.message)}</text>
+                    <Show when={target()}>
+                      <text fg={theme.text.base}>target</text>
+                    </Show>
                   </box>
                   <text fg={theme.text.base} wrapMode="word">
-                    {entry.text.length > 8000 ? `${entry.text.slice(0, 8000)}…` : entry.text}
+                    {entry.text.length > 8000 ? entry.text.slice(0, 8000) + "…" : entry.text}
                   </text>
                 </box>
               )
@@ -273,28 +385,72 @@ export function InlineFindSurface(props: {
   onClose: () => void
 }) {
   const data = useData()
+  const config = useConfig()
   const theme = useTheme()
   const enabled = useSessionFindExperiment()
-  const options = createMemo((): DialogSelectOption<string>[] => {
-    if (!enabled()) return []
-    return data.session
-      .message.list(props.sessionID)
-      .flatMap((message) => {
-        const text = messageHistoryText(message).trim()
-        if (!text) return []
-        const firstLine = text.replace(/\s+/g, " ").slice(0, 120)
-        return [{ message, text, firstLine }]
-      })
-      .toReversed()
-      .map(({ message, text, firstLine }): DialogSelectOption<string> => ({
-        title: firstLine,
-        value: message.id,
-        category: messageRole(message),
-        description: text.replace(/\s+/g, " ").slice(0, 240),
-        searchText: text,
-        footer: messageTime(message),
-      }))
+  const [query, setQuery] = createSignal("")
+  const [selected, setSelected] = createSignal(0)
+  const [loading, setLoading] = createSignal(false)
+  const [error, setError] = createSignal("")
+  const settings = createMemo(() => resolveMiniSettings(config.data))
+  const entries = createMemo(() => {
+    const needle = query().trim().toLowerCase()
+    if (!needle) return []
+    return historyMessages(data, props.sessionID).flatMap((message) => {
+      const text = messageHistoryText(message, settings()).trim()
+      if (!text || !text.toLowerCase().includes(needle)) return []
+      return [{ message, text }]
+    })
   })
+
+  onMount(() => {
+    if (!enabled()) return
+    setLoading(true)
+    void data.session.message
+      .loadMore(props.sessionID, { all: true })
+      .catch((cause: unknown) => setError(errorMessage(cause)))
+      .finally(() => setLoading(false))
+  })
+
+  const move = (delta: number) => {
+    if (entries().length === 0) return
+    setSelected((Math.max(0, Math.min(entries().length - 1, selected() + delta)) + entries().length) % entries().length)
+  }
+  const open = (index = selected()) => {
+    const entry = entries()[index]
+    if (!entry) return
+    if (props.nav.open("history", { target: entry.message.id })) return
+    props.onClose()
+  }
+
+  createEffect(() => {
+    query()
+    setSelected(0)
+  })
+
+  useKeyboard((event) => {
+    if (!enabled()) return
+    if (event.name === "escape") {
+      event.preventDefault()
+      props.onClose()
+      return
+    }
+    if (event.name === "up") {
+      event.preventDefault()
+      move(-1)
+      return
+    }
+    if (event.name === "down") {
+      event.preventDefault()
+      move(1)
+      return
+    }
+    if (event.name === "return") {
+      event.preventDefault()
+      open()
+    }
+  })
+
   if (!enabled()) {
     return (
       <box padding={2}>
@@ -303,15 +459,106 @@ export function InlineFindSurface(props: {
     )
   }
   return (
+    <box width="100%" flexDirection="column" gap={1}>
+      <box flexDirection="row" justifyContent="space-between" flexShrink={0}>
+        <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
+          Find in session
+          <span style={{ fg: theme.text.muted }}>
+            {query().trim()
+              ? " · " + entries().length + " match" + (entries().length === 1 ? "" : "es") + (entries().length ? " · " + (selected() + 1) + "/" + entries().length : "")
+              : ""}
+          </span>
+        </text>
+        <text fg={theme.text.muted} wrapMode="none">
+          {loading() ? "loading history…" : error() ? "history load failed · " + error() : "↑/↓ match · enter open · esc close"}
+        </text>
+      </box>
+      <input
+        focused
+        width="100%"
+        value={query()}
+        onInput={setQuery}
+        placeholder="Find in session"
+        placeholderColor={theme.text.muted}
+        backgroundColor="transparent"
+        focusedBackgroundColor="transparent"
+        textColor={theme.text.base}
+        focusedTextColor={theme.text.base}
+        cursorColor={theme.text.base}
+      />
+      <scrollbox flexGrow={1} maxHeight={20} scrollbarOptions={{ visible: true }}>
+        <Show
+          when={entries().length > 0}
+          fallback={
+            <text fg={theme.text.muted}>
+              {query().trim() ? "No matches" : loading() ? "Loading history…" : "Type to search this session"}
+            </text>
+          }
+        >
+          <For each={entries()}>
+            {(entry, index) => {
+              const active = () => index() === selected()
+              return (
+                <box
+                  flexDirection="column"
+                  backgroundColor={active() ? theme.background.raised.high : undefined}
+                  paddingLeft={1}
+                  paddingRight={1}
+                  onMouseUp={() => setSelected(index())}
+                >
+                  <box flexDirection="row" gap={2}>
+                    <text fg={active() ? theme.text.base : theme.text.muted} attributes={active() ? TextAttributes.BOLD : undefined}>
+                      {messageRole(entry.message)}
+                    </text>
+                    <text fg={theme.text.muted}>{messageTime(entry.message)}</text>
+                  </box>
+                  <text fg={theme.text.base} wrapMode="word">
+                    {entry.text.replace(/\s+/g, " ").slice(0, 300)}
+                  </text>
+                </box>
+              )
+            }}
+          </For>
+        </Show>
+      </scrollbox>
+    </box>
+  )
+}
+
+export function InlineTimelineSurface(props: {
+  sessionID: string
+  onSelect: (messageID: string) => void
+  onClose: () => void
+}) {
+  const data = useData()
+  const config = useConfig()
+  const settings = createMemo(() => resolveMiniSettings(config.data))
+  const options = createMemo((): DialogSelectOption<string>[] => {
+    return historyMessages(data, props.sessionID)
+      .flatMap((message) => {
+        if (!["user", "assistant", "compaction", "shell"].includes(message.type)) return []
+        const text = messageHistoryText(message, settings()).trim()
+        if (!text) return []
+        return [
+          {
+            title: text.replace(/\s+/g, " ").slice(0, 120),
+            value: message.id,
+            category: messageRole(message),
+            description: text.replace(/\s+/g, " ").slice(0, 240),
+            searchText: text,
+            footer: messageTime(message),
+          },
+        ]
+      })
+  })
+  return (
     <DialogSelect<string>
-      title="Find in session"
+      title="Timeline"
       searchInTitle
-      titlePlaceholder="Find in session"
+      titlePlaceholder="Search timeline"
       options={options()}
       onCancel={props.onClose}
-      onSelect={(option) => {
-        props.nav.open("message", { messageID: option.value })
-      }}
+      onSelect={(option) => props.onSelect(option.value)}
     />
   )
 }

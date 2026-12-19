@@ -1,4 +1,5 @@
 import { Context, Effect, FileSystem, Option } from "effect"
+import { CliError } from "effect/cli"
 import { Commands, Server, Standalone } from "../commands"
 import { Runtime } from "../../framework/runtime"
 import { ServerConnection } from "../../services/server-connection"
@@ -8,6 +9,20 @@ import { Global } from "@opencode/util/global"
 
 export default Runtime.handler(Commands.commands.mini, (input) =>
   Effect.gen(function* () {
+    const requestedDirectory = Option.getOrUndefined(input.directory)
+    if (requestedDirectory !== undefined) {
+      const isDirectory = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fileSystem) => fileSystem.stat(requestedDirectory)),
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+      )
+      if (!isDirectory)
+        return yield* new CliError.ShowHelp({
+          commandPath: [Commands.name, "mini"],
+          errors: [new CliError.ValidationError({ message: `No directory named "${requestedDirectory}"` })],
+        })
+      process.chdir(requestedDirectory)
+    }
     if (input.fullscreen) {
       return yield* Effect.fail(
         new Error("--fullscreen is not available for `ocgnull mini`; run `ocgnull --fullscreen` for the fullscreen TUI"),
@@ -44,8 +59,8 @@ export default Runtime.handler(Commands.commands.mini, (input) =>
         model: Option.getOrUndefined(input.model),
         agent: Option.getOrUndefined(input.agent),
         prompt: Option.getOrUndefined(input.prompt),
-        replay: Option.getOrUndefined(input.replay) ?? resolved.mini?.replay ?? true,
-        replayLimit: Option.getOrUndefined(input.replayLimit) ?? resolved.mini?.replay_limit,
+        replayOverride: Option.getOrUndefined(input.replay),
+        replayLimit: Option.getOrUndefined(input.replayLimit),
         demo: input.demo,
         auto: input.auto || input.yolo || input.dangerouslySkipPermissions,
         tuiConfig: resolved,

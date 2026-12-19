@@ -3,7 +3,7 @@ export * as Config from "."
 import { createBindingLookup } from "@opentui/keymap/extras"
 import { Vcs } from "@opencode/schema/vcs"
 import { Schema } from "effect"
-import { createContext, createMemo, onCleanup, type JSX, useContext } from "solid-js"
+import { createContext, createMemo, createSignal, onCleanup, type Accessor, type JSX, useContext } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { safeWatch } from "../util/watch"
 import { existsSync, lstatSync, realpathSync } from "node:fs"
@@ -362,6 +362,8 @@ export function resolve(
 const ConfigContext = createContext<{
   data: Resolved
   path?: string
+  revision: Accessor<number>
+  error: Accessor<string | undefined>
   update: Interface["update"]
 }>()
 
@@ -372,30 +374,49 @@ export function ConfigProvider(props: {
   children: JSX.Element
 }) {
   const [config, setConfig] = createStore(props.config)
+  const [revision, setRevision] = createSignal(0)
+  const [error, setError] = createSignal<string>()
   const host = props.service
-  const apply = (info: Info) => setConfig(reconcile(resolve(info, props.options ?? { terminalSuspend: true })))
+  const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+  const apply = (info: Info) => {
+    setConfig(reconcile(resolve(info, props.options ?? { terminalSuspend: true })))
+    setError(undefined)
+    setRevision((value) => value + 1)
+  }
   let pending: Promise<unknown> = Promise.resolve()
   const update: Interface["update"] = async (update) => {
     if (!host) throw new Error("Config updates are not available")
     const save = pending.then(async () => {
-      const info = await host.update(update)
-      apply(info)
-      return info
+      try {
+        const info = await host.update(update)
+        apply(info)
+        return info
+      } catch (cause) {
+        setError(message(cause))
+        throw cause
+      }
     })
     pending = save.catch(() => {})
     return save
   }
   const watchers = host?.path
     ? watchFile(host.path, () => {
-        pending = pending
-          .then(() => host.get())
-          .then(apply)
-          .catch(() => {})
+        pending = pending.then(async () => {
+          try {
+            const info = await host.get()
+            if (info === undefined) throw new Error("Invalid configuration file")
+            apply(info)
+          } catch (cause) {
+            setError(message(cause))
+          }
+        })
       })
     : []
   onCleanup(() => watchers.forEach((watcher) => watcher?.close()))
   return (
-    <ConfigContext.Provider value={{ data: config, path: host?.path, update }}>{props.children}</ConfigContext.Provider>
+    <ConfigContext.Provider value={{ data: config, path: host?.path, revision, error, update }}>
+      {props.children}
+    </ConfigContext.Provider>
   )
 }
 

@@ -12,6 +12,9 @@ import path from "node:path"
 async function setup(options: {
   config?: Parameters<typeof createTuiResolvedConfig>[0]
   prepare?: (sdk: ReturnType<typeof OpenCode.make>) => void
+  onConfigChange?: (config: any) => void
+  onExitRequest?: () => boolean
+  onNavigate?: (route: any) => void
 } = {}) {
   const dir = await tmpdir()
   const app = await createTestRenderer({
@@ -62,8 +65,10 @@ async function setup(options: {
         return info
       },
     },
-    onNavigate: () => {},
+    onNavigate: (route) => options.onNavigate?.(route),
     onSelection: () => {},
+    onConfigChange: (config) => options.onConfigChange?.(config),
+    onExitRequest: options.onExitRequest,
     onOverlayChange: (open) => footer?.setOverlay(open),
   }
   footer = new RunFooter(app.renderer, {
@@ -380,6 +385,14 @@ test("history, find, and sidebar surfaces open for an active session route", asy
     footer.inline!.close()
     await app.flush()
     await app.renderOnce()
+    expect(footer.inline!.open("timeline")).toBe(true)
+    await app.flush()
+    await app.renderOnce()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Timeline")
+    footer.inline!.close()
+    await app.flush()
+    await app.renderOnce()
     expect(footer.inline!.open("sidebar")).toBe(true)
     await app.flush()
     await app.renderOnce()
@@ -387,6 +400,47 @@ test("history, find, and sidebar surfaces open for an active session route", asy
     frame = app.captureCharFrame()
     expect(frame).toContain("Session sidebar")
     expect(frame).toContain("Workspace")
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
+
+test("inline settings persist live and cycle transcript verbosity knobs", async () => {
+  const changes: any[] = []
+  let config: any
+  const fixture = await setup({ onConfigChange: (next) => ((config = next), changes.push(next)) })
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    expect(await footer.inline!.command("session.verbosity.cycle", "")).toBe(true)
+    await app.flush()
+    await app.renderOnce()
+    expect(changes.length).toBeGreaterThan(0)
+    expect(config.mini).toMatchObject({
+      thinking: "show",
+      tools: "show",
+      shell_output: "show",
+      turn_summary: "show",
+      footer: "show",
+    })
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
+test("exit command requests confirmation", async () => {
+  let exits = 0
+  const fixture = await setup({ onExitRequest: () => ((exits += 1), true) })
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    expect(await footer.inline!.command("exit", "")).toBe(true)
+    expect(exits).toBe(1)
   } finally {
     await fixture.dir[Symbol.asyncDispose]?.()
     footer.destroy()

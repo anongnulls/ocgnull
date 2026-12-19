@@ -10,8 +10,10 @@
 /** @jsxImportSource @opentui/solid */
 import { useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
+import { PromptHistoryContext } from "../prompt/history"
+import { historyToPrompt, promptToHistory } from "./history-bridge"
 import { RGBA, TextBuffer, TextBufferView } from "@opentui/core"
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, useContext } from "solid-js"
 import { OneCellSpinner } from "../component/one-cell-spinner"
 import { WORK_SPINNERS, SEED_MONO } from "../ui/one-cell-motion"
 import { entrySplashLayout } from "./splash"
@@ -61,6 +63,7 @@ import type {
   RunPrompt,
   RunProvider,
   RunReference,
+  RunSkill,
   RunTuiConfig,
 } from "./types"
 import type { RunTheme } from "./theme"
@@ -86,6 +89,7 @@ type RunFooterViewProps = {
   findFiles: (query: string) => Promise<string[]>
   agents: () => RunAgent[]
   references: () => RunReference[]
+  skills?: () => RunSkill[]
   commands: () => RunCommand[] | undefined
   providers: () => RunProvider[] | undefined
   currentAgent: () => string
@@ -375,12 +379,17 @@ export function RunFooterView(props: RunFooterViewProps) {
 
     openTab(next.sessionID)
   }
+  const promptHistory = useContext(PromptHistoryContext)
+  const persistedHistory = createMemo(() =>
+    promptHistory ? promptHistory.entries.map(historyToPrompt) : undefined,
+  )
   const [promptRows, setPromptRows] = createSignal(1)
   const composer = createPromptState({
     directory: props.directory,
     findFiles: props.findFiles,
     agents: props.agents,
     references: props.references,
+    skills: () => props.skills?.() ?? [],
     commands: props.commands,
     state: props.state,
     view: promptView,
@@ -389,12 +398,17 @@ export function RunFooterView(props: RunFooterViewProps) {
     statusRows: () => (menu() ? 0 : statusRows()),
     theme,
     mono: () => props.mono,
+    inline: props.inline,
     imagePreview: props.inline ? false : props.tuiConfig.prompt?.image_preview,
     clipboard: props.clipboard,
-    history: props.history,
+    history: () => persistedHistory() ?? props.history?.() ?? [],
     queuedPrompts: queue,
     onQueuedPromptSteer: (inboxID) => queuedPromptAction("steer", inboxID),
-    onSubmit: props.onSubmit,
+    onSubmit: (input) => {
+      const entry = promptToHistory(input)
+      if (promptHistory && entry) void promptHistory.append(entry)
+      return props.onSubmit(input)
+    },
     onCycle: props.onCycle,
     onInterrupt: props.onInterrupt,
     onEditorOpen: props.onEditorOpen,
@@ -839,7 +853,12 @@ export function RunFooterView(props: RunFooterViewProps) {
                             onSubagent={openSubagentMenu}
                             onQueued={openQueuedMenu}
                             onVariant={openVariant}
-                            onSettings={openSettings}
+                            onSettings={() => {
+                              closePanel()
+                              if (props.inline && props.onInlineCommand)
+                                void Promise.resolve(props.onInlineCommand("settings", ""))
+                              else openSettings()
+                            }}
                             onVariantCycle={() => {
                               props.onCycle()
                               closePanel()
@@ -849,18 +868,32 @@ export function RunFooterView(props: RunFooterViewProps) {
                               closePanel()
                             }}
                             onCommand={(name) => {
-                              composer.submitText(`/${name}`)
                               closePanel()
+                              if (props.inline && props.onInlineCommand) {
+                                void Promise.resolve(props.onInlineCommand(name, "")).then((handled) => {
+                                  if (!handled) props.onStatus(`command unavailable: /${name}`)
+                                })
+                                return
+                              }
+                              composer.submitText(`/${name}`)
                             }}
                             onNew={() => {
-                              composer.submitText("/new")
                               closePanel()
+                              if (props.inline && props.onInlineCommand) {
+                                void Promise.resolve(props.onInlineCommand("session.new", ""))
+                                return
+                              }
+                              composer.submitText("/new")
                             }}
                             onClear={() => {
                               closePanel()
                               clearScreen()
                             }}
-                            onExit={props.onExit}
+                            onExit={() => {
+                              closePanel()
+                              if (props.inline && props.onExitRequest) props.onExitRequest()
+                              else props.onExit()
+                            }}
                             clearShortcut={shortcut("app.clear")}
                             mono={props.mono}
                           />

@@ -5,7 +5,7 @@ import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { setTimeout } from "node:timers/promises"
 import { readStdin } from "./util/io"
 import { createMiniHost, INTERACTIVE_INPUT_ERROR, usingInteractiveStdin } from "./mini-host"
-import { parseSessionTargetModel, resolveSessionTarget, type SessionTargetPreparation } from "./session-target"
+import { parseSessionTargetModel, resolveMiniSessionTarget, resolveSessionTarget, type SessionTargetPreparation } from "./session-target"
 import { Env } from "./env"
 
 export type MiniCommandInput = {
@@ -22,6 +22,7 @@ export type MiniCommandInput = {
   agent?: string
   prompt?: string
   replay?: boolean
+  replayOverride?: boolean
   replayLimit?: number
   demo?: boolean
   auto?: boolean
@@ -46,6 +47,7 @@ class MiniInputError extends Error {}
 export async function runMini(input: MiniCommandInput) {
   try {
     validate(input)
+    const requested = parseModel(input.model)
     await usingInteractiveStdin(async (terminal) => {
       const initialInput = mergeInput(process.stdin.isTTY ? undefined : await readStdin(), input.prompt)
       const frontendTask = import("@opencode/tui/mini")
@@ -59,16 +61,16 @@ export async function runMini(input: MiniCommandInput) {
           fetch: noTimeoutFetch,
         })
       const environment = input.server.reconnect ? Env.session() : undefined
-      const requested = parseModel(input.model)
       const model = requested ? { providerID: requested.providerID, modelID: requested.id } : undefined
       const prepare = prepareTarget(input.agent)
+      let reservedID: string | undefined = input.session
       const resolveTarget = async (initial: OpenCodeClient, signal: AbortSignal) => {
         const resolved = await resolveMiniTarget({
           sdk: initial,
           reconnect: connection.reconnect,
           signal,
           resolve: (client) =>
-            resolveSessionTarget({
+            resolveMiniSessionTarget({
               client,
               location: { directory },
               continue: input.continue,
@@ -86,15 +88,17 @@ export async function runMini(input: MiniCommandInput) {
             }),
         })
         const target = resolved.value
+        if (target.session) reservedID = undefined
         return {
           sdk: resolved.sdk,
-          sessionID: target.session.id,
-          sessionTitle: target.session.title,
+          sessionID: target.session?.id ?? "",
+          sessionTitle: target.session?.title,
           location: target.location,
           model: target.model ? { providerID: target.model.providerID, modelID: target.model.id } : undefined,
           variant: target.model?.variant,
           agent: target.agent,
           resume: target.resume,
+          fresh: target.fresh,
         }
       }
       const create = (
@@ -106,12 +110,15 @@ export async function runMini(input: MiniCommandInput) {
           variant: string | undefined
         },
         signal?: AbortSignal,
-      ) =>
-        resolveSessionTarget({
+      ) => {
+        const id = reservedID
+        reservedID = undefined
+        return resolveSessionTarget({
           client,
           location: { directory: next.location.directory },
           agent: next.agent,
           environment,
+          ...(id ? { session: id } : {}),
           model: next.model
             ? { providerID: next.model.providerID, id: next.model.modelID, variant: next.variant }
             : undefined,
@@ -126,6 +133,7 @@ export async function runMini(input: MiniCommandInput) {
           agent: target.agent,
           resume: false,
         }))
+      }
       const frontend = await frontendTask
       const headers = Service.headers(input.server.endpoint)
       const server = {
@@ -167,6 +175,7 @@ export async function runMini(input: MiniCommandInput) {
         files: [],
         initialInput,
         replay: input.replay ?? true,
+        replayOverride: input.replayOverride,
         replayLimit: input.replayLimit,
         demo: input.demo,
         tuiConfig: input.tuiConfig,

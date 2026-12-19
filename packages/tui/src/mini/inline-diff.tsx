@@ -130,7 +130,8 @@ export function InlineDiffSurface(props: { sessionID?: string; onClose: () => vo
     data,
     theme,
     keymap: {
-      layer: Keymap.createLayer,
+      layer: (input: () => import("@opencode/plugin/tui/context").KeymapLayer) =>
+        Keymap.createLayer(() => ({ mode: "modal", priority: 1, ...input() })),
       dispatch: keymap.dispatch,
       shortcuts: shortcuts.list,
       commands: () => [],

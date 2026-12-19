@@ -9,10 +9,10 @@
 // Existing footer unit tests render RunFooterView without inline services; in that case RunFooter
 // keeps its original minimal provider tree and none of this code mounts.
 import { ErrorBoundary, createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
-import { TextAttributes, type CliRenderer } from "@opentui/core"
-import { useRenderer } from "@opentui/solid"
+import { TextAttributes, type CliRenderer, type ScrollBoxRenderable } from "@opentui/core"
+import { useRenderer, useKeyboard } from "@opentui/solid"
 import path from "node:path"
-import { ConfigProvider, useConfig } from "../config"
+import { ConfigProvider, useConfig, type Config } from "../config"
 import { ArgsProvider } from "../context/args"
 import { AttentionProvider, useAttention } from "../context/attention"
 import { ClipboardProvider, useClipboard, type ClipboardService } from "../context/clipboard"
@@ -63,7 +63,6 @@ import { DialogHighlights } from "../component/dialog-highlights"
 import { DialogExperiments } from "../component/dialog-experiments"
 import { DialogStash } from "../component/dialog-stash"
 import { DialogFork } from "../routes/session/dialog-fork"
-import { DialogTimeline } from "../routes/session/dialog-timeline"
 import { DialogMessage } from "../routes/session/dialog-message"
 import { usePromptMove } from "../component/prompt/move"
 import { createTuiClipboard } from "../clipboard"
@@ -83,13 +82,13 @@ import {
   InlineTerminalSurface,
   type InlineNavigation,
 } from "./inline-surfaces"
-import { InlineFindSurface, InlineHistorySurface } from "./inline-history"
+import { InlineFindSurface, InlineHistorySurface, InlineTimelineSurface } from "./inline-history"
 import { InlineSettingsSurface } from "./inline-settings"
 import { usePromptRestore } from "../prompt/restore"
 import { usePromptStash } from "../prompt/stash"
 import { resolveMiniSettings } from "./runtime.boot"
-import { verbosityChange } from "./verbosity"
-import { INLINE_COMMANDS } from "./commands"
+import { verbosityChange, verbosityPreset } from "./verbosity"
+import { INLINE_COMMANDS, lookupInlineCommand, lookupInlineCommandByID } from "./commands"
 import type { PromptInfo } from "../prompt/history"
 import { newSessionLocation } from "../config/new-session-location"
 import { ClientMcp } from "../context/client-mcp"
@@ -110,6 +109,7 @@ export type InlineProviderProps = {
   setup: InlineSetup
   renderer: CliRenderer
   clipboard?: ClipboardService
+  blocking?: Accessor<boolean>
   children: JSX.Element
   onController?: (controller: InlineController | undefined) => void
   targetRoute?: Accessor<InlineRoute | undefined>
@@ -118,14 +118,42 @@ export type InlineProviderProps = {
   replacePrompt?: (prompt: RunPrompt) => void
 }
 
+function cloneConfigValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return seen.get(value)
+    const next: unknown[] = []
+    seen.set(value, next)
+    for (const item of value) next.push(cloneConfigValue(item, seen))
+    return next
+  }
+  if (!value || typeof value !== "object") return value
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return value
+  if (seen.has(value)) return seen.get(value)
+  const next: Record<string, unknown> = {}
+  seen.set(value, next)
+  for (const [key, item] of Object.entries(value)) next[key] = cloneConfigValue(item, seen)
+  return next
+}
+
 function routeKey(route: InlineRoute): string {
   if (route.type === "session") return `session:${route.sessionID}`
   return `home:${route.location?.directory ?? ""}:${route.location?.workspaceID ?? ""}`
 }
 
 function routeFromContext(route: Route): InlineRoute | undefined {
-  if (route.type === "session") return { type: "session", sessionID: route.sessionID }
-  if (route.type === "home") return { type: "home", location: route.location }
+  if (route.type === "session")
+    return {
+      type: "session",
+      sessionID: route.sessionID,
+      ...(route.prompt ? { prompt: promptInfoToRunPrompt(route.prompt) } : {}),
+    }
+  if (route.type === "home")
+    return {
+      type: "home",
+      location: route.location,
+      ...(route.prompt ? { prompt: promptInfoToRunPrompt(route.prompt) } : {}),
+    }
   return undefined
 }
 
@@ -198,6 +226,7 @@ function runPromptToPromptInfo(prompt: RunPrompt): PromptInfo {
   const skills: NonNullable<PromptInfo["skills"]> = []
   for (const part of prompt.parts as RunPromptPart[]) {
     if (part.type === "file") {
+      if (/^data:(?:image|video)\//i.test(part.url)) continue
       files.push({
         uri: part.url,
         ...(part.filename ? { name: part.filename } : {}),
@@ -289,8 +318,33 @@ function InlineBtwAnswer(props: { question: string }) {
   const theme = useTheme()
   const themes = useThemes()
   const route = useRoute()
+  const clipboard = useClipboard()
   const [answer, setAnswer] = createSignal<string>()
   const [pending, setPending] = createSignal(true)
+  const [failed, setFailed] = createSignal("")
+  let scroll: ScrollBoxRenderable | undefined
+  const copy = () => {
+    const value = answer()?.trim()
+    if (!value) return
+    void clipboard
+      .write(value)
+      .then(() => toast.show({ message: "Answer copied to clipboard", variant: "success" }))
+      .catch((error: unknown) => toast.show({ message: errorMessage(error), variant: "error" }))
+  }
+  Keymap.createLayer(() => ({
+    mode: "modal",
+    priority: 2,
+    commands: [{ bind: "c", title: "Copy answer", group: "/btw", run: copy }],
+  }))
+  useKeyboard((event) => {
+    if (!scroll) return
+    if (event.name === "up" || event.name === "k") return scroll.scrollBy(-1)
+    if (event.name === "down" || event.name === "j") return scroll.scrollBy(1)
+    if (event.name === "pageup") return scroll.scrollBy(-10)
+    if (event.name === "pagedown") return scroll.scrollBy(10)
+    if (event.name === "home") return scroll.scrollTo(0)
+    if (event.name === "end") return scroll.scrollTo(scroll.scrollHeight)
+  })
 
   createEffect(() => {
     const id = route.data.type === "session" ? route.data.sessionID : undefined
@@ -305,6 +359,7 @@ function InlineBtwAnswer(props: { question: string }) {
       .then((result) => setAnswer(result.text.trim()))
       .catch((error: unknown) => {
         toast.error(error)
+        setFailed(errorMessage(error))
         setAnswer("")
       })
       .finally(() => setPending(false))
@@ -322,18 +377,27 @@ function InlineBtwAnswer(props: { question: string }) {
       </box>
       {pending() ? (
         <text fg={theme.text.muted}>Thinking…</text>
+      ) : failed() ? (
+        <text fg={theme.text.feedback.error.base} wrapMode="word">{failed()}</text>
       ) : (
-        <scrollbox focused flexGrow={1} horizontalScrollbarOptions={{ visible: false }} verticalScrollbarOptions={{ visible: true }}>
+        <scrollbox
+          ref={(element) => (scroll = element)}
+          focused
+          flexGrow={1}
+          horizontalScrollbarOptions={{ visible: false }}
+          verticalScrollbarOptions={{ visible: true }}
+        >
           <markdown
             content={answer()}
             syntaxStyle={themes.currentSyntax()}
             conceal={true}
             fg={theme.markdown.text}
             bg={theme.background.base}
-            tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
+            tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.background.base }}
           />
         </scrollbox>
       )}
+      <text fg={theme.text.muted} wrapMode="none">{failed() ? "esc close" : "j/k scroll · c copy · esc close"}</text>
     </box>
   )
 }
@@ -349,6 +413,7 @@ export function RunInlineRoot(props: InlineProviderProps) {
   const tabs = inlineTabsStub()
   const themeSource = createMemo(() => createThemeSource(setup.paths.config))
   const configService = createMemo<InlineConfigService | undefined>(() => setup.configService)
+  const [suspended, setSuspended] = createSignal(false)
 
   return (
     <LogProvider log={() => {}}>
@@ -416,7 +481,7 @@ export function RunInlineRoot(props: InlineProviderProps) {
                                                       <PromptRefProvider>
                                                         <EditorContextProvider>
                                                           <AttentionProvider>
-                                                            <DialogProvider>
+                                                            <DialogProvider suspended={suspended}>
                                                               <InlineBridge
                                                                 setup={setup}
                                                                 targetRoute={props.targetRoute}
@@ -424,6 +489,9 @@ export function RunInlineRoot(props: InlineProviderProps) {
                                                                 onController={props.onController}
                                                                 getPrompt={props.getPrompt}
                                                                 replacePrompt={props.replacePrompt}
+                                                                blocking={props.blocking}
+                                                                suspended={suspended}
+                                                                setSuspended={setSuspended}
                                                               />
                                                               <ClientMcp />
                                                               {props.children}
@@ -569,6 +637,9 @@ function InlineBridge(props: {
   onController?: (controller: InlineController | undefined) => void
   getPrompt?: () => RunPrompt | undefined
   replacePrompt?: (prompt: RunPrompt) => void
+  blocking?: Accessor<boolean>
+  suspended?: Accessor<boolean>
+  setSuspended?: (suspended: boolean) => void
 }) {
   const setup = props.setup
   const dialog = useDialog()
@@ -672,16 +743,22 @@ function InlineBridge(props: {
     routeFromContext(route.data) ?? { type: "home", location: undefined },
   )
 
-  createEffect(() => {
-    const target = props.targetRoute?.()
-    if (!target) return
-    if (routeKey(routeFromContext(route.data) ?? { type: "home" }) === routeKey(target)) return
-    route.navigate(
-      target.type === "session"
-        ? { type: "session", sessionID: target.sessionID }
-        : { type: "home", location: target.location },
-    )
-  })
+  createEffect(
+    on(
+      () => props.targetRoute?.(),
+      (target) => {
+        if (!target) return
+        const current = routeFromContext(untrack(() => route.data)) ?? { type: "home" as const }
+        if (routeKey(current) === routeKey(target)) return
+        route.navigate(
+          target.type === "session"
+            ? { type: "session", sessionID: target.sessionID }
+            : { type: "home", location: target.location },
+        )
+      },
+      { defer: true },
+    ),
+  )
 
   createEffect(() => {
     const next = routeFromContext(route.data)
@@ -763,15 +840,20 @@ function InlineBridge(props: {
     const status = client.connection.status()
     const id = route.data.type === "session" ? route.data.sessionID : undefined
     if (status !== "connected") return
+    let cancelled = false
+    onCleanup(() => {
+      cancelled = true
+    })
     void (async () => {
       await Promise.allSettled([data.project.sync(), data.location.sync()])
-      if (!id || id === "dummy") return
+      if (cancelled || !id || id === "dummy") return
       const info = await data.session
         .sync(id, { children: true })
         .then(
           () => data.session.get(id),
           () => undefined,
         )
+      if (cancelled) return
       if (info) location.set(info.location)
       const family = data.session.family(id)
       await Promise.allSettled([
@@ -810,41 +892,66 @@ function InlineBridge(props: {
     }
   })
 
-  // Auto-accept active and descendant permissions unless the request explicitly requires confirmation.
-  const autoApproved = new Set<string>()
-  createEffect(() => {
-    if (!setup.auto && configState.data.session.permissions !== "autoaccept") return
-    const id = route.data.type === "session" && route.data.sessionID !== "dummy" ? route.data.sessionID : undefined
-    if (!id) return
-    const ids = [id, ...data.session.family(id)]
-    for (const sessionID of ids) {
-      for (const request of data.session.permission.list(sessionID) ?? []) {
-        if (request.metadata?.required === true || autoApproved.has(request.id)) continue
-        autoApproved.add(request.id)
-        void data.session.permission
-          .reply({ sessionID: request.sessionID, decision: "once", requestID: request.id })
-          .catch((error: unknown) => {
-            autoApproved.delete(request.id)
-            toast.error(error)
-          })
-      }
-    }
-  })
-
   createEffect(
     on(
-      () => configState.data,
-      (next) => setup.onConfigChange?.(next),
+      () => configState.revision(),
+      () => {
+        setup.onConfigChange?.(cloneConfigValue(untrack(() => configState.data)) as Config.Resolved)
+      },
       { defer: true },
     ),
   )
+  let lastConfigError: string | undefined
+  createEffect(
+    on(
+      () => configState.error(),
+      (error) => {
+        if (!error || error === lastConfigError) return
+        lastConfigError = error
+        toast.show({ title: "Configuration error", message: error, variant: "error" })
+      },
+      { defer: true },
+    ),
+  )
+  createEffect(() => {
+    setup.registerConfigUpdater?.((update) => configState.update(update))
+  })
+  const updateConfig = async (update: (draft: any) => void) => {
+    try {
+      await configState.update(update)
+    } catch (error) {
+      toast.show({ title: "Failed to save settings", message: errorMessage(error), variant: "error" })
+    }
+  }
+  let restoredForRedo = false
+  let suspendedFocus: { focus?: () => void; blur?: () => void; isDestroyed?: boolean } | null = null
+  createEffect(() => {
+    const blocked = props.blocking?.() === true
+    if (blocked && dialog.stack.length > 0 && !props.suspended?.()) {
+      suspendedFocus =
+        (renderer.currentFocusedRenderable as unknown as {
+          focus?: () => void
+          blur?: () => void
+          isDestroyed?: boolean
+        } | null) ?? null
+      suspendedFocus?.blur?.()
+      props.setSuspended?.(true)
+      return
+    }
+    if (!blocked && props.suspended?.()) {
+      props.setSuspended?.(false)
+      if (suspendedFocus && !suspendedFocus.isDestroyed) suspendedFocus.focus?.()
+      suspendedFocus = null
+    }
+  })
 
   createEffect(() => {
     setup.onOverlayChange?.(dialog.stack.length > 0)
   })
 
   let nav: InlineNavigation
-  const open = (name: string, surfaceProps?: Record<string, unknown>): boolean => {
+  let activeSurface: string | undefined
+  const openSurface = (name: string, surfaceProps?: Record<string, unknown>): boolean => {
     const targetSession = route.data.type === "session" ? route.data.sessionID : undefined
     switch (name) {
       case "sessions":
@@ -923,11 +1030,22 @@ function InlineBridge(props: {
       case "timeline":
         if (!targetSession) return false
         dialog.replace(() => (
-          <DialogTimeline
+          <InlineTimelineSurface
             sessionID={targetSession}
-            onMove={(messageID) => {
-              if (!messageID) return
-              dialog.replace(() => <DialogMessage messageID={messageID} sessionID={targetSession} />)
+            onClose={() => dialog.clear()}
+            onSelect={(messageID) => {
+              dialog.replace(
+                () => (
+                  <InlineHistorySurface
+                    sessionID={targetSession}
+                    nav={nav}
+                    initialTarget={messageID}
+                    onClose={() => dialog.clear()}
+                  />
+                ),
+                undefined,
+                { size: "full" },
+              )
             }}
           />
         ))
@@ -995,7 +1113,34 @@ function InlineBridge(props: {
       case "message":
         if (!targetSession || typeof surfaceProps?.messageID !== "string") return false
         dialog.replace(() => (
-          <DialogMessage messageID={surfaceProps.messageID as string} sessionID={targetSession} />
+          <DialogMessage
+            messageID={surfaceProps.messageID as string}
+            sessionID={targetSession}
+            onJump={(messageID) => {
+              dialog.replace(
+                () => (
+                  <InlineHistorySurface
+                    sessionID={targetSession}
+                    nav={nav}
+                    initialTarget={messageID}
+                    onClose={() => dialog.clear()}
+                  />
+                ),
+                undefined,
+                { size: "full" },
+              )
+            }}
+            onRevert={async ({ messageID, prompt }) => {
+              await client.api.session.revert.stage({ sessionID: targetSession, messageID })
+              if (prompt) {
+                const restored = promptInfoToRunPrompt(prompt)
+                restoredForRedo = true
+                if (props.replacePrompt) props.replacePrompt(restored)
+                else setup.onPromptInsert?.({ prompt: restored })
+              }
+              setup.onReplay?.()
+            }}
+          />
         ))
         return true
       case "diff":
@@ -1016,6 +1161,7 @@ function InlineBridge(props: {
             <InlineHistorySurface
               sessionID={targetSession}
               nav={nav}
+              initialTarget={typeof surfaceProps?.target === "string" ? surfaceProps.target : undefined}
               onClose={() => dialog.clear()}
             />
           ),
@@ -1092,6 +1238,21 @@ function InlineBridge(props: {
               sessionID={targetSession}
               initialPtyID={typeof surfaceProps?.ptyID === "string" ? surfaceProps.ptyID : undefined}
               createNew={surfaceProps?.create === true}
+              onSelectList={() => {
+                dialog.replace(
+                  () => (
+                    <InlineTerminalListSurface
+                      sessionID={targetSession}
+                      nav={nav}
+                      onClose={() => dialog.clear()}
+                    />
+                  ),
+                  undefined,
+                  { size: "large" },
+                )
+                dialog.setFit(true)
+                activeSurface = "terminal.list"
+              }}
               onClose={() => dialog.clear()}
             />
           ),
@@ -1149,8 +1310,25 @@ function InlineBridge(props: {
     }
   }
 
+  const canonicalSurface = (name: string) => {
+    const id = lookupInlineCommand(name)?.id ?? lookupInlineCommandByID(name)?.id ?? name
+    if (id === "session.sidebar.toggle") return "sidebar"
+    if (id === "session.terminal" || id === "terminal.toggle" || id === "terminal.close") return "terminal"
+    if (id === "terminal.select" || id === "terminal.list") return "terminal.list"
+    return id
+  }
+  const open = (name: string, surfaceProps?: Record<string, unknown>): boolean => {
+    const result = openSurface(name, surfaceProps)
+    if (result) activeSurface = canonicalSurface(name)
+    return result
+  }
+  createEffect(() => {
+    if (dialog.stack.length === 0) activeSurface = undefined
+  })
+
   const command = async (name: string, args: string): Promise<boolean> => {
-    const trimmed = name.trim().toLowerCase()
+    const requested = name.trim().toLowerCase()
+    const trimmed = lookupInlineCommand(requested)?.id ?? lookupInlineCommandByID(requested)?.id ?? requested
     const argument = args.trim()
     const activeSessionID = () =>
       route.data.type === "session" && route.data.sessionID !== "dummy" ? route.data.sessionID : undefined
@@ -1165,6 +1343,29 @@ function InlineBridge(props: {
       toast.show({ title, message: errorMessage(error), variant: "error" })
     }
     switch (trimmed) {
+      case "exit":
+      case "quit":
+      case "q":
+      case "app.exit":
+        setup.onExitRequest?.()
+        return true
+      case "prompt.submit":
+        setup.onPromptSubmit?.()
+        return true
+      case "prompt.editor_context.clear":
+        toast.show({ message: "No editor context selection", variant: "info" })
+        return true
+      case "session.parent": {
+        const id = activeSessionID()
+        if (!id) return true
+        const parentID = data.session.get(id)?.parentID
+        if (!parentID) {
+          toast.show({ message: "No parent session", variant: "info" })
+          return true
+        }
+        route.navigate({ type: "session", sessionID: parentID })
+        return true
+      }
       case "sessions":
       case "resume":
       case "continue":
@@ -1343,7 +1544,7 @@ function InlineBridge(props: {
         const directory = path.resolve(base, expanded)
         try {
           if (id) {
-            await client.api.session.move({ sessionID: id, directory: argument })
+            await client.api.session.move({ sessionID: id, directory })
             await data.session.sync(id).catch(() => undefined)
             const moved = data.session.get(id)?.location
             if (moved) {
@@ -1445,17 +1646,25 @@ function InlineBridge(props: {
       }
       case "sidebar":
       case "session.sidebar.toggle":
+        if (activeSurface === "sidebar") {
+          dialog.clear()
+          return true
+        }
         return open("sidebar")
       case "terminal":
       case "session.terminal":
         return open("terminal", { create: true })
       case "terminal.toggle":
+        if (activeSurface === "terminal") {
+          dialog.clear()
+          return true
+        }
         return open("terminal")
       case "terminal.select":
       case "terminal.list":
         return open("terminal.list")
       case "terminal.close":
-        dialog.clear()
+        if (activeSurface === "terminal") dialog.clear()
         return true
       case "shells":
       case "session.shells":
@@ -1525,9 +1734,11 @@ function InlineBridge(props: {
           const pending = data.session.pending
             .list(id)
             .some((item) => item.type === "user" && item.id === message.id)
+          restoredForRedo = true
           if (pending) {
             await client.api.session.inbox.cancel({ sessionID: id, inboxID: message.id })
             insertPrompt(restored)
+            setup.onReplay?.()
             return true
           }
           await client.api.session.interrupt({ sessionID: id })
@@ -1536,6 +1747,7 @@ function InlineBridge(props: {
           )
           await client.api.session.revert.stage({ sessionID: id, messageID: message.id })
           insertPrompt(restored)
+          setup.onReplay?.()
           toast.show({ message: "Reverted to previous message", variant: "info" })
         } catch (error) {
           notifyError(error, "Failed to undo")
@@ -1548,8 +1760,14 @@ function InlineBridge(props: {
         if (!id) return true
         try {
           await client.api.session.revert.clear({ sessionID: id })
+          if (restoredForRedo) {
+            restoredForRedo = false
+            if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
+            else setup.onPromptClear?.()
+          }
           await data.session.sync(id).catch(() => undefined)
           await data.session.message.sync(id).catch(() => undefined)
+          setup.onReplay?.()
         } catch (error) {
           notifyError(error, "Failed to redo")
         }
@@ -1584,6 +1802,7 @@ function InlineBridge(props: {
           await (client.api.session as unknown as { background: (input: { sessionID: string }) => Promise<unknown> }).background(
             { sessionID: id },
           )
+          toast.show({ message: "Backgrounded blocking tools", variant: "success" })
         } catch (error) {
           notifyError(error, "Failed to background blocking tools")
         }
@@ -1622,7 +1841,7 @@ function InlineBridge(props: {
       }
       case "session.toggle.thinking": {
         const current = configState.data.mini?.thinking ?? "show"
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
           draft.mini.thinking = current === "show" ? "hide" : "show"
         })
@@ -1630,7 +1849,7 @@ function InlineBridge(props: {
       }
       case "session.toggle.exploration_grouping": {
         const next = (configState.data.mini?.grouping ?? "auto") === "none" ? "auto" : "none"
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
           draft.mini.grouping = next
         })
@@ -1639,38 +1858,40 @@ function InlineBridge(props: {
       case "session.verbosity.cycle": {
         const current = resolveMiniSettings(configState.data)
         const change = verbosityChange(current, 1)
-        await configState.update((draft) => {
-          if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
-          if (change) Object.assign(draft.mini, { [change.key]: change.value })
-        })
+        if (change && change.key === "verbosity") {
+          await updateConfig((draft) => {
+            if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
+            Object.assign(draft.mini, verbosityPreset(change.value))
+          })
+        }
         return true
       }
       case "app.toggle.animations": {
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           draft.animations = !draft.animations
         })
         return true
       }
       case "terminal.title.toggle": {
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           draft.terminal = { ...draft.terminal, title: draft.terminal?.title === false ? true : false }
         })
         return true
       }
       case "app.toggle.diffwrap": {
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           draft.diffs = { ...draft.diffs, wrap: draft.diffs?.wrap === "word" ? "none" : "word" }
         })
         return true
       }
       case "app.toggle.paste_summary": {
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           draft.prompt = { ...draft.prompt, paste: draft.prompt?.paste === "full" ? "compact" : "full" }
         })
         return true
       }
       case "app.toggle.file_context": {
-        await configState.update((draft) => {
+        await updateConfig((draft) => {
           draft.prompt = { ...draft.prompt, editor: !(draft.prompt?.editor ?? true) }
         })
         return true
@@ -1702,7 +1923,6 @@ function InlineBridge(props: {
     "session.queued_prompts",
     "session.child.first",
     "prompt.editor",
-    "app.exit",
   ])
   Keymap.createLayer(() => ({
     mode: "global",
@@ -1712,14 +1932,20 @@ function InlineBridge(props: {
         id: item.id,
         title: item.description,
         group: "Inline",
-        palette: true as const,
+        ...(item.palette === false ? {} : { palette: true as const }),
         enabled: () => item.id !== "session.find" || configState.data.experimental?.["session-find"] === true,
         run: () => {
+          if (item.id === "app.exit") {
+            const prompt = props.getPrompt?.()
+            if (prompt && (prompt.text.length > 0 || prompt.parts.length > 0)) return
+          }
           if (item.promptAction === "editor") {
             keymap.dispatch("prompt.editor")
             return
           }
-          void command(item.name, "")
+          void Promise.resolve(command(item.id, "")).then((handled) => {
+            if (!handled) toast.show({ title: "Command unavailable", message: `/${item.name}`, variant: "warning" })
+          })
         },
       })),
       {

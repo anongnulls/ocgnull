@@ -263,6 +263,8 @@ const themeContext = createSimpleContext({
     }
 
     function pin(mode: "dark" | "light" = store.mode, persist = true) {
+      const previous = store.lock
+      const previousMode = store.mode
       setStore("lock", mode)
       apply(mode)
       if (!persist) return
@@ -270,10 +272,15 @@ const themeContext = createSimpleContext({
         .update((draft) => {
           draft.theme = { ...draft.theme, mode }
         })
-        .catch(() => {})
+        .catch(() => {
+          setStore("lock", previous)
+          if (previousMode !== store.mode) apply(previousMode)
+        })
     }
 
     function free(persist = true) {
+      const previous = store.lock
+      const previousMode = store.mode
       setStore("lock", undefined)
       apply(appearance.current() ?? renderer.themeMode ?? props.mode)
       if (!persist) return
@@ -281,7 +288,10 @@ const themeContext = createSimpleContext({
         .update((draft) => {
           draft.theme = { ...draft.theme, mode: "system" }
         })
-        .catch(() => {})
+        .catch(() => {
+          setStore("lock", previous)
+          if (previousMode !== store.mode) apply(previousMode)
+        })
     }
 
     const handleMode = (mode: "dark" | "light") => {
@@ -396,13 +406,17 @@ const themeContext = createSimpleContext({
       set(requested: string) {
         if (!has(requested)) return false
         const theme = alias(requested)
+        const previous = store.active
         setStore("active", theme)
         if (theme === "system") refreshPalette()
         void configState
           .update((draft) => {
             draft.theme = { ...draft.theme, name: theme }
           })
-          .catch(() => {})
+          .catch(() => {
+            setStore("active", previous)
+            if (previous === "system") refreshPalette()
+          })
         return true
       },
       afterPaint,

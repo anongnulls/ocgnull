@@ -40,6 +40,7 @@ import type {
   RunInput,
   RunPrompt,
   RunReference,
+  RunSkill,
   RunTuiConfig,
 } from "./types"
 import type { Config } from "../config"
@@ -67,6 +68,7 @@ export type LifecycleInput = {
   findFiles: (query: string) => Promise<string[]>
   agents: RunAgent[]
   references: RunReference[]
+  skills: RunSkill[]
   sessionID: string
   sessionTitle?: string
   getSessionID?: () => string | undefined
@@ -84,6 +86,8 @@ export type LifecycleInput = {
   onInlineConfigChange?: (config: Config.Resolved) => void
   onInlineSessionTitle?: (title?: string) => void
   onInlineSessionLocation?: (location: import("@opencode/client/promise").LocationRef) => void
+  onInlineConfigUpdater?: (fn: (update: (draft: any) => void) => Promise<Config.Info>) => void
+  onInlineReplay?: () => void
   onPromptInsert?: (prompt: InlinePromptInput) => void
   onPromptClear?: () => void
   onMiniSettingChange?: (change: MiniSettingChange) => Promise<MiniSettings>
@@ -105,6 +109,7 @@ export type Lifecycle = {
   onResize(fn: () => void): () => void
   refreshTheme(): void
   setTitle(title?: string): void
+  setTerminalTitleEnabled?(enabled: boolean): void
   setProgramStatus?(sessions: PendingSession[]): void
   clearProgramStatus?(): void
   resetForReplay(): Promise<void>
@@ -206,10 +211,33 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       setProgramStatus: (status) => !renderer.isDestroyed && renderer.setProgramStatus(status),
     },
   })
+  let titleEnabled = input.resolvedConfig?.terminal?.title ?? true
+  let currentTitle: string | undefined = input.sessionTitle
+  let titleOwned = false
+  const renderTitle = () => {
+    if (!titleEnabled) {
+      if (titleOwned) {
+        setTerminalTitle(renderer, "")
+        titleOwned = false
+      }
+      return
+    }
+    titleOwned = true
+    if (!currentTitle || isFallbackTitle(currentTitle)) {
+      setTerminalTitle(renderer, path.win32.basename(input.getDirectory()) || "Session")
+      return
+    }
+    const chars = Array.from(currentTitle)
+    setTerminalTitle(renderer, chars.length > 40 ? chars.slice(0, 37).join("") + "…" : currentTitle)
+  }
   const setTitle = (title?: string) => {
-    if (input.host.platform !== "linux") return
-    if (!title || isFallbackTitle(title)) return setTerminalTitle(renderer, path.basename(input.getDirectory()) || "Session")
-    setTerminalTitle(renderer, title.length > 40 ? title.slice(0, 37) + "…" : title)
+    currentTitle = title
+    renderTitle()
+  }
+  const setTerminalTitleEnabled = (enabled: boolean) => {
+    if (titleEnabled === enabled) return
+    titleEnabled = enabled
+    renderTitle()
   }
   setTitle(input.sessionTitle)
   const theme = await resolveRunTheme(renderer, tuiConfig.theme, mono, currentMode)
@@ -251,9 +279,14 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
           auto: input.host.auto,
           onNavigate: (route: InlineRoute) => input.onInlineNavigate?.(route),
           onSelection: (selection: InlineSelection) => input.onInlineSelection?.(selection),
+          onExitRequest: () => footer?.requestExit() ?? false,
+          onPromptSubmit: () => footer?.submitPrompt?.(),
+          onReplay: () => input.onInlineReplay?.(),
           onConfigChange: (next: Config.Resolved) => input.onInlineConfigChange?.(next),
           onSessionTitle: (title?: string) => input.onInlineSessionTitle?.(title),
           onSessionLocation: (location) => input.onInlineSessionLocation?.(location),
+          registerConfigUpdater: (fn: (update: (draft: any) => void) => Promise<Config.Info>) =>
+            input.onInlineConfigUpdater?.(fn),
           onPromptInsert: (prompt: InlinePromptInput) =>
             input.onPromptInsert?.(prompt),
           onPromptClear: () => input.onPromptClear?.(),
@@ -267,6 +300,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     findFiles: input.findFiles,
     agents: input.agents,
     references: input.references,
+    skills: input.skills,
     agent: input.agent,
     modelLabel: input.model ? formatModelLabel(input.model, input.variant) : "Default model",
     model: input.model,
@@ -398,7 +432,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       await footer.idle().catch(() => {})
       footer.destroy()
       programStatus.clear()
-      if (input.host.platform === "linux") setTerminalTitle(renderer, "")
+      if (titleOwned) setTerminalTitle(renderer, "")
       await shutdown(renderer)
       if (!wroteExit) {
         input.host.stdout.write("\n")
@@ -413,6 +447,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       footer.refreshTheme()
     },
     setTitle,
+    setTerminalTitleEnabled,
     setProgramStatus(sessions) {
       programStatus.update(sessions)
     },
@@ -445,7 +480,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       }
 
       footer.resetForReplay(true)
-      renderer.resetSplitFooterForReplay({ clearSavedLines: true })
+      renderer.resetSplitFooterForReplay({ clearSavedLines: false })
       if (footer.currentMiniSettings().splash === "show") renderer.writeToScrollback(
         entrySplash({
           version: input.host.version,

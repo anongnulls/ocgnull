@@ -531,7 +531,9 @@ export function RunCommandMenuBody(props: {
       "quit",
       "q",
     ])
-    const catalog: CommandEntry[] = INLINE_COMMANDS.filter((item) => !represented.has(item.name)).map(
+    const catalog: CommandEntry[] = INLINE_COMMANDS.filter(
+      (item) => item.palette !== false && !represented.has(item.name),
+    ).map(
       (item) => ({
         action: "slash" as const,
         category: "System",

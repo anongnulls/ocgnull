@@ -40,6 +40,7 @@ test("mini handler passes resolved CLI keybinds to the runtime", async () => {
   try {
     await Effect.runPromise(
       handler({
+        directory: Option.none(),
         auto: false,
         yolo: false,
         dangerouslySkipPermissions: false,

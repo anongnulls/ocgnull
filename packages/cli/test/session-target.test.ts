@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import path from "node:path"
 import { OpenCode, type LocationGetOutput, type ModelRef, type SessionInfo } from "@opencode/client/promise"
-import { createWorktreeLocation, resolveSessionTarget, SessionTargetMutationError } from "../src/session-target"
+import { createWorktreeLocation, resolveMiniSessionTarget, resolveSessionTarget, SessionTargetMutationError } from "../src/session-target"
 
 function location(directory: string): LocationGetOutput {
   return { directory, project: { id: "project", directory, canonical: directory } }
@@ -181,5 +181,42 @@ describe("session target resolver", () => {
 
     const result = await createWorktreeLocation({ client, location: { directory: path.join(project, "scratch") } })
     expect(result).toEqual({ root: worktree, directory: worktree })
+  })
+
+
+  test("resolves fresh Mini targets without creating a server session", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+    const create = spyOn(client.session, "create")
+    const target = await resolveMiniSessionTarget({ client, prepare })
+    expect(create).not.toHaveBeenCalled()
+    expect(target).toMatchObject({ fresh: true, resume: false, location: { directory: "/project" } })
+    expect(target.session).toBeUndefined()
+  })
+
+  test("reserves a missing explicit Mini session ID without creating it", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    spyOn(client.session, "get").mockRejectedValue({ _tag: "SessionNotFoundError" })
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+    const create = spyOn(client.session, "create")
+    const target = await resolveMiniSessionTarget({ client, session: "ses_chosen", prepare })
+    expect(create).not.toHaveBeenCalled()
+    expect(target).toMatchObject({ fresh: true, reservedID: "ses_chosen", resume: false })
+  })
+
+  test("resumes an existing Mini target and attaches its environment", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const selected = session("ses_resume", "/project")
+    spyOn(client.session, "get").mockResolvedValue(selected)
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+    const environment = spyOn(client.session, "environment").mockResolvedValue()
+    const target = await resolveMiniSessionTarget({
+      client,
+      session: selected.id,
+      environment: { PATH: "/bin" },
+      prepare,
+    })
+    expect(target).toMatchObject({ fresh: false, resume: true, session: { id: "ses_resume" } })
+    expect(environment).toHaveBeenCalledWith({ sessionID: "ses_resume", variables: { PATH: "/bin" } })
   })
 })

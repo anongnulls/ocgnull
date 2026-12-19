@@ -18,6 +18,7 @@ import { useRenderer } from "@opentui/solid"
 import {
   createComputed,
   createContext,
+  createEffect,
   createMemo,
   createSignal,
   onCleanup,
@@ -94,20 +95,21 @@ function Provider(props: ParentProps<{ config?: KeymapConfig }>) {
     registerEditBufferCommands(keymap, renderer),
     registerTextareaMappingSuspension(keymap, renderer),
   ]
-  const leader = config.keybinds.get("leader")?.[0]?.key
-  if (leader) {
-    dispose.push(
-      registerTimedLeader(keymap, {
-        trigger: leader,
-        name: "leader",
-        timeoutMs: config.leader?.timeout ?? ("leader_timeout" in config ? config.leader_timeout : undefined) ?? 2000,
-      }),
-      // A leader sequence with no reachable command must not type its last key into the focused input.
-      keymap.intercept("key:after", (context) => {
-        if (context.reason === "sequence-miss" && context.sequence[0]?.tokenName === "leader") context.consume()
-      }),
-    )
-  }
+  createEffect(() => {
+    const leader = config.keybinds.get("leader")?.[0]?.key
+    if (!leader) return
+    const timeoutMs =
+      config.leader?.timeout ?? ("leader_timeout" in config ? config.leader_timeout : undefined) ?? 2000
+    const removeLeader = registerTimedLeader(keymap, { trigger: leader, name: "leader", timeoutMs })
+    // A leader sequence with no reachable command must not type its last key into the focused input.
+    const removeIntercept = keymap.intercept("key:after", (context) => {
+      if (context.reason === "sequence-miss" && context.sequence[0]?.tokenName === "leader") context.consume()
+    })
+    onCleanup(() => {
+      removeLeader()
+      removeIntercept()
+    })
+  })
   onCleanup(() => {
     dispose.reverse().forEach((item) => item())
     mode.dispose()

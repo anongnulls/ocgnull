@@ -110,6 +110,12 @@ export type RunAgent = {
 
 export type RunReference = ReferenceListOutput["data"][number]
 
+export type RunSkill = {
+  id: string
+  name: string
+  description?: string
+}
+
 export type RunInput = {
   sdk: OpenCodeClient
   location: LocationGetOutput
@@ -206,7 +212,7 @@ export type MiniHost = {
 
 export type InlineRoute =
   | { type: "session"; sessionID: string; prompt?: RunPrompt }
-  | { type: "home"; location?: LocationRef }
+  | { type: "home"; location?: LocationRef; prompt?: RunPrompt }
 
 export type InlineSelection = {
   agent?: string
@@ -276,7 +282,11 @@ export type InlineSetup = {
   auto?: boolean
   onNavigate: (route: InlineRoute) => void | Promise<void>
   onSelection: (selection: InlineSelection) => void
+  onExitRequest?: () => boolean
+  onPromptSubmit?: () => void
+  onReplay?: () => void
   onConfigChange?: (config: Config.Resolved) => void
+  registerConfigUpdater?: (fn: (update: (draft: any) => void) => Promise<Config.Info>) => void
   onSessionTitle?: (title?: string) => void
   onSessionLocation?: (location: LocationRef) => void
   onPromptInsert?: (prompt: InlinePromptInput) => void
@@ -468,6 +478,7 @@ export type FooterEvent =
       type: "catalog"
       agents: RunAgent[]
       references: RunReference[]
+      skills?: RunSkill[]
       commands?: RunCommand[]
     }
   | {
@@ -611,4 +622,5 @@ export type FooterApi = {
   appendPrompt?(prompt: InlinePromptInput): void
   getPrompt?(): RunPrompt | undefined
   replacePrompt?(prompt: RunPrompt): void
+  submitPrompt?(): void
 }

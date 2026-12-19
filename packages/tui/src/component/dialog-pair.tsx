@@ -7,6 +7,10 @@ import { useTheme } from "../context/theme"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
 import { Link } from "../ui/link"
 import { errorMessage } from "../util/error"
+import { useClipboard } from "../context/clipboard"
+import { useToast } from "../ui/toast"
+import { Keymap } from "../context/keymap"
+import { openUrl } from "@opencode/util/open"
 
 export function DialogPair() {
   const client = useClient()
@@ -14,11 +18,13 @@ export function DialogPair() {
   const dimensions = useTerminalDimensions()
   const theme = useTheme().surface("dialog")
   const [loadError, setLoadError] = createSignal<unknown>()
+  const clipboard = useClipboard()
+  const toast = useToast()
 
   dialog.setSize("large")
   dialog.setCentered(true)
 
-  const [info] = createResource(() =>
+  const [info, { refetch }] = createResource(() =>
     Promise.all([client.api.server.info(), client.api.server.pair()])
       .then(([server, pairing]) => {
         const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
@@ -36,6 +42,29 @@ export function DialogPair() {
         return undefined
       }),
   )
+  const primaryLink = () => info()?.localhost ?? info()?.links[0]
+  const copy = () => {
+    const url = primaryLink()
+    if (!url) return
+    void clipboard
+      .write(url)
+      .then(() => toast.show({ message: "Pairing link copied", variant: "success" }))
+      .catch((error: unknown) => toast.show({ message: errorMessage(error), variant: "error" }))
+  }
+  const open = () => {
+    const url = primaryLink()
+    if (!url) return
+    void openUrl(url).catch((error: unknown) => toast.show({ message: errorMessage(error), variant: "error" }))
+  }
+  Keymap.createLayer(() => ({
+    mode: "modal",
+    priority: 2,
+    commands: [
+      { bind: "c", title: "Copy pairing link", group: "Pair", run: copy },
+      { bind: "o", title: "Open pairing link", group: "Pair", run: open },
+      { bind: "r", title: "Reload pairing link", group: "Pair", run: () => void refetch() },
+    ],
+  }))
   const horizontal = createMemo(() => dimensions().width >= 96)
   const content = () => {
     const value = info()
@@ -87,7 +116,7 @@ export function DialogPair() {
   }
 
   return (
-    <DialogLayout header={<DialogHeader title="Pair" />}>
+    <DialogLayout header={<DialogHeader title="Pair" />} legacyFooter={<text fg={theme.text.muted}>o open · c copy · r reload · esc close</text>}>
       <Show
         when={loadError()}
         fallback={

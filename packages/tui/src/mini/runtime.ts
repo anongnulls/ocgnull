@@ -13,7 +13,7 @@ import type { LocationRef } from "@opencode/client/promise"
 import type { Config } from "../config"
 import { newSessionLocation } from "../config/new-session-location"
 import { errorMessage } from "../util/error"
-import { loadRunAgents, loadRunCommands, loadRunReferences } from "./catalog.shared"
+import { loadRunAgents, loadRunCommands, loadRunReferences, loadRunSkills } from "./catalog.shared"
 import {
   resolveMiniSettings,
   resolveModelInfo,
@@ -114,6 +114,7 @@ type ResolvedSession = {
   variant: string | undefined
   agent?: string | undefined
   resume?: boolean
+  fresh?: boolean
 }
 
 type RuntimeState = {
@@ -134,6 +135,8 @@ type RuntimeState = {
   demo?: RunDemo
   selectSubagent?: (sessionID: string | undefined) => void
   session?: Promise<void>
+  creating?: Promise<void>
+  fresh?: boolean
   stream?: Promise<StreamState>
 }
 
@@ -221,6 +224,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     insert?: (prompt: import("./types").InlinePromptInput) => void
     clear?: () => void
     location?: (location: import("@opencode/client/promise").LocationRef) => void
+    updateConfig?: (update: (draft: any) => void) => Promise<Config.Info>
   } = {}
   const ctx = await input.boot()
   const runtimeController = new AbortController()
@@ -264,6 +268,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         .catch(() => []),
     agents: [],
     references: [],
+    skills: [],
     sessionID: state.sessionID,
     sessionTitle: state.sessionTitle,
     getSessionID: () => state.sessionID,
@@ -281,11 +286,16 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     onInlineConfigChange: (next) => inlineHooks.config?.(next),
     onInlineSessionTitle: (title) => inlineHooks.title?.(title),
     onInlineSessionLocation: (location) => inlineHooks.location?.(location),
+    onInlineConfigUpdater: (fn) => {
+      inlineHooks.updateConfig = fn
+    },
+    onInlineReplay: () => requestReplay(),
     onPromptInsert: (prompt) => inlineHooks.insert?.(prompt),
     onPromptClear: () => inlineHooks.clear?.(),
     onMiniSettingChange: config
       ? async (change) => {
-          const info = await config.update((draft) => {
+          const applyUpdate = inlineHooks.updateConfig ?? ((update: (draft: any) => void) => config.update(update))
+          const info = await applyUpdate((draft) => {
             if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
             if (change.key === "verbosity") {
               Object.assign(draft.mini, verbosityPreset(change.value))
@@ -569,6 +579,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         state.activeVariant = next.variant
         footer.event({ type: "agent", agent: state.agent })
         if (!next.resume) {
+          state.fresh = !next.sessionID
           syncInline()
           return
         }
@@ -599,6 +610,64 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (state.session === task) state.session = undefined
     })
     return task
+  }
+
+  const materializeFreshSession = async () => {
+    if (state.sessionID) return
+    if (!input.createSession) throw new Error("New sessions are unavailable")
+    if (state.creating) return state.creating
+    const task = (async () => {
+      if (!state.fresh) await ensureSession()
+      if (footer.isClosed || runtimeController.signal.aborted || state.sessionID) return
+      const created = await input.createSession!(state.sdk, {
+        location: state.location,
+        agent: state.agent,
+        model: state.model ?? state.defaultModel,
+        variant: state.activeVariant,
+      }, runtimeController.signal)
+      if (footer.isClosed || runtimeController.signal.aborted) return
+      if (!created.sessionID) throw new Error("Failed to create session")
+      state.fresh = false
+      state.sessionID = created.sessionID
+      state.sessionTitle = created.sessionTitle
+      shell.setTitle(state.sessionTitle)
+      state.agent = created.agent ?? state.agent
+      state.location = created.location ?? state.location
+      state.model = created.model ?? state.model
+      state.variants = variantsFor(state.providers, state.model)
+      state.activeVariant = created.variant ?? state.activeVariant
+      state.history = []
+      state.localRows = []
+      log?.write("session.new", { sessionID: state.sessionID })
+      footer.event({ type: "agent", agent: state.agent })
+      if (state.model)
+        footer.event({
+          type: "model",
+          model: formatModelLabel(state.model, state.activeVariant, state.providers),
+          selection: state.model,
+        })
+      footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
+      footer.event({ type: "history", history: [] })
+      footer.event({ type: "first", first: true })
+      footer.event({
+        type: "stream.subagent",
+        state: { tabs: [], details: {}, permissions: [], forms: [] },
+      })
+      footer.event({ type: "stream.view", view: { type: "prompt" } })
+      footer.event({ type: "queued.prompts", prompts: [] })
+      footer.event({
+        type: "stream.patch",
+        patch: { phase: "idle", usage: undefined, first: true, status: "", notice: "" },
+      })
+      syncInline()
+    })()
+    state.creating = task
+    void task.catch(() => {})
+    try {
+      await task
+    } finally {
+      if (state.creating === task) state.creating = undefined
+    }
   }
 
   const currentModelLoad = (generation: number, sdk: RunInput["sdk"]) =>
@@ -677,6 +746,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     catalog: {
       agents: Awaited<ReturnType<typeof loadRunAgents>>
       references: Awaited<ReturnType<typeof loadRunReferences>>
+      skills: Awaited<ReturnType<typeof loadRunSkills>>
       commands: Awaited<ReturnType<typeof loadRunCommands>>
     },
     attempt: ClientAttempt,
@@ -686,17 +756,19 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       type: "catalog",
       agents: catalog.agents,
       references: catalog.references,
+      skills: catalog.skills,
       commands: catalog.commands,
     })
   }
 
   const fetchCatalog = async (attempt: ClientAttempt) => {
-    const [agents, references, commands] = await Promise.all([
+    const [agents, references, skills, commands] = await Promise.all([
       loadRunAgents(attempt.sdk, state.location, attempt.signal),
       loadRunReferences(attempt.sdk, state.location, attempt.signal),
+      loadRunSkills(attempt.sdk, state.location, attempt.signal),
       loadRunCommands(attempt.sdk, state.location, attempt.signal),
     ])
-    return { agents, references, commands }
+    return { agents, references, skills, commands }
   }
 
   const loadCatalog = async (attempt: ClientAttempt) => {
@@ -704,8 +776,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       Promise.all([
         loadRunAgents(attempt.sdk, state.location, attempt.signal).catch(() => []),
         loadRunReferences(attempt.sdk, state.location, attempt.signal).catch(() => []),
+        loadRunSkills(attempt.sdk, state.location, attempt.signal).catch(() => []),
         loadRunCommands(attempt.sdk, state.location, attempt.signal).catch(() => []),
-      ]).then(([agents, references, commands]) => ({ agents, references, commands })),
+      ]).then(([agents, references, skills, commands]) => ({ agents, references, skills, commands })),
       attempt.signal,
     )
     if (catalog) applyCatalog(catalog, attempt)
@@ -887,6 +960,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (footer.isClosed) {
         throw new Error("runtime closed")
       }
+      if (!state.sessionID) await materializeFreshSession()
+      if (footer.isClosed) {
+        throw new Error("runtime closed")
+      }
+      if (!state.sessionID) throw new Error("Session creation was cancelled")
 
       const mod = await loadStreamTransport()
       if (footer.isClosed) {
@@ -917,6 +995,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         onCatalogRefresh: requestCatalogRefresh,
         contextLimit: (model) =>
           state.providers.find((provider) => provider.id === model.providerID)?.models[model.modelID]?.limit?.context,
+        autoAccept: () => Boolean(input.host.auto || configState.full?.session?.permissions === "autoaccept"),
+        onAutoAcceptError: (error) =>
+          footer.inline?.notify({
+            title: "Permission auto-reply failed",
+            message: errorMessage(error),
+            variant: "error",
+          }),
       })
       if (footer.isClosed) {
         await handle.close()
@@ -948,7 +1033,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
 
       shell.refreshTheme()
-      if (!input.replay || !state.stream) {
+      if (!replayEnabled() || !state.stream) {
         return
       }
 
@@ -986,8 +1071,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   }
 
   function replayLimit() {
+    if (input.replayLimit !== undefined) return input.replayLimit
     if (configState.full?.mini?.scrollback === "full") return Number.POSITIVE_INFINITY
-    return input.replayLimit ?? configState.full?.mini?.replay_limit
+    return configState.full?.mini?.replay_limit
   }
 
   function configTranscriptKey(config: Config.Resolved | undefined) {
@@ -1048,6 +1134,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     const previous = configState.full
     configState.full = next
     configState.current = resolveMiniSettings(next)
+    shell.setTerminalTitleEnabled?.(next.terminal?.title ?? true)
     await Promise.resolve(footer.setConfig?.(next)).catch(() => {})
     if (!previous || footer.isClosed || !state.sessionID) return
     if (!replayEnabled()) return
@@ -1069,42 +1156,24 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     saveCurrentDraft()
     await state.switching?.catch(() => {})
     const switching = (async () => {
-      const created = await input.createSession!(
-        state.sdk,
-        {
-          location:
-            location ??
-            newSessionLocation(
-              configState.full?.session.new_location ?? (await tuiConfigTask).session.new_location,
-              input.directory,
-              state.location,
-            ),
-          agent: state.agent,
-          model: state.model,
-          variant: state.activeVariant,
-        },
-        runtimeController.signal,
-      )
-      if (!created.sessionID) throw new Error("Failed to create session")
+      const mode = configState.full?.session.new_location ?? (await tuiConfigTask).session.new_location
+      const target = location ?? newSessionLocation(mode, input.directory, state.location)
       await footer.idle().catch(() => {})
       await state.stream?.then((item) => item.handle.close()).catch(() => {})
       state.stream = undefined
-      state.session = undefined
+      state.session = Promise.resolve()
+      state.fresh = true
       state.selectSubagent = undefined
       state.shown = false
-      state.sessionID = created.sessionID
-      state.sessionTitle = created.sessionTitle
-      shell.setTitle(state.sessionTitle)
-      state.agent = created.agent ?? state.agent
-      state.location = created.location
-      state.model = created.model
-      state.activeVariant = created.variant
-      footer.event({ type: "agent", agent: state.agent })
+      state.sessionID = ""
+      state.sessionTitle = undefined
+      shell.setTitle(undefined)
+      state.location = target
       state.history = []
       state.localRows = []
       includeFiles = true
       state.demo = input.demo ? await createDemo() : undefined
-      log?.write("session.new", { sessionID: state.sessionID })
+      log?.write("session.new.pending", { directory: target.directory })
       footer.event({
         type: "stream.subagent",
         state: { tabs: [], details: {}, permissions: [], forms: [] },
@@ -1115,20 +1184,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         type: "stream.patch",
         patch: { phase: "idle", usage: undefined, first: true, status: "", notice: "" },
       })
-      if (state.model)
-        footer.event({
-          type: "model",
-          model: formatModelLabel(state.model, state.activeVariant, state.providers),
-          selection: state.model,
-        })
       syncInline()
-      footer.append({
-        kind: "system",
-        text: `new session ${state.sessionID}`,
-        phase: "final",
-        source: "system",
-      })
       footer.replacePrompt?.({ text: "", parts: [] })
+      await shell.resetForReplay()
       await state.demo?.start()
     })()
     state.switching = switching
@@ -1153,7 +1211,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     }
   }
 
-  const switchSession = async (sessionID: string) => {
+  const switchSession = async (sessionID: string, prompt?: RunPrompt) => {
     if (!sessionID || sessionID === state.sessionID) return
     await state.switching?.catch(() => {})
     const switching = (async () => {
@@ -1172,6 +1230,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       await state.stream?.then((item) => item.handle.close()).catch(() => {})
       state.stream = undefined
       state.session = undefined
+      state.fresh = false
       state.selectSubagent = undefined
       state.sessionID = info.id
       state.sessionTitle = info.title
@@ -1214,7 +1273,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         })
       footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
       syncInline()
-      footer.replacePrompt?.(sessionDrafts.get(state.sessionID) ?? { text: "", parts: [] })
+      footer.replacePrompt?.(prompt ?? sessionDrafts.get(state.sessionID) ?? { text: "", parts: [] })
       await shell.resetForReplay()
       await ensureStream()
       void requestCatalogRefresh()
@@ -1234,7 +1293,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
   inlineHooks.navigate = async (route) => {
     if (route.type === "session") {
-      await switchSession(route.sessionID)
+      await switchSession(route.sessionID, route.prompt)
       return
     }
     await startFreshSession(route.location)
@@ -1244,8 +1303,6 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     await firstPaint
     if (footer.isClosed) return
     await ensureSession()
-    if (footer.isClosed) return
-    await modelTask
     if (footer.isClosed) return
     if (state.demo) {
       await state.demo.start()
@@ -1273,6 +1330,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       },
       admit: async (prompt, delivery, signal) => {
         await state.switching?.catch(() => {})
+        await modelTask
         const next = await ensureStream()
         await next.handle.admitPromptTurn(
           {
@@ -1304,6 +1362,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         await state.switching?.catch(() => {})
 
         try {
+          await modelTask
           const next = await ensureStream()
           await next.handle.runPromptTurn(
             {
@@ -1338,12 +1397,12 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (footer.isClosed) return
       await ensureStream()
     } else {
+      void modelTask.catch(() => {})
       void firstPaint
-        .then(() => {
-          if (footer.isClosed) {
-            return
-          }
-
+        .then(async () => {
+          if (footer.isClosed) return
+          await ensureSession()
+          if (footer.isClosed || !state.sessionID) return
           return ensureStream()
         })
         .catch(() => {})

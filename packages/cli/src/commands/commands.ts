@@ -71,7 +71,7 @@ const LoginParams = {
 }
 
 const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "ocgnull", {
-  description: "ocgnull command line interface",
+  description: "ocgnull command line interface (inline TUI by default; use --fullscreen for the fullscreen TUI)",
   params: {
     ...ServerParams,
     ...PermissionParams,
@@ -108,7 +108,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
     ),
     model: Flag.String("model").pipe(
       Flag.withAlias("m"),
-      Flag.withDescription("Model to use in the format provider/model"),
+      Flag.withDescription("Model to use in the format provider/model[#variant]"),
       Flag.optional,
     ),
     agent: Flag.String("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),
@@ -405,10 +405,14 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       },
     }),
     Spec.make("mini", {
-      description: "Start the minimal interactive interface",
+      description: "Start the inline TUI (alias for the default mode; use `ocgnull --fullscreen` for fullscreen)",
       globalFlags: ServerFlags,
       params: {
         ...PermissionParams,
+        directory: Argument.String("directory").pipe(
+          Argument.withDescription("Directory to start ocgnull in"),
+          Argument.optional,
+        ),
         continue: Flag.Boolean("continue").pipe(
           Flag.withAlias("c"),
           Flag.withDescription("Continue the last session"),
@@ -433,7 +437,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         ),
         model: Flag.String("model").pipe(
           Flag.withAlias("m"),
-          Flag.withDescription("Model to use in the format provider/model"),
+          Flag.withDescription("Model to use in the format provider/model[#variant]"),
           Flag.optional,
         ),
         agent: Flag.String("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),

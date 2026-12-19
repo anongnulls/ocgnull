@@ -3,8 +3,11 @@ import type { FormField, FormInfo } from "@opencode/client/promise"
 import {
   createFormBodyState,
   formAcknowledge,
+  formActiveFields,
   formAnswer,
   formCommitInput,
+  formCurrent,
+  formInput,
   formPick,
   formReply,
   formSetExternalReady,
@@ -82,5 +85,45 @@ describe("Mini form state", () => {
     state = { ...state, answers: { ...state.answers, value: "a" } }
     expect(formValidate(form, state)).toBeUndefined()
     expect(formAnswer(form, state)).toEqual({ toggle: true, value: "a" })
+  })
+
+  test("omits inactive conditional fields and does not reuse stale answers", () => {
+    const form = request([
+      { key: "toggle", type: "boolean", default: true },
+      { key: "first", type: "string", default: "x", when: [{ key: "toggle", op: "eq", value: true }] },
+      { key: "second", type: "string", default: "y", required: true, when: [{ key: "first", op: "eq", value: "x" }] },
+    ])
+    let state = createFormBodyState(form)
+    expect(formAnswer(form, state)).toEqual({ toggle: true, first: "x", second: "y" })
+    state = { ...state, answers: { ...state.answers, toggle: false } }
+    expect(formActiveFields(form, state.answers).map((field) => field.key)).toEqual(["toggle"])
+    expect(formValidate(form, state)).toBeUndefined()
+    expect(formAnswer(form, state)).toEqual({ toggle: false })
+  })
+
+  test("keeps hidden field defaults out of interactive fields and includes them in answers", () => {
+    const form = request([
+      { key: "secret", type: "string", hidden: true, default: "token" },
+      { key: "visible", type: "string", required: true },
+    ])
+    let state = createFormBodyState(form)
+    expect(formActiveFields(form, state.answers).map((field) => field.key)).toEqual(["visible"])
+    state = formCommitInput(state, form, "answer")
+    expect(formValidate(form, state)).toBeUndefined()
+    expect(formAnswer(form, state)).toEqual({ secret: "token", visible: "answer" })
+  })
+
+  test("multiselect custom editing starts empty and does not commit option labels", () => {
+    const form = request([
+      { key: "tags", type: "multiselect", options: [{ value: "a", label: "Alpha" }], custom: true, default: ["a"] },
+    ])
+    let state = createFormBodyState(form)
+    state = formSetSelected(state, 1)
+    state = formPick(state, form)
+    expect(state.editing).toBe(true)
+    expect(formInput(state, formCurrent(form, state))).toBe("")
+    const committed = formCommitInput(state, form, "")
+    expect(committed.editing).toBe(false)
+    expect(formAnswer(form, committed)).toEqual({ tags: ["a"] })
   })
 })

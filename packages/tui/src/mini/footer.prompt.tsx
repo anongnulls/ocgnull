@@ -75,6 +75,7 @@ import type {
   RunPrompt,
   RunPromptPart,
   RunReference,
+  RunSkill,
   RunTuiConfig,
 } from "./types"
 import { EmptyBorder } from "../ui/border"
@@ -131,6 +132,7 @@ type PromptInput = {
   findFiles: (query: string) => Promise<string[]>
   agents: Accessor<RunAgent[]>
   references: Accessor<RunReference[]>
+  skills: Accessor<RunSkill[]>
   commands: Accessor<RunCommand[] | undefined>
   state: Accessor<FooterState>
   view: Accessor<string>
@@ -139,6 +141,7 @@ type PromptInput = {
   statusRows: Accessor<number>
   theme: Accessor<RunFooterTheme>
   mono: Accessor<boolean>
+  inline?: boolean
   imagePreview?: boolean
   clipboard?: Pick<ClipboardService, "read">
   history?: Accessor<RunPrompt[]>
@@ -470,6 +473,19 @@ export function createPromptState(input: PromptInput): PromptState {
       },
     }))
   })
+  const skills = createMemo<Auto[]>(() => {
+    return input.skills().map((item) => ({
+      kind: "mention",
+      display: "@" + item.name,
+      value: item.name,
+      description: item.description,
+      part: {
+        type: "skill",
+        id: item.id,
+        source: { start: 0, end: 0, value: "" },
+      },
+    }))
+  })
   const [fileResults] = createResource(
     query,
     async (value) => {
@@ -524,7 +540,7 @@ export function createPromptState(input: PromptInput): PromptState {
       return { ...item, display: paths.find((value) => stringWidth(value) <= width()) ?? paths.at(-1) ?? item.display }
     }),
   )
-  const mentionOptions = createMemo(() => [...agents(), ...files(), ...references()])
+  const mentionOptions = createMemo(() => [...agents(), ...skills(), ...files(), ...references()])
   const slashOptions = createMemo<SlashOption[]>(() => {
     const builtins: SlashOption[] = [
       {
@@ -621,6 +637,7 @@ export function createPromptState(input: PromptInput): PromptState {
     if (mode() === "mention") {
       return [
         ...fuzzysort.go(next, agents(), { keys: ["value", "display", "description"] }).map((item) => item.obj),
+        ...fuzzysort.go(next, skills(), { keys: ["value", "display", "description"] }).map((item) => item.obj),
         ...files(),
         ...fuzzysort.go(next, references(), { keys: ["value", "display", "description"] }).map((item) => item.obj),
       ]
@@ -1194,6 +1211,15 @@ export function createPromptState(input: PromptInput): PromptState {
       part.source.text.value = text
     }
 
+    if (part.type === "skill") {
+      const existing = parts.some((item) => item.type === "skill" && item.id === part.id)
+      if (existing) {
+        hide()
+        area.focus()
+        return
+      }
+    }
+
     if (part.type === "file") {
       const prev = parts.findIndex((item) => item.type === "file" && item.url === part.url)
       if (prev !== -1) {
@@ -1258,6 +1284,14 @@ export function createPromptState(input: PromptInput): PromptState {
         title: "Clear prompt or exit",
         group: "Prompt",
         run() {
+          const text = area && !area.isDestroyed ? area.plainText : draft.text
+          if (input.prompt() && (text.length > 0 || draft.parts.some((part) => part.type === "file"))) {
+            input.onInputClear()
+            resetDraft()
+            return
+          }
+          // Inline registers app.exit for the configured exit bindings, so ctrl-c on an empty prompt exits once.
+          if (input.inline) return
           if (requestExit()) return
           return false
         },
@@ -1660,8 +1694,9 @@ export function createPromptState(input: PromptInput): PromptState {
         return
       }
       if (value.skill) {
-        const text = `@${value.skill}`
         const current = promptCopy(draft)
+        if (current.parts.some((part) => part.type === "skill" && part.id === value.skill)) return
+        const text = `@${value.skill}`
         const start = area && !area.isDestroyed ? area.cursorOffset : measure(current.text)
         const prefix = current.text.slice(0, start)
         const suffix = current.text.slice(start)

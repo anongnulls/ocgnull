@@ -5,6 +5,7 @@ import errno
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -70,6 +71,13 @@ def run_fixture(command, env, cwd, mock_pid, timeout=30):
             return {"rc": 124, "stdout": "", "stderr": f"fixture timed out after {timeout}s{detail}"}
 
 
+ANSI_RE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def strip_ansi(data):
+    return ANSI_RE.sub(b"", data)
+
+
 def check_terminal(command, startup=10, hold=5, readiness="canvas"):
     master, slave = pty.openpty()
     try:
@@ -100,7 +108,13 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
                 raise RuntimeError("TUI closed its terminal prematurely")
             if not ready:
                 buf += data
-                ready_now = (len(buf) > 0) if readiness == "inline" else b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
+                if readiness == "inline":
+                    if b"\x1b[?1049h" in buf or b"\x1b[?47h" in buf:
+                        raise RuntimeError("Inline TUI entered the alternate screen")
+                    clean = strip_ansi(buf)
+                    ready_now = b"Ask anything" in clean or b"menu" in clean
+                else:
+                    ready_now = b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
                 if ready_now:
                     ready = True
                     deadline = time.monotonic() + hold
@@ -108,7 +122,7 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
             raise RuntimeError(f"TUI exited prematurely with rc={proc.returncode}")
         if not ready:
             if readiness == "inline":
-                raise RuntimeError("Inline TUI did not render output")
+                raise RuntimeError("Inline TUI did not render its prompt")
             raise RuntimeError("TUI did not emit OSC 11 canvas takeover and solid block cursor")
     finally:
         os.close(master)

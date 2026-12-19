@@ -67,6 +67,7 @@ import type {
   RunPrompt,
   RunProvider,
   RunReference,
+  RunSkill,
   RunTuiConfig,
   StreamCommit,
 } from "./types"
@@ -83,6 +84,7 @@ type RunFooterOptions = {
   findFiles: (query: string) => Promise<string[]>
   agents: RunAgent[]
   references: RunReference[]
+  skills?: RunSkill[]
   wrote?: boolean
   startup?: { version: string; detail: string }
   agent: string | undefined
@@ -186,6 +188,8 @@ export class RunFooter implements FooterApi {
   private setAgents: Setter<RunAgent[]>
   private references: Accessor<RunReference[]>
   private setReferences: Setter<RunReference[]>
+  private skills: Accessor<RunSkill[]>
+  private setSkills: Setter<RunSkill[]>
   private commands: Accessor<RunCommand[] | undefined>
   private setCommands: Setter<RunCommand[] | undefined>
   private providers: Accessor<RunProvider[] | undefined>
@@ -289,6 +293,9 @@ export class RunFooter implements FooterApi {
     const [references, setReferences] = createSignal(options.references)
     this.references = references
     this.setReferences = setReferences
+    const [skills, setSkills] = createSignal(options.skills ?? [])
+    this.skills = skills
+    this.setSkills = setSkills
     const [commands, setCommands] = createSignal<RunCommand[] | undefined>()
     this.commands = commands
     this.setCommands = setCommands
@@ -367,7 +374,14 @@ export class RunFooter implements FooterApi {
     void render(
       () =>
         createComponent(Keymap.Provider, {
-          config: options.tuiConfig,
+          config: {
+            get keybinds() {
+              return footer.tuiConfig().keybinds
+            },
+            get leader() {
+              return footer.tuiConfig().leader
+            },
+          },
           get children() {
             const view = createComponent(RunFooterView, {
               directory: options.directory,
@@ -379,6 +393,7 @@ export class RunFooter implements FooterApi {
               findFiles: options.findFiles,
               agents: footer.agents,
               references: footer.references,
+              skills: footer.skills,
               commands: footer.commands,
               providers: footer.providers,
               currentAgent: footer.currentAgent,
@@ -429,6 +444,10 @@ export class RunFooter implements FooterApi {
               setup: options.inline,
               renderer,
               clipboard: options.clipboard,
+              blocking: () => {
+                const view = footer.view()
+                return view.type === "permission" || view.type === "form"
+              },
               targetRoute: footer.inlineTarget,
               targetSelection: footer.inlineSelectionTarget,
               onController: (controller: InlineController | undefined) => {
@@ -503,6 +522,10 @@ export class RunFooter implements FooterApi {
       return
     }
     state.replacePrompt(prompt)
+  }
+
+  public submitPrompt(): void {
+    this.promptState()?.onSubmit()
   }
 
   public async setConfig(config: import("../config").Config.Resolved): Promise<void> {
@@ -609,6 +632,7 @@ export class RunFooter implements FooterApi {
 
       this.setAgents(next.agents)
       this.setReferences(next.references)
+      if (next.skills !== undefined) this.setSkills(next.skills)
       if (next.commands !== undefined) {
         this.setCommands(next.commands)
       }

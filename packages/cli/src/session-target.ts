@@ -89,6 +89,72 @@ export async function resolveSessionTarget(input: {
   }
 }
 
+export type MiniSessionTarget = {
+  session?: SessionInfo
+  reservedID?: string
+  location: LocationGetOutput
+  model: ModelRef | undefined
+  agent: string | undefined
+  resume: boolean
+  fresh: boolean
+}
+
+/** Resolves a Mini target without creating a server session; fresh contexts materialize on first submission. */
+export async function resolveMiniSessionTarget(input: {
+  client: OpenCodeClient
+  location?: { directory?: string; workspace?: string }
+  continue?: boolean
+  session?: string
+  fork?: boolean
+  model?: ModelRef
+  agent?: string
+  environment?: Readonly<Record<string, string>>
+  prepare: SessionTargetPreparation
+  signal?: AbortSignal
+}): Promise<MiniSessionTarget> {
+  const selection = await selectSession(input)
+  const selected = selection.session
+  const location =
+    selection.location ??
+    (await resolveLocation(
+      input.client,
+      selected ? { directory: selected.location.directory } : input.location,
+      input.signal,
+    ))
+  const prepared = await input.prepare({
+    client: input.client,
+    location,
+    session: selected,
+    model: input.model ?? selected?.model,
+    agent: input.agent ?? selected?.agent,
+    signal: input.signal,
+  })
+  if (!selected) {
+    return {
+      reservedID: input.session,
+      location,
+      model: prepared.model,
+      agent: prepared.agent,
+      resume: false,
+      fresh: true,
+    }
+  }
+  if (input.environment !== undefined)
+    await input.client.session
+      .environment({ sessionID: selected.id, variables: input.environment }, ...requestOptions(input.signal))
+      .catch((error) => {
+        throw new SessionTargetMutationError(error)
+      })
+  return {
+    session: selected,
+    location,
+    model: prepared.model,
+    agent: prepared.agent ?? selected.agent,
+    resume: true,
+    fresh: false,
+  }
+}
+
 export function parseSessionTargetModel(value?: string): ModelRef | undefined {
   if (!value) return
   const model = Model.Ref.parse(value)
