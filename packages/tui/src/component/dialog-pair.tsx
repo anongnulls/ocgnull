@@ -3,6 +3,7 @@ import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { createMemo, createResource, createSignal, For, Show } from "solid-js"
 import { renderUnicodeCompact } from "@opencode/util/qr"
 import { useClient } from "../context/client"
+import { useTuiTerminalEnvironment } from "../context/runtime"
 import { useTheme } from "../context/theme"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
 import { Link } from "../ui/link"
@@ -12,23 +13,34 @@ import { useToast } from "../ui/toast"
 import { Keymap } from "../context/keymap"
 import { openUrl } from "@opencode/util/open"
 
-export function pairingInfo(server: { urls: readonly string[] }, pairing: { code: string; expires_in: number }) {
+export function pairingInfo(
+  server: { urls: readonly string[] },
+  pairing: { code: string; expires_in: number },
+  locality?: boolean | { local?: boolean; localServer?: boolean },
+) {
   const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
   const isLoopback = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  const local =
+    typeof locality === "boolean"
+      ? locality
+      : (locality?.local ?? locality?.localServer ?? true)
   const parsed = server.urls.map((url) => new URL(url))
   const loopback = parsed.find(isLoopback)
-  const local = loopback ? new URL(loopback.href) : undefined
-  if (local) local.hostname = "localhost"
+  const localLoopback = local && loopback ? new URL(loopback.href) : undefined
+  if (localLoopback) localLoopback.hostname = "localhost"
+  const remote = parsed.find((url) => !isLoopback(url))
+  const localhost = localLoopback ? link(localLoopback.href) : undefined
   return {
-    links: server.urls.map(link),
-    localhost: local ? link(local.href) : undefined,
+    links: parsed.map((url) => link(url.href)),
+    localhost,
+    primary: localhost ?? (remote ? link(remote.href) : undefined),
     minutes: Math.round(pairing.expires_in / 60),
     loopback: parsed.some(isLoopback),
   }
 }
 
 export function primaryPairingLink(info: ReturnType<typeof pairingInfo> | undefined) {
-  return info?.localhost ?? info?.links[0]
+  return info?.primary ?? info?.localhost ?? info?.links[0]
 }
 
 export async function copyPairingLink(
@@ -64,6 +76,7 @@ export function DialogPair() {
   const [loadError, setLoadError] = createSignal<unknown>()
   const clipboard = useClipboard()
   const toast = useToast()
+  const environment = useTuiTerminalEnvironment()
 
   dialog.setSize("large")
   dialog.setCentered(true)
@@ -72,7 +85,7 @@ export function DialogPair() {
     Promise.all([client.api.server.info(), client.api.server.pair()])
       .then(([server, pairing]) => {
         setLoadError(undefined)
-        return pairingInfo(server, pairing)
+        return pairingInfo(server, pairing, { local: environment.localServer !== false })
       })
       .catch((error) => {
         setLoadError(error)

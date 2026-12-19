@@ -7,6 +7,7 @@ import { readStdin } from "./util/io"
 import { createMiniHost, INTERACTIVE_INPUT_ERROR, usingInteractiveStdin } from "./mini-host"
 import {
   createSessionTarget,
+  findSession,
   parseSessionTargetModel,
   resolveMiniSessionTarget,
   SessionTargetMutationError,
@@ -67,7 +68,7 @@ export async function runMini(input: MiniCommandInput) {
           headers: Service.headers(endpoint),
           fetch: noTimeoutFetch,
         })
-      const environment = input.server.reconnect ? Env.session() : undefined
+      const environment = input.server.local ? Env.session() : undefined
       const model = requested ? { providerID: requested.providerID, modelID: requested.id } : undefined
       const prepare = prepareTarget(input.agent)
       let reservedID: string | undefined = input.session
@@ -190,6 +191,7 @@ export function createReservedSessionTarget(input: {
   const contextKey = (next: CreateSessionInput) =>
     JSON.stringify([next.freshContext ?? null, next.location.directory, next.location.workspaceID ?? ""])
   let cached: { target: SessionTarget; context: string; reserved: boolean } | undefined
+  let attempted: { id: string; context: string } | undefined
   const output = (target: SessionTarget) => ({
     sessionID: target.session.id,
     sessionTitle: target.session.title,
@@ -219,6 +221,7 @@ export function createReservedSessionTarget(input: {
           : cached.target.model,
       }
       cached = undefined
+      attempted = undefined
       input.clearReservedID()
       return output(target)
     }
@@ -228,7 +231,23 @@ export function createReservedSessionTarget(input: {
       if (cached.reserved) input.clearReservedID()
       cached = undefined
     }
-    const id = input.getReservedID()
+    let reservedID = input.getReservedID()
+    // A lost create response can leave the server holding a reserved ID. Before using it in a
+    // different fresh context, verify whether that create committed and release the reservation.
+    if (reservedID && attempted?.id === reservedID && attempted.context !== context) {
+      let existing
+      try {
+        existing = await findSession(client, reservedID, signal)
+      } catch (error) {
+        throw new SessionTargetMutationError(error)
+      }
+      if (existing) {
+        input.clearReservedID()
+        reservedID = undefined
+      }
+    }
+    attempted = reservedID ? { id: reservedID, context } : undefined
+    const id = reservedID
     const target = await createSessionTarget({
       client,
       location: next.location,
@@ -247,6 +266,7 @@ export function createReservedSessionTarget(input: {
         cached = { target: created, context, reserved: id !== undefined }
       },
     })
+    attempted = undefined
     cached = undefined
     input.clearReservedID()
     return output(target)

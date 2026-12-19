@@ -704,7 +704,8 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
     }
 
     const directory = session?.location?.directory ?? location.ref?.directory ?? data.location.default().directory
-    setTerminalTitle(renderer, path.win32.basename(directory) || "Session")
+    const basename = process.platform === "win32" ? path.win32.basename : path.posix.basename
+    setTerminalTitle(renderer, basename(directory) || "Session")
   })
 
   const args = useArgs()
@@ -714,7 +715,7 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
       if (args.model) {
-        const { providerID, modelID } = Model.parse(args.model)
+        const { providerID, modelID, variant } = Model.parse(args.model)
         if (!providerID || !modelID)
           return toast.show({
             variant: "warning",
@@ -722,6 +723,7 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
             duration: 3000,
           })
         local.model.set({ providerID, modelID }, { recent: true })
+        if (variant !== undefined) local.model.variant.set(variant)
       }
       if (args.sessionID && !args.fork) {
         route.navigate({

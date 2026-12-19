@@ -5,7 +5,7 @@ import { useKeyboard } from "@opentui/solid"
 import type { SessionMessageInfo } from "@opencode/client"
 import { useData } from "../context/data"
 import { useConfig } from "../config"
-import { useTheme } from "../context/theme"
+import { useTheme, useThemes } from "../context/theme"
 import { useClipboard } from "../context/clipboard"
 import { Keymap } from "../context/keymap"
 import { useToast } from "../ui/toast"
@@ -56,10 +56,17 @@ function toolSummary(
       : part.state.status === "streaming"
         ? ""
         : toolDisplayContent(part.state)
-            .flatMap((entry) => (entry.type === "text" ? [entry.text] : [entry.name ?? entry.uri]))
+            .flatMap((entry) =>
+              entry.type === "text"
+                ? [entry.text]
+                : [entry.name || (/^data:/i.test(entry.uri) ? `[inline ${entry.mime || "media"}]` : entry.uri)],
+            )
             .join("\n")
   const collapsed = expanded === undefined ? settings.tools === "collapsed" : !expanded
-  if (collapsed) return "Tool " + part.name + " (" + part.state.status + ")" + (input ? " " + input : "")
+  if (collapsed) {
+    const summary = input.replace(/\s+/g, " ").trim()
+    return "Tool " + part.name + " (" + part.state.status + ")" + (summary ? " " + summary : "")
+  }
   const showOutput = settings.shell_output === "show" || !["shell", "bash"].includes(part.name)
   return (
     "Tool " +
@@ -336,7 +343,9 @@ export function InlineHistorySurface(props: {
   const [loadingOlder, setLoadingOlder] = createSignal(false)
   const [error, setError] = createSignal("")
   let input: InputRenderable | undefined
-  const nodes = new Map<number, { y: number; height: number }>()
+  const shortcuts = Keymap.useShortcuts()
+  const themes = useThemes()
+  const nodes = new Map<string, { y: number; height: number }>()
   const settings = createMemo(() => resolveMiniSettings(config.data))
   const messages = createMemo(() => historyMessages(data, props.sessionID))
   const overrides = createMemo(() => {
@@ -360,7 +369,8 @@ export function InlineHistorySurface(props: {
 
   const ensureVisible = (index: number) => {
     const view = scroll()
-    const node = nodes.get(index)
+    const key = filtered()[index]?.key
+    const node = key ? nodes.get(key) : undefined
     if (!view || !node) return
     const y = node.y - view.y
     if (y + node.height > view.height) view.scrollBy(y + node.height - view.height)
@@ -382,6 +392,12 @@ export function InlineHistorySurface(props: {
     if (!message) return
     props.nav.open("message", { messageID: message.id })
   }
+  const copyHint = () => {
+    const shortcut = shortcuts.get("messages.copy")
+    return shortcut ? `${shortcut} copy` : "copy"
+  }
+  const renderedMarkdown = (entry: HistoryRow) =>
+    entry.kind === "entry" && entry.message.type === "assistant" && settings().markdown !== "source"
   const copySelected = () => {
     const entry = selectedEntry()
     if (!entry) return
@@ -489,7 +505,9 @@ export function InlineHistorySurface(props: {
           </span>
         </text>
         <text fg={theme.text.muted} wrapMode="none">
-          {searching() ? "type to filter · enter/esc done" : "f search · enter actions · c copy · tab expand · g older · esc close"}
+          {searching()
+            ? "type to filter · enter/esc done"
+            : `f search · enter actions · ${copyHint()} · tab expand · g older · esc close`}
         </text>
       </box>
       <Show when={searching()}>
@@ -541,7 +559,7 @@ export function InlineHistorySurface(props: {
               return (
                 <box
                   ref={(node) => {
-                    nodes.set(index(), node)
+                    nodes.set(entry.key, node)
                   }}
                   flexDirection="column"
                   backgroundColor={active() ? theme.background.raised.high : undefined}
@@ -561,9 +579,24 @@ export function InlineHistorySurface(props: {
                       <text fg={theme.text.base}>target</text>
                     </Show>
                   </box>
-                  <text fg={theme.text.base} wrapMode="word">
-                    {entry.text.length > 8000 ? entry.text.slice(0, 8000) + "…" : entry.text}
-                  </text>
+                  <Show
+                    when={renderedMarkdown(entry)}
+                    fallback={
+                      <text fg={theme.text.base} wrapMode="word">
+                        {entry.text}
+                      </text>
+                    }
+                  >
+                    <markdown
+                      width="100%"
+                      content={entry.text}
+                      syntaxStyle={themes.currentSyntax()}
+                      conceal={true}
+                      fg={theme.markdown.text}
+                      bg={theme.background.base}
+                      tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.background.base }}
+                    />
+                  </Show>
                 </box>
               )
             }}
@@ -588,15 +621,30 @@ export function InlineFindSurface(props: {
   const [loading, setLoading] = createSignal(false)
   const [error, setError] = createSignal("")
   const [scroll, setScroll] = createSignal<ScrollBoxRenderable>()
-  const rows = new Map<number, { y: number; height: number }>()
+  const rows = new Map<string, { y: number; height: number }>()
   const settings = createMemo(() => resolveMiniSettings(config.data))
   const entries = createMemo(() => {
     const needle = query().trim().toLowerCase()
     if (!needle) return []
     return historyMessages(data, props.sessionID).flatMap((message) => {
       const text = messageHistoryText(message, settings()).trim()
-      if (!text || !text.toLowerCase().includes(needle)) return []
-      return [{ message, text }]
+      if (!text) return []
+      const lower = text.toLowerCase()
+      const offsets: number[] = []
+      let from = 0
+      while (from <= lower.length - needle.length) {
+        const index = lower.indexOf(needle, from)
+        if (index === -1) break
+        offsets.push(index)
+        from = index + needle.length
+      }
+      return offsets.map((offset, occurrence) => ({
+        key: `${message.id}:${occurrence}`,
+        message,
+        text,
+        occurrence,
+        offset,
+      }))
     })
   })
 
@@ -611,7 +659,8 @@ export function InlineFindSurface(props: {
 
   const reveal = (index: number) => {
     const view = scroll()
-    const node = rows.get(index)
+    const key = entries()[index]?.key
+    const node = key ? rows.get(key) : undefined
     if (!view || !node) return
     const y = node.y - view.y
     if (y + node.height > view.height) view.scrollBy(y + node.height - view.height)
@@ -708,7 +757,7 @@ export function InlineFindSurface(props: {
               return (
                 <box
                   ref={(node) => {
-                    rows.set(index(), node)
+                    rows.set(entry.key, node)
                   }}
                   flexDirection="column"
                   backgroundColor={active() ? theme.background.raised.high : undefined}

@@ -8,7 +8,7 @@
 //
 // Existing footer unit tests render RunFooterView without inline services; in that case RunFooter
 // keeps its original minimal provider tree and none of this code mounts.
-import { useContext, ErrorBoundary, createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
+import { useContext, ErrorBoundary, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type Accessor, type JSX } from "solid-js"
 import { TextAttributes, type CliRenderer, type ScrollBoxRenderable } from "@opentui/core"
 import { useRenderer, useKeyboard } from "@opentui/solid"
 import path from "node:path"
@@ -18,7 +18,7 @@ import { ArgsProvider } from "../context/args"
 import { AttentionProvider, useAttention } from "../context/attention"
 import { ClipboardProvider, useClipboard, type ClipboardService } from "../context/clipboard"
 import { ClientProvider, useClient } from "../context/client"
-import { DataProvider, useData } from "../context/data"
+import { DataProvider, useData, locationKey } from "../context/data"
 import { EditorContextProvider, editorContextFileLabel, editorSelectionKey, formatEditorContext, useEditorContext } from "../context/editor"
 import { ExitProvider } from "../context/exit"
 import { Keymap } from "../context/keymap"
@@ -315,17 +315,20 @@ function InlineWorkspaceMove(props: { sessionID?: string }) {
   return null
 }
 
-function InlineBtwAnswer(props: { question: string }) {
+function InlineBtwAnswer(props: { sessionID: string; question: string }) {
   const client = useClient()
   const toast = useToast()
   const theme = useTheme()
   const themes = useThemes()
-  const route = useRoute()
   const clipboard = useClipboard()
   const [answer, setAnswer] = createSignal<string>()
   const [pending, setPending] = createSignal(true)
   const [failed, setFailed] = createSignal("")
   let scroll: ScrollBoxRenderable | undefined
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
   const copy = () => {
     const value = answer()?.trim()
     if (!value) return
@@ -349,9 +352,9 @@ function InlineBtwAnswer(props: { question: string }) {
     if (event.name === "end") return scroll.scrollTo(scroll.scrollHeight)
   })
 
-  createEffect(() => {
-    const id = route.data.type === "session" ? route.data.sessionID : undefined
-    if (!id) {
+  onMount(() => {
+    const id = props.sessionID
+    if (!id || id === "dummy") {
       toast.show({ message: "Open a session first", variant: "warning" })
       setFailed("Open a session first")
       setPending(false)
@@ -361,13 +364,18 @@ function InlineBtwAnswer(props: { question: string }) {
       "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions."
     void client.api.session
       .generate({ sessionID: id, prompt: [instructions, props.question].join("\n\n") })
-      .then((result) => setAnswer(result.text.trim()))
+      .then((result) => {
+        if (!disposed) setAnswer(result.text.trim())
+      })
       .catch((error: unknown) => {
+        if (disposed) return
         toast.error(error)
         setFailed(errorMessage(error))
         setAnswer("")
       })
-      .finally(() => setPending(false))
+      .finally(() => {
+        if (!disposed) setPending(false)
+      })
   })
 
   return (
@@ -461,7 +469,7 @@ export function RunInlineRoot(props: InlineProviderProps) {
                                   setup.server.service
                                     ? {
                                         reconnect: setup.server.service.reconnect,
-                                        restart: setup.server.service.restart ?? (async () => {}),
+                                        restart: setup.server.service.restart,
                                       }
                                     : undefined
                                 }
@@ -752,6 +760,7 @@ function InlineBridge(props: {
   let reportedRouteKey = routeKey(initialRoute)
   let committedRoute: InlineRoute = initialRoute
   let navigationToken = 0
+  const committedSessionID = () => (committedRoute.type === "session" ? committedRoute.sessionID : undefined)
 
   createEffect(
     on(
@@ -900,7 +909,6 @@ function InlineBridge(props: {
   })
 
   // Follow the session's location and title as session info arrives or updates.
-  let lastLocationKey = ""
   let lastTitle: string | undefined
   createEffect(() => {
     const id = route.data.type === "session" ? route.data.sessionID : undefined
@@ -908,13 +916,9 @@ function InlineBridge(props: {
     const info = data.session.get(id)
     if (!info) return
     const locationInfo = info.location as { directory: string; workspaceID?: string }
-    const key = JSON.stringify([locationInfo.directory, locationInfo.workspaceID ?? ""])
-    if (key !== lastLocationKey) {
-      lastLocationKey = key
-      const ref = untrack(() => location.ref)
-      if (ref?.directory !== locationInfo.directory || ref?.workspaceID !== locationInfo.workspaceID) {
-        location.set(locationInfo)
-      }
+    const ref = untrack(() => location.ref)
+    if (ref?.directory !== locationInfo.directory || ref?.workspaceID !== locationInfo.workspaceID) {
+      location.set(locationInfo)
     }
     if (info.title !== lastTitle) {
       lastTitle = info.title
@@ -936,7 +940,11 @@ function InlineBridge(props: {
     on(
       () => configState.error(),
       (error) => {
-        if (!error || error === lastConfigError) return
+        if (!error) {
+          lastConfigError = undefined
+          return
+        }
+        if (error === lastConfigError) return
         lastConfigError = error
         toast.show({ title: "Configuration error", message: error, variant: "error" })
       },
@@ -1011,8 +1019,9 @@ function InlineBridge(props: {
 
   let nav: InlineNavigation
   let activeSurface: string | undefined
+  let directoryRequest = 0
   const openSurface = (name: string, surfaceProps?: Record<string, unknown>): boolean => {
-    const targetSession = route.data.type === "session" ? route.data.sessionID : undefined
+    const targetSession = committedSessionID()
     switch (name) {
       case "sessions":
       case "resume":
@@ -1162,7 +1171,7 @@ function InlineBridge(props: {
         }
         const question = typeof surfaceProps?.question === "string" ? surfaceProps.question.trim() : ""
         if (question) {
-          dialog.replace(() => <InlineBtwAnswer question={question} />, undefined, { size: "large" })
+          dialog.replace(() => <InlineBtwAnswer sessionID={targetSession} question={question} />, undefined, { size: "large" })
           return true
         }
         dialog.replace(() => (
@@ -1172,7 +1181,11 @@ function InlineBridge(props: {
             onConfirm={(value) => {
               const next = value.trim()
               if (!next) return dialog.clear()
-              dialog.replace(() => <InlineBtwAnswer question={next} />, undefined, { size: "large" })
+              dialog.replace(
+                () => <InlineBtwAnswer sessionID={targetSession} question={next} />,
+                undefined,
+                { size: "large" },
+              )
             }}
             onCancel={() => dialog.clear()}
           />
@@ -1425,8 +1438,10 @@ function InlineBridge(props: {
     const requested = name.trim().toLowerCase()
     const trimmed = lookupInlineCommand(requested)?.id ?? lookupInlineCommandByID(requested)?.id ?? requested
     const argument = args.trim()
-    const activeSessionID = () =>
-      route.data.type === "session" && route.data.sessionID !== "dummy" ? route.data.sessionID : undefined
+    const activeSessionID = () => {
+      const id = committedSessionID()
+      return id && id !== "dummy" ? id : undefined
+    }
     const activeLocation = () => {
       const id = activeSessionID()
       return id ? data.session.get(id)?.location : location.ref
@@ -1592,9 +1607,31 @@ function InlineBridge(props: {
           toast.show({ message: "Nothing to stash", variant: "info" })
           return true
         }
+        if (
+          prompt.parts.some(
+            (part) => part.type === "file" && /^data:(?:image|video)\//i.test(part.url),
+          )
+        ) {
+          toast.show({
+            message: "Inline images and videos cannot be stashed; remove the attachment first",
+            variant: "warning",
+          })
+          return true
+        }
+        const stored = runPromptToPromptInfo(prompt)
+        const restorable =
+          stored.text.trim().length > 0 ||
+          (stored.files?.length ?? 0) > 0 ||
+          (stored.agents?.length ?? 0) > 0 ||
+          (stored.skills?.length ?? 0) > 0 ||
+          (stored.pasted?.length ?? 0) > 0
+        if (!restorable) {
+          toast.show({ message: "This draft has nothing that can be stashed", variant: "warning" })
+          return true
+        }
         const sessionAtStash = activeSessionID()
         try {
-          await promptStash.push({ prompt: runPromptToPromptInfo(prompt) })
+          await promptStash.push({ prompt: stored })
           const current = props.getPrompt?.()
           if (activeSessionID() !== sessionAtStash || !current || !promptSame(current, prompt)) return true
           if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
@@ -1640,31 +1677,56 @@ function InlineBridge(props: {
       case "session.cd": {
         if (!argument) return open("worktrees")
         const id = activeSessionID()
+        const previous = id ? data.session.get(id)?.location : undefined
+        const token = ++directoryRequest
         const base =
           activeLocation()?.directory ?? location.ref?.directory ?? data.location.default().directory
         const expanded =
           argument === "~" ? paths.home : argument.startsWith("~/") ? path.join(paths.home, argument.slice(2)) : argument
         const directory = path.resolve(base, expanded)
+        const stillOrigin = () => {
+          if (directoryRequest !== token || activeSessionID() !== id) return false
+          if (!id && route.data.type !== "home") return false
+          return true
+        }
         try {
           if (id) {
             await client.api.session.move({ sessionID: id, directory })
-            await data.session.sync(id).catch(() => undefined)
-            if (activeSessionID() !== id) return true
-            const moved = data.session.get(id)?.location
-            if (moved) {
-              location.set(moved)
-              setup.onSessionLocation?.(moved)
+            let refreshError: unknown
+            try {
+              await data.session.sync(id)
+            } catch (cause) {
+              refreshError = cause
             }
-            toast.show({ message: "Changed directory to " + directory, variant: "success" })
+            if (!stillOrigin()) return true
+            const moved = data.session.get(id)?.location
+            const confirmed =
+              moved &&
+              (refreshError === undefined || !previous || locationKey(moved) !== locationKey(previous))
+                ? moved
+                : undefined
+            if (!confirmed) {
+              toast.show({
+                title: "Directory change incomplete",
+                message: refreshError
+                  ? "The session move succeeded, but the new location could not be loaded: " + errorMessage(refreshError)
+                  : "The session move succeeded, but the new location could not be loaded.",
+                variant: "error",
+              })
+              return true
+            }
+            location.set(confirmed)
+            setup.onSessionLocation?.(confirmed)
+            toast.show({ message: "Changed directory to " + (confirmed.directory ?? directory), variant: "success" })
           } else {
             const next = await client.api.location.get({ location: { directory } })
-            if (activeSessionID() !== id) return true
+            if (!stillOrigin()) return true
             const target = { directory: next.directory }
             location.set(target)
             route.navigate({ type: "home", location: target })
           }
         } catch (error) {
-          notifyError(error, "Failed to change directory")
+          if (stillOrigin()) notifyError(error, "Failed to change directory")
         }
         return true
       }

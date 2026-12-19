@@ -166,10 +166,14 @@ export function formSetExternalReady(state: FormBodyState, key: string): FormBod
   return { ...state, externalReady: { ...state.externalReady, [key]: true }, error: "" }
 }
 
+function ownCustom(custom: Record<string, string>, key: string) {
+  return Object.hasOwn(custom, key) ? custom[key] : undefined
+}
+
 export function formInput(state: FormBodyState, field: FormField | undefined) {
   if (!field || field.type === "external") return ""
-  if (field.type === "multiselect") return state.custom[field.key] ?? ""
-  return state.custom[field.key] ?? formDisplay(field, ownAnswer(state.answers, field.key))
+  if (field.type === "multiselect") return ownCustom(state.custom, field.key) ?? ""
+  return ownCustom(state.custom, field.key) ?? formDisplay(field, ownAnswer(state.answers, field.key))
 }
 
 export function formSetDraft(state: FormBodyState, field: FormField | undefined, value: string): FormBodyState {
@@ -248,7 +252,7 @@ export function formCommitInput(state: FormBodyState, form: FormInfo, text: stri
   const input = text.trim()
   const value = !input ? undefined : field.type === "number" || field.type === "integer" ? Number(input) : input
   if (field.type === "multiselect") {
-    const values = formSetMultiselectCustom(ownAnswer(state.answers, field.key), state.custom[field.key], input)
+    const values = formSetMultiselectCustom(ownAnswer(state.answers, field.key), ownCustom(state.custom, field.key), input)
     const invalid = formValidateValue(field, values)
     if (invalid) return formSetError(state, invalid)
     return {

@@ -200,6 +200,8 @@ export interface Keymap {
   intercept: OpenTuiKeymap["intercept"]
   /** Returns whether an event matches the configured leader key. */
   isLeader(event: KeyEvent): boolean
+  /** Returns whether an event matches any configured binding for the given command. */
+  matches(event: KeyEvent, id: string): boolean
 }
 
 function use(): Keymap {
@@ -229,6 +231,15 @@ function use(): Keymap {
     },
     intercept: value.keymap.intercept.bind(value.keymap),
     isLeader,
+    matches(event, id) {
+      for (const binding of value.config.keybinds.get(id)) {
+        const keys = typeof binding.key === "string" ? binding.key.split(",").map((key) => key.trim()) : [binding.key]
+        for (const key of keys) {
+          if (key && value.keymap.createKeyMatcher(key)(event) === true) return true
+        }
+      }
+      return false
+    },
   }
 }
 

@@ -402,6 +402,63 @@ test("dialog prompt setValue updates masked display and keeps the raw value", as
     await prompt.cleanup()
   }
 })
+test("dialog prompt mask converts wide cell offsets before restoring the cursor", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "abcd",
+    mask: true,
+    onConfirm: (value) => confirmed.push(value),
+  })
+
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    for (let index = 0; index < 4; index++) prompt.app.mockInput.pressArrow("left")
+    await prompt.app.renderOnce()
+    await prompt.app.mockInput.typeText("界")
+    await prompt.app.renderOnce()
+    await prompt.app.mockInput.typeText("X")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("••••••")
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["界Xabcd"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+
+test("dialog prompt mask undo and redo keep raw and masked values together", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: { "input.undo": "ctrl+u" },
+    value: "abc",
+    mask: true,
+    onConfirm: (value) => confirmed.push(value),
+  })
+
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    await prompt.app.mockInput.typeText("X")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("••••")
+    prompt.app.mockInput.pressKey("u", { ctrl: true })
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("•••")
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["abc"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+
 test("worktree name falls back to a random slug for empty or non-slugifiable names", async () => {
   expect(slugify("Hello, World!")).toBe("hello-world")
   expect(slugify("!!!")).toBe("")

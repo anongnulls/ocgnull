@@ -12,6 +12,7 @@ import {
   formPick,
   formReply,
   formSetExternalReady,
+  formSetDraft,
   formSetField,
   formSetSelected,
   formUnsupported,
@@ -126,6 +127,17 @@ describe("Mini form state", () => {
     const committed = formCommitInput(state, form, "")
     expect(committed.editing).toBe(false)
     expect(formAnswer(form, committed)).toEqual({ tags: ["a"] })
+  })
+
+  test("reads a prototype-named conditional field draft as an own value", () => {
+    const form = request([
+      { key: "toggle", type: "boolean", default: true },
+      { key: "constructor", type: "string", when: [{ key: "toggle", op: "eq", value: true }] },
+    ])
+    let state = createFormBodyState(form)
+    state = formSetField(state, form, 1)
+    state = formSetDraft(state, formCurrent(form, state), "")
+    expect(formInput(state, formCurrent(form, state))).toBe("")
   })
 
   test("retains prototype-named keys and evaluates their dependent conditions", () => {

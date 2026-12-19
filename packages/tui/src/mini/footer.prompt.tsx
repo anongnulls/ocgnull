@@ -792,7 +792,7 @@ export function createPromptState(input: PromptInput): PromptState {
         end,
         virtual: true,
         typeId: pasteType,
-        data: { pastedText: part.text },
+        data: structuredClone(part),
       })
       pasteMarks.set(id, index)
     })
@@ -970,14 +970,22 @@ export function createPromptState(input: PromptInput): PromptState {
     })
   }
 
+  const recoverPasteMark = (item: { start: number; end: number; data?: unknown }): RunPastedText | undefined => {
+    const data = item.data
+    if (!data || typeof data !== "object") return
+    const candidate = data as Partial<RunPastedText>
+    if (typeof candidate.text !== "string" || !candidate.source || typeof candidate.source.text !== "string") return
+    return { text: candidate.text, source: { start: item.start, end: item.end, text: candidate.source.text } }
+  }
+
   const syncPastes = () => {
     if (!area || area.isDestroyed || pasteType === 0) return
     const next: RunPastedText[] = []
     const nextMarks = new Map<number, number>()
     for (const item of area.extmarks.getAllForTypeId(pasteType)) {
       const idx = pasteMarks.get(item.id)
-      const part = idx === undefined ? undefined : pasted[idx]
-      const expected = part?.source.text ?? (typeof item.data?.pastedText === "string" ? "[Pasted]" : undefined)
+      const part = idx === undefined ? recoverPasteMark(item) : pasted[idx]
+      const expected = part?.source.text
       if (!part || !expected) continue
       const text = area.getTextRange(item.start, item.end)
       if (text !== expected) {
@@ -1042,9 +1050,9 @@ export function createPromptState(input: PromptInput): PromptState {
   const expandPastedMark = (extmarkId: number) => {
     if (!area || area.isDestroyed) return false
     const mark = area.extmarks.get(extmarkId)
+    if (!mark) return false
     const index = pasteMarks.get(extmarkId)
-    if (!mark || index === undefined) return false
-    const part = pasted[index]
+    const part = index === undefined ? recoverPasteMark(mark) : pasted[index]
     if (!part) return false
     area.setSelection(mark.start, mark.end)
     area.insertText(part.text)
@@ -1058,15 +1066,16 @@ export function createPromptState(input: PromptInput): PromptState {
     const start = area.cursorOffset
     const end = start + measure(virtualText)
     area.insertText(virtualText + " ")
+    const part: RunPastedText = { text: content, source: { start, end, text: virtualText } }
     const id = area.extmarks.create({
       start,
       end,
       virtual: true,
       typeId: pasteType,
-      data: { pastedText: content },
+      data: structuredClone(part),
     })
     pasteMarks.set(id, pasted.length)
-    pasted.push({ text: content, source: { start, end, text: virtualText } })
+    pasted.push(part)
     syncDraft()
     return true
   }
@@ -1873,6 +1882,7 @@ export function createPromptState(input: PromptInput): PromptState {
         const suffix = current.text.slice(start)
         const needsSpace = prefix.length > 0 && !/\s$/.test(prefix)
         const insertion = `${needsSpace ? " " : ""}${text}${suffix.startsWith(" ") || suffix.length === 0 ? " " : ""}`
+        const insertionWidth = measure(insertion)
         const shift = needsSpace ? 1 : 0
         const nextText = prefix + insertion + suffix
         const partStart = cursor + shift
@@ -1888,8 +1898,8 @@ export function createPromptState(input: PromptInput): PromptState {
                     ...part.source,
                     text: {
                       ...range,
-                      start: range.start + insertion.length,
-                      end: range.end + insertion.length,
+                      start: range.start + insertionWidth,
+                      end: range.end + insertionWidth,
                     },
                   },
                 }
@@ -1900,8 +1910,8 @@ export function createPromptState(input: PromptInput): PromptState {
                   ...part,
                   source: {
                     ...part.source,
-                    start: part.source.start + insertion.length,
-                    end: part.source.end + insertion.length,
+                    start: part.source.start + insertionWidth,
+                    end: part.source.end + insertionWidth,
                   },
                 }
             }
@@ -1919,8 +1929,8 @@ export function createPromptState(input: PromptInput): PromptState {
                 ...part,
                 source: {
                   ...part.source,
-                  start: part.source.start + insertion.length,
-                  end: part.source.end + insertion.length,
+                  start: part.source.start + insertionWidth,
+                  end: part.source.end + insertionWidth,
                 },
               }
             : part,

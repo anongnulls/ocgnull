@@ -110,6 +110,14 @@ test("collapsed history tool summaries expand per tool key", () => {
   expect(messageHistoryText(message, collapsedSettings, new Set([expansionKey.tool("msg_1", "part_1")]))).toContain("output")
 })
 
+test("collapsed history summaries flatten multiline tool input", () => {
+  const message = toolMessage("msg_shell", "shell", "part_shell", "ignored") as any
+  message.content[0].state.input = { command: "echo one\necho two" }
+  const text = messageHistoryText(message, { ...settings, tools: "collapsed" })
+  expect(text).not.toContain("\n")
+  expect(text).toContain("command: echo one echo two")
+})
+
 test("prompt paste metadata copies, appends, expands, and deduplicates", () => {
   const pasted = {
     text: "a\nb\nc",

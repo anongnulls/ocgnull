@@ -239,6 +239,41 @@ describe("session target resolver", () => {
     expect(create.mock.calls[1]?.[0]).toMatchObject({ id: "ses_chosen" })
   })
 
+  test("reconciles a lost reserved create response before reusing it in another fresh context", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const existing = session("ses_chosen", "/project-a")
+    const get = spyOn(client.session, "get").mockResolvedValue(existing)
+    const create = spyOn(client.session, "create")
+      .mockRejectedValueOnce(new Error("connection closed after create"))
+      .mockImplementationOnce((request: any) => Promise.resolve(session(request.id ?? "ses_generated", request.location.directory)))
+    spyOn(client.location, "get").mockImplementation((request: any) =>
+      Promise.resolve(location(request?.location?.directory ?? "/project")),
+    )
+    let reservedID: string | undefined = "ses_chosen"
+    const creator = createReservedSessionTarget({
+      getReservedID: () => reservedID,
+      clearReservedID: () => {
+        reservedID = undefined
+      },
+      prepare,
+    })
+    const base = {
+      agent: undefined,
+      model: { providerID: "openai", modelID: "gpt-5" },
+      variant: undefined,
+    }
+    await expect(creator(client, { ...base, location: { directory: "/project-a" }, freshContext: 1 })).rejects.toBeInstanceOf(
+      SessionTargetMutationError,
+    )
+    expect(reservedID).toBe("ses_chosen")
+    const target = await creator(client, { ...base, location: { directory: "/project-b" }, freshContext: 2 })
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(create.mock.calls[1]?.[0]).not.toMatchObject({ id: "ses_chosen" })
+    expect(target).toMatchObject({ sessionID: "ses_generated", location: { directory: "/project-b" } })
+    expect(reservedID).toBeUndefined()
+  })
+
   test("retains the reserved Mini session ID when environment attachment fails after creation", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     const get = spyOn(client.session, "get")

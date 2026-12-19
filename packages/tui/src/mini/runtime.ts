@@ -965,7 +965,15 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     streamTask = import("./stream-v2.transport")
     return streamTask
   }
-  const ensureStream = (options?: { failInitialHydration?: boolean; replay?: boolean }) => {
+  const ensureStream = (options?: {
+    failInitialHydration?: boolean
+    replay?: boolean
+    existingSessionID?: string
+  }) => {
+    const expected = options?.existingSessionID
+    if (expected !== undefined && state.sessionID !== expected) {
+      return Promise.reject(new Error("Session changed during replay"))
+    }
     if (state.stream) {
       return state.stream
     }
@@ -973,20 +981,28 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     // Share eager prewarm and first-turn boot through one in-flight promise,
     // but clear it if transport creation fails so a later prompt can retry.
     const next = (async () => {
-      await ensureSession()
-      if (footer.isClosed) {
-        throw new Error("runtime closed")
+      if (expected !== undefined) {
+        if (state.sessionID !== expected) throw new Error("Session changed during replay")
+      } else {
+        await ensureSession()
+        if (footer.isClosed) {
+          throw new Error("runtime closed")
+        }
+        if (!state.sessionID) await materializeFreshSession()
+        if (footer.isClosed) {
+          throw new Error("runtime closed")
+        }
+        if (!state.sessionID) throw new Error("Session creation was cancelled")
       }
-      if (!state.sessionID) await materializeFreshSession()
-      if (footer.isClosed) {
-        throw new Error("runtime closed")
-      }
-      if (!state.sessionID) throw new Error("Session creation was cancelled")
+      const sessionID = expected ?? state.sessionID
+      if (!sessionID) throw new Error("Session creation was cancelled")
+      if (expected !== undefined && state.sessionID !== expected) throw new Error("Session changed during replay")
 
       const mod = await loadStreamTransport()
       if (footer.isClosed) {
         throw new Error("runtime closed")
       }
+      if (expected !== undefined && state.sessionID !== expected) throw new Error("Session changed during replay")
 
       const handle = await mod.createSessionTransport({
         sdk: state.sdk,
@@ -994,7 +1010,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         onClient: updateClient,
         readTextFile: input.host.files.readText,
         location: state.location,
-        sessionID: state.sessionID,
+        sessionID,
         thinking,
         tools: () => configState.current.tools !== "hide",
         toolsCollapsed: () => configState.current.tools === "collapsed",
@@ -1026,6 +1042,10 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (footer.isClosed) {
         await handle.close()
         throw new Error("runtime closed")
+      }
+      if (expected !== undefined && state.sessionID !== expected) {
+        await handle.close()
+        throw new Error("Session changed during replay")
       }
 
       state.selectSubagent = (sessionID) => handle.selectSubagent(sessionID)
@@ -1129,19 +1149,26 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   }
 
   async function replayHistory(force = false) {
-    if (!state.sessionID || footer.isClosed) return
+    const sessionID = state.sessionID
+    if (!sessionID || footer.isClosed) return
     if (!force && !replayEnabled()) return
+    const active = () => state.sessionID === sessionID
     if (state.switching) await state.switching.catch(() => {})
+    if (footer.isClosed || !active()) return
     await waitForActiveWork()
-    if (footer.isClosed) return
+    if (footer.isClosed || !active()) return
     if (state.switching) await state.switching.catch(() => {})
+    if (footer.isClosed || !active()) return
     await footer.idle().catch(() => {})
-    if (footer.isClosed) return
-    await state.stream?.then((item) => item.handle.close()).catch(() => {})
-    state.stream = undefined
+    if (footer.isClosed || !active()) return
+    const currentStream = state.stream
+    if (currentStream) await currentStream.then((item) => item.handle.close()).catch(() => {})
+    if (footer.isClosed || !active()) return
+    if (state.stream === currentStream) state.stream = undefined
     state.localRows = []
     await shell.resetForReplay()
-    await ensureStream({ replay: true })
+    if (footer.isClosed || !active()) return
+    await ensureStream({ replay: true, existingSessionID: sessionID })
   }
 
   function requestReplay(force = false) {
@@ -1528,7 +1555,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       onCompact: async () => {
         await modelTask
         if (!state.sessionID) {
-          footer.event({ type: "stream.patch", patch: { status: "no session to compact" } })
+          footer.event({ type: "stream.patch", patch: { phase: "idle", status: "no session to compact" } })
           return
         }
         await state.sdk.session.compact({ sessionID: state.sessionID }, formRequestOptions(state.location))

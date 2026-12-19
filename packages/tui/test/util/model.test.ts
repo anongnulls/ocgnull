@@ -7,6 +7,14 @@ describe("util.model", () => {
     expect(parse("invalid")).toEqual({ providerID: "invalid", modelID: "" })
   })
 
+  test("parses a model variant reference", () => {
+    expect(parse("provider/org/model#high")).toEqual({
+      providerID: "provider",
+      modelID: "org/model",
+      variant: "high",
+    })
+  })
+
   test("includes the selected variant in model refs", () => {
     expect(formatRef({ providerID: "anthropic", id: "sonnet", variant: "thinking" })).toBe("anthropic/sonnet/thinking")
     expect(formatRef({ providerID: "anthropic", id: "sonnet" })).toBe("anthropic/sonnet")

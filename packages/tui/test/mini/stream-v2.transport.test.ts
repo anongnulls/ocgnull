@@ -5200,6 +5200,193 @@ describe("V2 mini transport", () => {
     await transport.close()
   })
 
+  test("keeps a finished exploration group when the stream reconnects before flushing", async () => {
+    const first = feed()
+    const second = feed()
+    first.push(connected("evt_connected_1"))
+    second.push(connected("evt_connected_2"))
+    const read = canonicalToolPart(
+      "read",
+      {
+        status: "completed",
+        input: { path: "a.ts" },
+        content: [{ type: "text", text: "contents" }],
+        metadata: {},
+      },
+      "call_read",
+    )
+    const projected = {
+      id: "msg_tools",
+      type: "assistant" as const,
+      agent: "build",
+      model: { providerID: "test", id: "model" },
+      content: [read],
+      time: { created: 1, completed: 2 },
+    }
+    let hydrated = false
+    const client = sdk({ streams: [first, second] })
+    spyOn(client.message, "list").mockImplementation(() =>
+      ok({ data: hydrated ? [projected] : [], cursor: {} }),
+    )
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      replay: true,
+      grouping: "auto",
+      footer: ui.api,
+    })
+    const ids = { sessionID: "ses_1", assistantMessageID: "msg_tools", id: "call_read" }
+    first.push({
+      id: "evt_input",
+      created: 1,
+      type: "session.tool.input.started",
+      durable: durable("ses_1", 1),
+      data: { ...ids, name: "read" },
+    })
+    first.push({
+      id: "evt_called",
+      created: 2,
+      type: "session.tool.called",
+      durable: durable("ses_1", 2),
+      data: { ...ids, input: { path: "a.ts" }, executed: true },
+    })
+    first.push({
+      id: "evt_result",
+      created: 3,
+      type: "session.tool.success",
+      durable: durable("ses_1", 3, 2),
+      data: { ...ids, executed: true, content: [{ type: "text", text: "contents" }], metadata: {} },
+    })
+    await Bun.sleep(0)
+    hydrated = true
+    first.close()
+    while (!ui.events.some((event) => event.type === "stream.patch" && event.patch.status === "reconnecting"))
+      await Bun.sleep(0)
+    while (!ui.commits.some((commit) => commit.group?.kind === "exploration")) await Bun.sleep(0)
+    expect(ui.commits.filter((commit) => commit.group?.kind === "exploration")).toHaveLength(1)
+    await transport.close()
+  })
+
+  test("retries a failed automatic permission reply on blocker refresh", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events], messages: { ses_1: [] } })
+    const reply = spyOn(client.permission, "reply")
+      .mockRejectedValueOnce(new Error("temporary"))
+      .mockResolvedValue(undefined as never)
+    const errors: unknown[] = []
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      footer: ui.api,
+      autoAccept: () => true,
+      onAutoAcceptError: (error) => errors.push(error),
+    })
+    events.push({
+      id: "evt_permission_auto",
+      created: 0,
+      type: "permission.asked",
+      data: { id: "per_auto", sessionID: "ses_1", action: "read", resources: ["/tmp/file"] },
+    })
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    expect(reply).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveLength(1)
+    expect(ui.events.some((event) => event.type === "stream.view" && event.view.type === "permission")).toBe(false)
+    transport.refreshBlockers?.()
+    expect(reply).toHaveBeenCalledTimes(2)
+    expect(reply.mock.calls[1]?.[0]).toMatchObject({ requestID: "per_auto", decision: "once" })
+    await transport.close()
+  })
+
+  test("auto-approves eligible permissions after a required root blocker", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      messages: { ses_1: [] },
+      permissions: {
+        ses_1: [
+          {
+            id: "per_required",
+            sessionID: "ses_1",
+            action: "read",
+            resources: ["/tmp/root"],
+            metadata: { required: true },
+          } as PermissionRequest,
+          { id: "per_eligible", sessionID: "ses_1", action: "read", resources: ["/tmp/child"] },
+        ],
+      },
+    })
+    const reply = spyOn(client.permission, "reply").mockResolvedValue(undefined as never)
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      footer: ui.api,
+      autoAccept: () => true,
+    })
+    expect(reply).toHaveBeenCalledTimes(1)
+    expect(reply.mock.calls[0]?.[0]).toMatchObject({ requestID: "per_eligible", decision: "once" })
+    expect(ui.events.some((event) => event.type === "stream.view" && event.view.type === "permission")).toBe(true)
+    await transport.close()
+  })
+
+  test("does not reprint visible assistant text when tools hide before the part ends", async () => {
+    const events = feed()
+    events.push(connected())
+    const ui = footer()
+    let showTools = true
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events], messages: { ses_1: [] } }),
+      sessionID: "ses_1",
+      thinking: false,
+      replay: false,
+      tools: () => showTools,
+      footer: ui.api,
+    })
+    events.push({
+      id: "evt_text_delta",
+      created: 1,
+      type: "session.text.delta",
+      data: { sessionID: "ses_1", assistantMessageID: "msg_hidden", ordinal: 0, delta: "A" },
+    })
+    await Bun.sleep(0)
+    showTools = false
+    events.push({
+      id: "evt_text_end",
+      created: 2,
+      type: "session.text.ended",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1", assistantMessageID: "msg_hidden", ordinal: 0, text: "AB" },
+    })
+    events.push({
+      id: "evt_step_hidden",
+      created: 3,
+      type: "session.step.ended",
+      durable: durable("ses_1", 1),
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_hidden",
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
+    })
+    await Bun.sleep(0)
+    await Bun.sleep(0)
+    expect(ui.commits.filter((commit) => commit.kind === "assistant").map((commit) => commit.text).join("")).toBe("AB")
+    await transport.close()
+  })
+
   test("collapsed tools render one-line summaries unless individually expanded", async () => {
     const events = feed()
     events.push(connected())

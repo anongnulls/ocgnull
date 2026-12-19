@@ -36,20 +36,19 @@ export function InlineDiffSurface(props: { sessionID?: string; location?: Locati
   const sources = (): readonly DiffMode[] => (sessionID() ? [...VCS_SOURCES, "turn"] : VCS_SOURCES)
   const initialMode = memory.source ?? config.data.diffs?.source ?? "branch"
   const [mode, setMode] = createSignal<DiffMode>(sources().includes(initialMode) ? initialMode : "branch")
-  const location = createMemo(
+  const location = createMemo<LocationRef | undefined>(
     () => {
       const id = sessionID()
-      return id
-        ? (data.session.get(id)?.location ?? data.location.default())
-        : (props.location ?? data.location.default())
+      return id ? data.session.get(id)?.location : (props.location ?? data.location.default())
     },
     undefined,
-    { equals: (a, b) => locationKey(a) === locationKey(b) },
+    { equals: (a, b) => (a === undefined || b === undefined ? a === b : locationKey(a) === locationKey(b)) },
   )
-  const baseKey = createMemo(() =>
-    JSON.stringify([locationKey(location()), data.location.vcs.info(location())?.branch.current]),
-  )
-  const selectedBase = () => memory.bases[baseKey()]
+  const baseKey = createMemo(() => {
+    const target = location()
+    return target ? JSON.stringify([locationKey(target), data.location.vcs.info(target)?.branch.current]) : ""
+  })
+  const selectedBase = () => (location() ? memory.bases[baseKey()] : undefined)
   const bases = new Map<string, ReturnType<typeof client.api.vcs.base>>()
   const [reportedBases, setReportedBases] = createSignal<ReadonlyMap<string, { ref: string; name: string } | null>>(
     new Map(),
@@ -62,6 +61,9 @@ export function InlineDiffSurface(props: { sessionID?: string; location?: Locati
       return result
     })
     bases.set(key, pending)
+    void pending.catch(() => {
+      if (bases.get(key) === pending) bases.delete(key)
+    })
     return pending
   }
   const diffInput = createMemo(() => {
@@ -69,14 +71,17 @@ export function InlineDiffSurface(props: { sessionID?: string; location?: Locati
     const id = sessionID()
     if (current === "turn" && id) return { mode: current, sessionID: id }
     const vcs = current === "turn" ? "branch" : current
+    const target = location()
+    if (!target) return undefined
     return {
       mode: vcs,
-      location: location(),
+      location: target,
       key: baseKey(),
       selected: needsBase(vcs) ? selectedBase() : undefined,
     }
   })
   const [diff, { refetch }] = createResource(diffInput, async (input) => {
+    if (!input) return { base: null, files: [] }
     if (input.mode === "turn") {
       return {
         base: null,
@@ -166,13 +171,16 @@ export function InlineDiffSurface(props: { sessionID?: string; location?: Locati
     ],
   }))
 
+  const waitingLocation = () => mode() !== "turn" && location() === undefined
   const sourceBase = () => {
+    if (!location()) return undefined
     const ref = selectedBase()
     return ref ? { name: ref, ref } : (reportedBases().get(baseKey()) ?? undefined)
   }
-  const result = () => (diff.error || diff.loading ? undefined : diff())
+  const result = () => (diff.error || diff.loading || waitingLocation() ? undefined : diff())
   const sourceDetail = () => {
     if (mode() === "turn") return diff.error ? "Diff unavailable" : undefined
+    if (waitingLocation()) return "Resolving diff…"
     if (mode() === "working") return "vs HEAD"
     if (diff.error) return "Base or diff unavailable"
     if (!result()) return "Resolving diff…"
@@ -186,7 +194,7 @@ export function InlineDiffSurface(props: { sessionID?: string; location?: Locati
       <DiffViewerContent
         context={context}
         files={result()?.files ?? []}
-        loading={diff.loading}
+        loading={diff.loading || waitingLocation()}
         error={diff.error}
         mode={mode()}
         sources={sources()}
@@ -213,7 +221,9 @@ export function InlineDiffSurface(props: { sessionID?: string; location?: Locati
           setMode(next)
         }}
         onChooseBase={() => {
-          const target = { ...location() }
+          const currentLocation = location()
+          if (!currentLocation) return
+          const target = { ...currentLocation }
           const key = baseKey()
           if (!memory.bases[key]) void loadBase(target, key).catch(() => {})
           subDialog.show(() => (

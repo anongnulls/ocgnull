@@ -184,6 +184,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       onCleanup(repository.subscribe(applyPreferences))
 
+      const argsModel = createMemo(() => (args.model ? parse(args.model) : undefined))
+
       const configuredModel = createMemo(() => {
         const entry = data.location.config
           .list(location.ref)
@@ -253,9 +255,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       function preferredSelection(model: ModelPreferenceModel): ModelSelection {
         const configured = agent.current()?.model
         const fallback = configuredModel()
+        const fromArgs = argsModel()
         const preferred = preferences.variant[modelPreferenceKey(model)]
         const variant = normalizeModelVariant(
-          preferred ??
+          (fromArgs?.providerID === model.providerID && fromArgs.modelID === model.modelID
+            ? fromArgs.variant
+            : undefined) ??
+            preferred ??
             (configured?.providerID === model.providerID && configured.id === model.modelID
               ? configured.variant
               : undefined) ??

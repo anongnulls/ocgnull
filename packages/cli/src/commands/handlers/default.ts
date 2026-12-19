@@ -186,7 +186,7 @@ export default Runtime.handler(Commands, (input) =>
           : undefined,
       },
       args: {
-        continue: input.continue,
+        continue: session === undefined ? input.continue : false,
         sessionID: sessionExists ? session : undefined,
         newSessionID: sessionExists ? undefined : session,
         fork: input.fork,

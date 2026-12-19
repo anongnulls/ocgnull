@@ -284,7 +284,14 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
     const index = child.frames.findIndex((item) => item.key === key)
     if (index === -1) {
       child.frames.push({ key, commit })
-      if (child.frames.length > CHILD_FRAME_LIMIT) child.frames.splice(0, child.frames.length - CHILD_FRAME_LIMIT)
+      // Hidden reasoning gets its own allowance so it cannot evict visible child output; both stay ordered.
+      const hidden = commit.kind === "reasoning"
+      let count = 0
+      for (const item of child.frames) if ((item.commit.kind === "reasoning") === hidden) count += 1
+      if (count > CHILD_FRAME_LIMIT) {
+        const remove = child.frames.findIndex((item) => (item.commit.kind === "reasoning") === hidden)
+        if (remove !== -1) child.frames.splice(remove, 1)
+      }
       return
     }
     child.frames[index] = { key, commit }

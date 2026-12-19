@@ -164,6 +164,7 @@ type State = {
   finishedTools: Set<string>
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
+  renderedText: Map<string, number>
   skillMessages: Set<string>
   instructionMessages: Set<string>
   runningShells: Map<string, string>
@@ -403,6 +404,8 @@ function eventIDFromMessage(id: SessionMessage.ID) {
   return Event.ID.make(id.replace(/^msg_/, "evt_"))
 }
 
+const AUTO_REPLY_MAX_ATTEMPTS = 3
+const SETTLEMENT_MESSAGE_LIMIT = 200
 const catalogEvents = new Set([
   "provider.updated",
   "model.updated",
@@ -524,6 +527,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     finishedTools: new Set(),
     toolMessages: new Set(),
     quietText: new Map(),
+    renderedText: new Map(),
     skillMessages: new Set(),
     instructionMessages: new Set(),
     runningShells: new Map(),
@@ -584,31 +588,32 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
 
   const autoApproved = new Set<string>()
-  const autoFailed = new Set<string>()
+  const autoAttempts = new Map<string, number>()
   const autoReply = (request: PermissionRequest) => {
     if (!input.autoAccept?.()) return false
     if (request.metadata?.required === true) return false
     if (autoApproved.has(request.id)) return true
-    if (autoFailed.has(request.id)) return false
+    const attempts = autoAttempts.get(request.id) ?? 0
+    if (attempts >= AUTO_REPLY_MAX_ATTEMPTS) return false
+    autoAttempts.set(request.id, attempts + 1)
     autoApproved.add(request.id)
     void sdk.permission
       .reply({ sessionID: request.sessionID, decision: "once", requestID: request.id })
       .catch((error) => {
         autoApproved.delete(request.id)
-        autoFailed.add(request.id)
         input.onAutoAcceptError?.(error)
-        syncBlockers()
       })
     return true
   }
   const blockerPermission = () => {
     const descendant = subagents.snapshot()
+    let manual: PermissionRequest | undefined
     for (const request of [...state.permissions, ...descendant.permissions]) {
       if (autoApproved.has(request.id)) continue
       if (autoReply(request)) continue
-      return request
+      manual ??= request
     }
-    return undefined
+    return manual
   }
 
   const reportProgramStatus = () => {
@@ -772,13 +777,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (flush) flushGroup(output)
     return output
   }
-  const write = (
-    commits: StreamCommit[],
+  const emitOutput = (
+    output: StreamCommit[],
     patch?: Pick<FooterPatch, "phase" | "status" | "usage" | "tps">,
-    flush = false,
   ) => {
     if (state.closed || controller.signal.aborted || input.footer.isClosed) return
-    const output = processCommits(commits, flush || patch?.phase === "idle")
     if (!state.initial && state.buffered === undefined)
       output.forEach((commit) => {
         if (!commit.messageID || !commit.partID || (commit.kind !== "assistant" && commit.kind !== "reasoning")) {
@@ -796,6 +799,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       { commits: output, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
     )
     reportProgramStatus()
+  }
+  const write = (
+    commits: StreamCommit[],
+    patch?: Pick<FooterPatch, "phase" | "status" | "usage" | "tps">,
+    flush = false,
+  ) => {
+    if (state.closed || controller.signal.aborted || input.footer.isClosed) return
+    emitOutput(processCommits(commits, flush || patch?.phase === "idle"), patch)
   }
 
   let syncedPending: string[] | undefined
@@ -912,6 +923,13 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.quietText.delete(messageID)
   }
 
+  const textRenderKey = (messageID: string, partID: string) => `${messageID}\u0000${partID}`
+  const renderedTextLength = (messageID: string, partID: string) =>
+    state.renderedText.get(textRenderKey(messageID, partID)) ?? 0
+  const markRenderedText = (messageID: string, partID: string, length: number) => {
+    state.renderedText.set(textRenderKey(messageID, partID), length)
+  }
+
   const bufferQuietText = (messageID: string, partID: string, text: string, replace: boolean) => {
     if (!text || state.toolMessages.has(messageID)) return
     const parts = state.quietText.get(messageID) ?? []
@@ -928,18 +946,21 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     const parts = state.quietText.get(messageID)
     state.quietText.delete(messageID)
     if (!parts || state.toolMessages.has(messageID)) return
-    write(
-      parts
-        .filter((part) => part.text)
-        .map((part) => ({
-          kind: "assistant" as const,
-          source: "assistant" as const,
-          text: part.text,
-          phase: "progress" as const,
-          messageID,
-          partID: part.partID,
-        })),
-    )
+    const commits = parts.flatMap((part) => {
+      const seen = renderedTextLength(messageID, part.partID)
+      const text = part.text.slice(seen)
+      if (!text) return []
+      markRenderedText(messageID, part.partID, part.text.length)
+      return [{
+        kind: "assistant" as const,
+        source: "assistant" as const,
+        text,
+        phase: "progress" as const,
+        messageID,
+        partID: part.partID,
+      }]
+    })
+    if (commits.length) write(commits)
   }
 
   const toolExpansionOverride = (messageID: string, partID: string): boolean | undefined => {
@@ -1126,17 +1147,20 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         const fragment = fragmentRef(message.id, "text", textOrdinal++)
         const visible = render && (showTools() || !hasTools)
         const update = state.fragments.project(fragment, item.text, visible)
-        if (visible && item.text.length > update.previous.length)
-          write([
-            {
-              kind: "assistant",
-              source: "assistant",
-              text: item.text.slice(update.previous.length),
-              phase: "progress",
-              messageID: message.id,
-              partID: fragment.partID,
-            },
-          ])
+        if (visible) {
+          if (item.text.length > update.previous.length)
+            write([
+              {
+                kind: "assistant",
+                source: "assistant",
+                text: item.text.slice(update.previous.length),
+                phase: "progress",
+                messageID: message.id,
+                partID: fragment.partID,
+              },
+            ])
+          markRenderedText(message.id, fragment.partID, item.text.length)
+        }
         continue
       }
       if (item.type === "reasoning") {
@@ -1173,8 +1197,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
   }
 
-  const projectedMessages = async (client: OpenCodeClient, signal: AbortSignal) => {
-    const limit = input.replayLimit ?? 200
+  const projectedMessages = async (
+    client: OpenCodeClient,
+    signal: AbortSignal,
+    limit = input.replayLimit ?? 200,
+  ) => {
     const listed: SessionMessageInfo[] = []
     let cursor: string | undefined
     while (true) {
@@ -1215,7 +1242,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
 
   const settleSession = async (initial: OpenCodeClient) => {
     const client = await waitForSession(initial)
-    for (const message of await projectedMessages(client, controller.signal)) renderMessage(message, true)
+    for (const message of await projectedMessages(client, controller.signal, SETTLEMENT_MESSAGE_LIMIT))
+      renderMessage(message, true)
     paintIdle(blockerStatus(state.view))
     await input.footer.idle()
   }
@@ -1276,6 +1304,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       input.location ? client.shell.list({ location: input.location }, options).then((result) => result.data).catch(() => []) : Promise.resolve([]),
     ])
     if (!current(attempt)) return
+    if (pendingGroup) {
+      const unflushed: StreamCommit[] = []
+      flushGroup(unflushed)
+      if (unflushed.length) emitOutput(unflushed)
+    }
     pendingGroup = undefined
     state.pending = new Map(
       pending.flatMap((item) => {
@@ -1538,6 +1571,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           partID: fragment.partID,
         },
       ])
+      markRenderedText(
+        event.data.assistantMessageID,
+        fragment.partID,
+        state.fragments.value(fragment)?.length ?? event.data.delta.length,
+      )
       return
     }
     if (event.type === "session.text.ended") {
@@ -1560,6 +1598,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
             partID: update.partID,
           },
         ])
+      markRenderedText(event.data.assistantMessageID, update.partID, event.data.text.length)
       return
     }
     if (event.type === "session.reasoning.started") {
@@ -1699,7 +1738,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (event.type === "permission.replied") {
       state.permissions = state.permissions.filter((item) => item.id !== event.data.requestID)
       autoApproved.delete(event.data.requestID)
-      autoFailed.delete(event.data.requestID)
+      autoAttempts.delete(event.data.requestID)
       pruneToolSources()
       syncBlockers()
       return
@@ -1921,6 +1960,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     await ready
   } catch (error) {
     offFooterClose()
+    input.onProgramStatus?.([])
     controller.abort()
     await connection.catch(() => {})
     await settleHydration()
@@ -2040,6 +2080,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.finishedTools.clear()
       state.toolMessages.clear()
       state.quietText.clear()
+      state.renderedText.clear()
       state.skillMessages.clear()
       state.instructionMessages.clear()
       state.shellCommands.clear()
@@ -2080,6 +2121,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
             if (restored.type === "append") {
               if (restored.suffix)
                 input.footer.append(restored.suffix === text ? row.commit : { ...row.commit, text: restored.suffix })
+              if (row.commit.kind === "assistant") markRenderedText(row.commit.messageID, row.commit.partID, text.length)
               continue
             }
           }
@@ -2089,6 +2131,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
             input.footer.append(row.commit)
             continue
           }
+          if (row.commit.instruction && row.commit.messageID && state.instructionMessages.has(row.commit.messageID))
+            continue
+          if (
+            row.commit.group?.kind === "instructions" &&
+            row.commit.messageID &&
+            state.instructionMessages.has(row.commit.messageID)
+          )
+            continue
           if (row.commit.messageID && state.messageIDs.has(row.commit.messageID)) continue
           input.footer.append(row.commit)
         }

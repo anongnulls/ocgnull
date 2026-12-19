@@ -25,6 +25,17 @@ test("uses the advertised remote link when no loopback listener is available", (
   expect(primaryPairingLink(undefined)).toBeUndefined()
 })
 
+test("does not pick localhost when the connected server is remote", () => {
+  const info = pairingInfo(
+    { urls: ["http://127.0.0.1:4096", "https://remote.example:8443"] },
+    { code: "abc123", expires_in: 600 },
+    { local: false },
+  )
+  expect(info.localhost).toBeUndefined()
+  expect(info.loopback).toBeTrue()
+  expect(primaryPairingLink(info)).toBe("https://remote.example:8443/auth/connect/abc123")
+})
+
 test("copy and open failures surface error notifications", async () => {
   const notices: Array<{ message: string; variant: string }> = []
   const url = "http://localhost:4096/auth/connect/abc123"

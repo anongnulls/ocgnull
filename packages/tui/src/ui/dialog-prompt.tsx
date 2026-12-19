@@ -2,7 +2,7 @@ import { TextareaRenderable } from "@opentui/core"
 import { Keymap } from "../context/keymap"
 import { useTextCursor, useTheme } from "../context/theme"
 import { DialogButtons, DialogFooter, DialogHeader, DialogLayout, useDialog, type DialogSize } from "./dialog"
-import { Show, createEffect, createSignal, onMount, type JSX } from "solid-js"
+import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Spinner } from "../component/spinner"
 import { useCursorStyle, useNewDesigns } from "../config"
 import { useRenderer } from "@opentui/solid"
@@ -41,33 +41,60 @@ export function DialogPrompt(props: DialogPromptProps) {
   const cursorStyle = useCursorStyle()
   const newDesigns = useNewDesigns()
   const [textareaTarget, setTextareaTarget] = createSignal<TextareaRenderable>()
+  const keymap = Keymap.use()
   let textarea: TextareaRenderable
   const initial = props.value ?? ""
   let raw = initial
   let display = props.mask ? "•".repeat(initial.length) : initial
   let masking = false
+  type MaskSnapshot = { raw: string; cursor: number }
+  let undoStack: MaskSnapshot[] = []
+  let redoStack: MaskSnapshot[] = []
 
   function confirm() {
     if (props.busy) return
     props.onConfirm?.(props.mask ? raw : textarea.plainText)
   }
 
+  function maskCursor() {
+    if (!textarea || textarea.isDestroyed) return raw.length
+    const cell = Math.max(0, textarea.cursorOffset)
+    const index = textarea.editBuffer?.cellOffsetToStringIndex?.(cell) ?? cell
+    return Math.max(0, Math.min(index, raw.length))
+  }
+
+  function applyMask(nextRaw: string, cursor: number) {
+    raw = nextRaw
+    display = "•".repeat(raw.length)
+    masking = true
+    textarea.setText(display)
+    textarea.cursorOffset = Math.min(cursor, display.length)
+    masking = false
+  }
+
   function maskChange(next: string) {
     if (!props.mask || !textarea || textarea.isDestroyed || masking) return
     if (next === display) return
     const previous = display
-    const cursor = Math.max(0, Math.min(textarea.cursorOffset, next.length))
+    const previousRaw = raw
+    const cell = Math.max(0, textarea.cursorOffset)
+    const converted = textarea.editBuffer?.cellOffsetToStringIndex?.(cell) ?? cell
+    const cursor = Math.max(0, Math.min(converted, next.length))
     let rawNext: string | undefined
+    let rawCursor = cursor
+    let previousCursor = cursor
     if (next.length < previous.length) {
       const removed = previous.length - next.length
       if (next === previous.slice(0, cursor) + previous.slice(cursor + removed)) {
-        rawNext = raw.slice(0, cursor) + raw.slice(cursor + removed)
+        rawNext = previousRaw.slice(0, cursor) + previousRaw.slice(cursor + removed)
+        previousCursor = Math.min(previousRaw.length, cursor + removed)
       }
     } else if (next.length > previous.length) {
       const inserted = next.length - previous.length
       const start = Math.max(0, cursor - inserted)
       if (next === previous.slice(0, start) + next.slice(start, cursor) + previous.slice(start)) {
-        rawNext = raw.slice(0, start) + next.slice(start, cursor) + raw.slice(start)
+        rawNext = previousRaw.slice(0, start) + next.slice(start, cursor) + previousRaw.slice(start)
+        previousCursor = start
       }
     }
     if (rawNext === undefined) {
@@ -81,24 +108,62 @@ export function DialogPrompt(props: DialogPromptProps) {
       )
         suffix += 1
       const inserted = next.slice(prefix, next.length - suffix)
-      rawNext = raw.slice(0, prefix) + inserted + raw.slice(raw.length - suffix)
+      rawNext = previousRaw.slice(0, prefix) + inserted + previousRaw.slice(previousRaw.length - suffix)
+      previousCursor = prefix
+      rawCursor = prefix + inserted.length
     }
-    raw = rawNext
-    display = "•".repeat(raw.length)
-    masking = true
-    textarea.setText(display)
-    textarea.cursorOffset = Math.min(cursor, display.length)
-    masking = false
+    undoStack.push({ raw: previousRaw, cursor: previousCursor })
+    redoStack = []
+    applyMask(rawNext, rawCursor)
+  }
+
+  function undoMasked() {
+    if (!props.mask || !textarea || textarea.isDestroyed) return
+    const previous = undoStack.pop()
+    if (!previous) return
+    redoStack.push({ raw, cursor: maskCursor() })
+    applyMask(previous.raw, previous.cursor)
+  }
+
+  function redoMasked() {
+    if (!props.mask || !textarea || textarea.isDestroyed) return
+    const next = redoStack.pop()
+    if (!next) return
+    undoStack.push({ raw, cursor: maskCursor() })
+    applyMask(next.raw, next.cursor)
   }
 
   const handle = {
     setValue(value: string) {
       raw = value
       display = props.mask ? "•".repeat(value.length) : value
+      undoStack = []
+      redoStack = []
+      masking = true
       textarea.setText(display)
+      masking = false
       textarea.gotoLineEnd()
     },
   }
+
+  onCleanup(
+    keymap.intercept(
+      "key",
+      ({ event, consume }) => {
+        if (!props.mask || props.busy || !textarea || textarea.isDestroyed) return
+        if (keymap.matches(event, "input.undo")) {
+          consume()
+          undoMasked()
+          return
+        }
+        if (keymap.matches(event, "input.redo")) {
+          consume()
+          redoMasked()
+        }
+      },
+      { priority: 200 },
+    ),
+  )
 
   const extraActions = () =>
     (props.actions ?? []).map((action) => ({

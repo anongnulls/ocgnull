@@ -402,6 +402,7 @@ export class RunFooter implements FooterApi {
           get children() {
             const view = createComponent(RunFooterView, {
               directory: options.directory,
+              clipboard: options.clipboard,
               state: footer.state,
               startup: footer.startup,
               view: footer.view,

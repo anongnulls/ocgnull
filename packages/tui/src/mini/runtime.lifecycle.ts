@@ -230,7 +230,8 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     }
     titleOwned = true
     if (!currentTitle || isFallbackTitle(currentTitle)) {
-      setTerminalTitle(renderer, path.win32.basename(input.getDirectory()) || "Session")
+      const basename = input.host.platform === "win32" ? path.win32.basename : path.posix.basename
+      setTerminalTitle(renderer, basename(input.getDirectory()) || "Session")
       return
     }
     const chars = Array.from(currentTitle)

@@ -5,7 +5,7 @@ import type { JobInfo, LocationRef, PluginInfo, SessionInfo } from "@opencode/cl
 import type { Plugin } from "@opencode/plugin/tui"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { useClient } from "../context/client"
-import { useData } from "../context/data"
+import { useData, locationKey } from "../context/data"
 import { useRoute } from "../context/route"
 import { useConfig } from "../config"
 import { useTheme } from "../context/theme"
@@ -296,7 +296,13 @@ export function InlineTerminalSurface(props: {
   })
 
   const entries = () => terminals.get(props.sessionID).terminals
-  const selectedID = () => terminals.get(props.sessionID).selectedTerminalID ?? props.initialPtyID ?? entries().at(-1)?.id
+  const selectedID = () => {
+    const list = entries()
+    const stored = terminals.get(props.sessionID).selectedTerminalID
+    if (stored && list.some((item) => item.id === stored)) return stored
+    if (props.initialPtyID && list.some((item) => item.id === props.initialPtyID)) return props.initialPtyID
+    return list.at(-1)?.id
+  }
   const current = () => entries().find((item) => item.id === selectedID())
   const fail = (cause: unknown) => {
     const message = errorMessage(cause)
@@ -395,7 +401,10 @@ export function InlineTerminalListSurface(props: {
   const toast = useToast()
   const dialog = useDialog()
   const client = useClient()
+  const route = useRoute()
   let disposed = false
+  const activeSession = () =>
+    !disposed && route.data.type === "session" && route.data.sessionID === props.sessionID
   onCleanup(() => {
     disposed = true
   })
@@ -410,11 +419,12 @@ export function InlineTerminalListSurface(props: {
   )
 
   const open = async (ptyID?: string) => {
-    if (disposed) return
+    if (!activeSession()) return
     if (ptyID) {
       await terminals.selectTerminal(props.sessionID, ptyID).catch(() => undefined)
-      if (disposed) return
+      if (!activeSession()) return
     }
+    if (!activeSession()) return
     dialog.clear()
     props.nav.open("terminal", { ptyID })
   }
@@ -599,13 +609,15 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
   const [detail, setDetail] = createSignal<{ title: string; error: string; source?: string; context?: string }>()
   const [checking, setChecking] = createSignal(false)
   const location = () => props.location ?? data.location.default()
+  const locationScope = createMemo(() => locationKey(location()))
 
   const [loadError, setLoadError] = createSignal("")
   const [server, { refetch, mutate }] = createResource(
-    () => location().directory,
-    (directory) =>
-      client.api.plugin
-        .list({ location: { directory } })
+    () => locationScope(),
+    () => {
+      const target = location()
+      return client.api.plugin
+        .list({ location: target })
         .then((result) => {
           setLoadError("")
           return result.data
@@ -613,7 +625,8 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
         .catch((cause: unknown) => {
           setLoadError(errorMessage(cause))
           return [] as PluginInfo[]
-        }),
+        })
+    },
   )
 
   const externalPlugins = createMemo(() => config.data.plugins ?? [])
@@ -666,10 +679,14 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
 
   const check = () => {
     if (checking()) return
+    const target = location()
+    const scope = locationKey(target)
     setChecking(true)
     client.api.plugin
-      .check({ location: location() })
-      .then((result) => mutate(result.data))
+      .check({ location: target })
+      .then((result) => {
+        if (locationKey(location()) === scope) mutate(result.data)
+      })
       .catch((cause: unknown) => toast.show({ variant: "error", message: errorMessage(cause) }))
       .finally(() => setChecking(false))
   }
@@ -829,12 +846,19 @@ export function InlineShellsSurface(props: { sessionID: string; onClose: () => v
   const client = useClient()
   const dialog = useDialog()
   const toast = useToast()
-  const [result] = createResource(
+  const theme = useTheme()
+  const [error, setError] = createSignal("")
+  const [result, { refetch }] = createResource(
     () => props.sessionID,
     async (sessionID) => {
+      setError("")
       const session = data.session.get(sessionID)
       const location = session?.location ?? data.location.default()
-      await data.shell.sync(location).catch(() => undefined)
+      try {
+        await data.shell.sync(location)
+      } catch (cause) {
+        setError(errorMessage(cause))
+      }
       return true
     },
   )
@@ -868,7 +892,20 @@ export function InlineShellsSurface(props: { sessionID: string; onClose: () => v
           dialog.replace(() => <DialogShellOutput shell={shell} location={shell.location} />, undefined, { size: "xlarge" })
         }
       }}
+      footer={
+        error() ? (
+          <text fg={theme.text.feedback.error.base}>Could not load running shells: {error()}</text>
+        ) : undefined
+      }
       actions={[
+        {
+          title: "retry running shells",
+          command: "shells.retry",
+          selection: "none",
+          bind: "r",
+          hidden: !error(),
+          onTrigger: () => void refetch(),
+        },
         {
           title: "kill shell",
           command: "shell.kill",
@@ -884,11 +921,18 @@ export function InlineScriptsSurface(props: { sessionID: string; onClose: () => 
   const data = useData()
   const client = useClient()
   const toast = useToast()
-  const [result] = createResource(
+  const theme = useTheme()
+  const [error, setError] = createSignal("")
+  const [result, { refetch }] = createResource(
     () => props.sessionID,
     async (sessionID) => {
+      setError("")
       if (data.session.get(sessionID)?.parentID) return []
-      await data.job.sync(sessionID).catch(() => undefined)
+      try {
+        await data.job.sync(sessionID)
+      } catch (cause) {
+        setError(errorMessage(cause))
+      }
       return data.job.list(sessionID).filter((job) => job.kind === "codemode" && job.sessionID === sessionID)
     },
   )
@@ -919,7 +963,20 @@ export function InlineScriptsSurface(props: { sessionID: string; onClose: () => 
       options={options()}
       onCancel={props.onClose}
       onSelect={() => {}}
+      footer={
+        error() ? (
+          <text fg={theme.text.feedback.error.base}>Could not load running scripts: {error()}</text>
+        ) : undefined
+      }
       actions={[
+        {
+          title: "retry running scripts",
+          command: "scripts.retry",
+          selection: "none",
+          bind: "r",
+          hidden: !error(),
+          onTrigger: () => void refetch(),
+        },
         {
           title: "cancel script",
           command: "script.cancel",
