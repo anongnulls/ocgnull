@@ -195,6 +195,7 @@ export function RunPermissionBody(props: {
     }
 
     setState(createPermissionBodyState(props.request))
+    setError("")
   })
 
   const shift = (dir: -1 | 1) => {
@@ -208,6 +209,7 @@ export function RunPermissionBody(props: {
   })
 
   const submit = async (next: PermissionReply) => {
+    const requestID = props.request.id
     setError("")
     setState((prev) => ({
       ...prev,
@@ -217,10 +219,15 @@ export function RunPermissionBody(props: {
     try {
       await props.onReply(next)
     } catch (cause) {
-      setState((prev) => ({
-        ...prev,
-        submitting: false,
-      }))
+      if (props.request.id !== requestID) return
+      setState((prev) =>
+        prev.requestID === requestID
+          ? {
+              ...prev,
+              submitting: false,
+            }
+          : prev,
+      )
       setError(cause instanceof Error ? cause.message : "Could not send the permission response")
     }
   }

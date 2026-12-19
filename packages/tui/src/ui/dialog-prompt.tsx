@@ -56,23 +56,38 @@ export function DialogPrompt(props: DialogPromptProps) {
     if (!props.mask || !textarea || textarea.isDestroyed || masking) return
     if (next === display) return
     const previous = display
-    let prefix = 0
-    while (prefix < previous.length && prefix < next.length && previous[prefix] === next[prefix]) prefix += 1
-    let suffix = 0
-    while (
-      suffix < previous.length - prefix &&
-      suffix < next.length - prefix &&
-      previous[previous.length - 1 - suffix] === next[next.length - 1 - suffix]
-    )
-      suffix += 1
-    const inserted = next.slice(prefix, next.length - suffix)
-    raw = raw.slice(0, prefix) + inserted + raw.slice(raw.length - suffix)
-    const masked = "•".repeat(Math.min(raw.length, 4096))
-    if (raw.length > 4096) raw = raw.slice(0, 4096)
-    display = masked
+    const cursor = Math.max(0, Math.min(textarea.cursorOffset, next.length))
+    let rawNext: string | undefined
+    if (next.length < previous.length) {
+      const removed = previous.length - next.length
+      if (next === previous.slice(0, cursor) + previous.slice(cursor + removed)) {
+        rawNext = raw.slice(0, cursor) + raw.slice(cursor + removed)
+      }
+    } else if (next.length > previous.length) {
+      const inserted = next.length - previous.length
+      const start = Math.max(0, cursor - inserted)
+      if (next === previous.slice(0, start) + next.slice(start, cursor) + previous.slice(start)) {
+        rawNext = raw.slice(0, start) + next.slice(start, cursor) + raw.slice(start)
+      }
+    }
+    if (rawNext === undefined) {
+      let prefix = 0
+      while (prefix < previous.length && prefix < next.length && previous[prefix] === next[prefix]) prefix += 1
+      let suffix = 0
+      while (
+        suffix < previous.length - prefix &&
+        suffix < next.length - prefix &&
+        previous[previous.length - 1 - suffix] === next[next.length - 1 - suffix]
+      )
+        suffix += 1
+      const inserted = next.slice(prefix, next.length - suffix)
+      rawNext = raw.slice(0, prefix) + inserted + raw.slice(raw.length - suffix)
+    }
+    raw = rawNext
+    display = "•".repeat(raw.length)
     masking = true
-    textarea.setText(masked)
-    textarea.cursorOffset = Math.min(prefix + inserted.length, masked.length)
+    textarea.setText(display)
+    textarea.cursorOffset = Math.min(cursor, display.length)
     masking = false
   }
 

@@ -19,6 +19,13 @@ async function mountPrompt(input: {
   keybinds: Partial<TuiKeybind.Keybinds>
   cursor?: Config.Info["cursor"]
   service?: Config.Interface
+  value?: string
+  mask?: boolean
+  actions?: Array<{
+    title: string
+    command: string
+    onTrigger: (prompt: { setValue: (value: string) => void }) => void
+  }>
   onConfirm: (value: string) => void
 }) {
   const state = path.join(input.root, "state")
@@ -35,6 +42,7 @@ async function mountPrompt(input: {
     ])
 
   let config: ReturnType<typeof Config.useConfig> | undefined
+  let dispatch: ReturnType<typeof Keymap.use>["dispatch"] | undefined
 
   function Harness() {
     const resolvedConfig = createTuiResolvedConfig({
@@ -45,8 +53,18 @@ async function mountPrompt(input: {
 
     function Prompt() {
       config = Config.useConfig()
-      onCleanup(Keymap.use().mode.push("modal"))
-      return <DialogPrompt title="Rename Session" value="draft" onConfirm={input.onConfirm} />
+      const keymap = Keymap.use()
+      dispatch = keymap.dispatch
+      onCleanup(keymap.mode.push("modal"))
+      return (
+        <DialogPrompt
+          title="Rename Session"
+          value={input.value ?? "draft"}
+          mask={input.mask}
+          actions={input.actions}
+          onConfirm={input.onConfirm}
+        />
+      )
     }
 
     return (
@@ -80,6 +98,10 @@ async function mountPrompt(input: {
     get config() {
       if (!config) throw new Error("expected config context")
       return config
+    },
+    dispatch(command: string) {
+      if (!dispatch) throw new Error("expected keymap dispatch")
+      dispatch(command)
     },
     async cleanup() {
       app.renderer.destroy()
@@ -242,6 +264,137 @@ test("dialog prompt renders block cursor and survives cursor hot reloads", async
     })
     await prompt.app.renderOnce()
     expect(textarea.cursorStyle).toMatchObject({ style: "block", blinking: false })
+  } finally {
+    await prompt.cleanup()
+  }
+})
+test("dialog prompt masks typed and pasted credentials and submits the raw value", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "",
+    mask: true,
+    onConfirm: (value) => confirmed.push(value),
+  })
+
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+
+    await prompt.app.mockInput.typeText("aaaa")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("••••")
+
+    await prompt.app.mockInput.pasteBracketedText("pasted")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("••••••••••")
+
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["aaaapasted"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+
+test("dialog prompt mask edits at the cursor and removes selections", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "abcdef",
+    mask: true,
+    onConfirm: (value) => confirmed.push(value),
+  })
+
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    expect(textarea.plainText).toBe("••••••")
+
+    prompt.app.mockInput.pressArrow("left")
+    prompt.app.mockInput.pressArrow("left")
+    prompt.app.mockInput.pressBackspace()
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("•••••")
+
+    await prompt.app.mockInput.typeText("XY")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("•••••••")
+
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["abcXYef"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+
+test("dialog prompt mask removes a selected credential range", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "abcdef",
+    mask: true,
+    onConfirm: (value) => confirmed.push(value),
+  })
+
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    expect(textarea.plainText).toBe("••••••")
+
+    prompt.app.mockInput.pressArrow("left", { shift: true })
+    await prompt.app.renderOnce()
+    prompt.app.mockInput.pressArrow("left", { shift: true })
+    await prompt.app.renderOnce()
+    prompt.app.mockInput.pressBackspace()
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("••••")
+
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["abcd"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+
+test("dialog prompt setValue updates masked display and keeps the raw value", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "initial",
+    mask: true,
+    actions: [
+      {
+        title: "fill",
+        command: "test.fill",
+        onTrigger: (value) => value.setValue("replaced"),
+      },
+    ],
+    onConfirm: (value) => confirmed.push(value),
+  })
+
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    expect(textarea.plainText).toBe("•••••••")
+
+    prompt.dispatch("test.fill")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toBe("••••••••")
+
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual(["replaced"])
   } finally {
     await prompt.cleanup()
   }

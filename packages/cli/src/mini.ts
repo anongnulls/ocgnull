@@ -101,39 +101,14 @@ export async function runMini(input: MiniCommandInput) {
           fresh: target.fresh,
         }
       }
-      const create = (
-        client: OpenCodeClient,
-        next: {
-          location: { directory: string }
-          agent: string | undefined
-          model: Model
-          variant: string | undefined
+      const create = createReservedSessionTarget({
+        getReservedID: () => reservedID,
+        clearReservedID: () => {
+          reservedID = undefined
         },
-        signal?: AbortSignal,
-      ) => {
-        const id = reservedID
-        reservedID = undefined
-        return resolveSessionTarget({
-          client,
-          location: { directory: next.location.directory },
-          agent: next.agent,
-          environment,
-          ...(id ? { session: id } : {}),
-          model: next.model
-            ? { providerID: next.model.providerID, id: next.model.modelID, variant: next.variant }
-            : undefined,
-          prepare,
-          signal,
-        }).then((target) => ({
-          sessionID: target.session.id,
-          sessionTitle: target.session.title,
-          location: target.location,
-          model: target.model ? { providerID: target.model.providerID, modelID: target.model.id } : undefined,
-          variant: target.model?.variant,
-          agent: target.agent,
-          resume: false,
-        }))
-      }
+        environment,
+        prepare,
+      })
       const frontend = await frontendTask
       const headers = Service.headers(input.server.endpoint)
       const server = {
@@ -187,6 +162,48 @@ export async function runMini(input: MiniCommandInput) {
     if (error instanceof MiniInputError || (error instanceof Error && error.message === INTERACTIVE_INPUT_ERROR))
       fail(error.message)
     throw error
+  }
+}
+
+type CreateSessionInput = {
+  location: { directory: string }
+  agent: string | undefined
+  model: Model
+  variant: string | undefined
+}
+
+/** @internal Exported for reserved-session retry tests. */
+export function createReservedSessionTarget(input: {
+  getReservedID: () => string | undefined
+  clearReservedID: () => void
+  environment?: Readonly<Record<string, string>>
+  prepare: SessionTargetPreparation
+}) {
+  return (client: OpenCodeClient, next: CreateSessionInput, signal?: AbortSignal) => {
+    const id = input.getReservedID()
+    return resolveSessionTarget({
+      client,
+      location: { directory: next.location.directory },
+      agent: next.agent,
+      environment: input.environment,
+      ...(id ? { session: id } : {}),
+      model: next.model
+        ? { providerID: next.model.providerID, id: next.model.modelID, variant: next.variant }
+        : undefined,
+      prepare: input.prepare,
+      signal,
+    }).then((target) => {
+      input.clearReservedID()
+      return {
+        sessionID: target.session.id,
+        sessionTitle: target.session.title,
+        location: target.location,
+        model: target.model ? { providerID: target.model.providerID, modelID: target.model.id } : undefined,
+        variant: target.model?.variant,
+        agent: target.agent,
+        resume: false,
+      }
+    })
   }
 }
 

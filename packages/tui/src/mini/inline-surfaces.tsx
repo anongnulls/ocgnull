@@ -237,7 +237,7 @@ export function InlineSidebarSurface(props: {
             <box gap={1}>
               <box flexDirection="row" justifyContent="space-between">
                 <text fg={theme.text.base} attributes={TextAttributes.BOLD}>Getting started</text>
-                <text fg={theme.text.muted} onMouseUp={() => void updateDismissed((draft) => void (draft.dismissed = true)).catch(() => undefined)}>✕</text>
+                <text fg={theme.text.muted}>✕</text>
               </box>
               <text fg={theme.text.muted}>Connect a provider to use a local or hosted model.</text>
               <text fg={theme.text.base}>Connect provider (c) · dismiss (d)</text>
@@ -392,7 +392,7 @@ export function InlineTerminalListSurface(props: {
       await terminals.checked()
       if (!terminals.available()) return { available: false, terminals: [] }
       await terminals.refresh(sessionID)
-      return { available: true, terminals: terminals.get(sessionID).terminals }
+      return { available: true }
     },
   )
 
@@ -420,7 +420,7 @@ export function InlineTerminalListSurface(props: {
   }
 
   const options = createMemo((): DialogSelectOption<string>[] => {
-    const list = result()?.terminals ?? []
+    const list = terminals.get(props.sessionID).terminals
     const currentID = terminals.get(props.sessionID).selectedTerminalID
     return [
       {
@@ -443,39 +443,57 @@ export function InlineTerminalListSurface(props: {
 
   return (
     <Show
-      when={result()?.available !== false}
-      fallback={
-        <box padding={2}>
-          <text fg={theme.text.feedback.warning.base}>Persistent terminals are unavailable on this server.</text>
-        </box>
-      }
+      when={result() ?? result.error}
+      fallback={<box padding={2}><text fg={theme.text.muted}>Loading terminals…</text></box>}
     >
-      <DialogSelect<string>
-        title="Terminals"
-        options={options()}
-        onCancel={props.onClose}
-        onSelect={(option) => {
-          if (option.value === "new") void create()
-          else void open(option.value)
-        }}
-        actions={[
-          {
-            title: "new terminal",
-            command: "terminal.new",
-            selection: "none",
-            bind: "n",
-            onTrigger: () => void create(),
-          },
-          {
-            title: "delete terminal",
-            command: "terminal.delete",
-            bind: "x",
-            onTrigger: (option) => {
-              if (option.value !== "new") void remove(option.value)
-            },
-          },
-        ]}
-      />
+      <Show
+        when={!result.error}
+        fallback={
+          <box padding={2}>
+            <text fg={theme.text.feedback.error.base}>Could not load terminals: {errorMessage(result.error)}</text>
+          </box>
+        }
+      >
+        <Show
+          when={result()?.available !== false}
+          fallback={
+            <box padding={2}>
+              <text fg={theme.text.feedback.warning.base}>Persistent terminals are unavailable on this server.</text>
+            </box>
+          }
+        >
+          <DialogSelect<string>
+            title="Terminals"
+            options={options()}
+            onCancel={props.onClose}
+            onSelect={(option) => {
+              if (option.value === "new") {
+                if (result()?.available === true) void create()
+              } else void open(option.value)
+            }}
+            actions={[
+              {
+                title: "new terminal",
+                command: "terminal.new",
+                selection: "none",
+                bind: "n",
+                disabled: result()?.available !== true,
+                onTrigger: () => {
+                  if (result()?.available === true) void create()
+                },
+              },
+              {
+                title: "delete terminal",
+                command: "terminal.delete",
+                bind: "x",
+                onTrigger: (option) => {
+                  if (option.value !== "new") void remove(option.value)
+                },
+              },
+            ]}
+          />
+        </Show>
+      </Show>
     </Show>
   )
 }
@@ -563,13 +581,20 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
   const [checking, setChecking] = createSignal(false)
   const location = () => props.location ?? data.location.default()
 
+  const [loadError, setLoadError] = createSignal("")
   const [server, { refetch, mutate }] = createResource(
     () => location().directory,
     (directory) =>
       client.api.plugin
         .list({ location: { directory } })
-        .then((result) => result.data)
-        .catch(() => [] as PluginInfo[]),
+        .then((result) => {
+          setLoadError("")
+          return result.data
+        })
+        .catch((cause: unknown) => {
+          setLoadError(errorMessage(cause))
+          return [] as PluginInfo[]
+        }),
   )
 
   const externalPlugins = createMemo(() => config.data.plugins ?? [])
@@ -592,6 +617,18 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
           disabled: false,
         }
       }),
+      ...(loadError()
+        ? [
+            {
+              title: "Server plugin list unavailable: " + loadError(),
+              value: "server:error",
+              category: "Server plugins",
+              footer: "r retry",
+              footerColor: theme.text.feedback.error.base,
+              disabled: true,
+            },
+          ]
+        : []),
       ...(server() ?? []).map((plugin) => {
         const target = plugin.source.type === "package" ? plugin.source.target : plugin.source.type === "local" ? plugin.source.path : plugin.source.type
         const failed = plugin.state.status === "failed"
@@ -679,6 +716,14 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
           if (plugin.source.type === "package" && plugin.source.outdated) update(plugin)
         }}
         actions={[
+          {
+            title: "retry server plugin list",
+            command: "dialog.plugins.retry",
+            selection: "none",
+            bind: "r",
+            hidden: !loadError(),
+            onTrigger: () => void refetch(),
+          },
           {
             title: checking() ? "checking for updates" : "check for updates",
             command: "dialog.plugins.check",
@@ -771,10 +816,12 @@ export function InlineShellsSurface(props: { sessionID: string; onClose: () => v
       const session = data.session.get(sessionID)
       const location = session?.location ?? data.location.default()
       await data.shell.sync(location).catch(() => undefined)
-      return data.shell.listBySession(sessionID)
+      return true
     },
   )
-  const entries = createMemo(() => (result() ?? []).filter((shell) => shell.status === "running"))
+  const entries = createMemo(() =>
+    result() === undefined ? [] : data.shell.listBySession(props.sessionID).filter((shell) => shell.status === "running"),
+  )
   const options = createMemo((): DialogSelectOption<string>[] =>
     entries().map((shell) => ({
       title: shell.command.split("\n", 1)[0] ?? shell.command,
@@ -846,7 +893,7 @@ export function InlineScriptsSurface(props: { sessionID: string; onClose: () => 
       title="Running scripts"
       options={options()}
       onCancel={props.onClose}
-      onSelect={(option) => cancel(entries().find((job) => job.id === option.value))}
+      onSelect={() => {}}
       actions={[
         {
           title: "cancel script",

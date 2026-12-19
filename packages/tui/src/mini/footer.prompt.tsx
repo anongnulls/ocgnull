@@ -58,6 +58,7 @@ import { INLINE_SLASH_COMMANDS, lookupInlineCommand } from "./commands"
 import { parseFileLineRange, parseSlashHead, stripFileLineRange } from "../prompt/parse"
 import { Keymap } from "../context/keymap"
 import { realignEditorPromptParts, resolveEditorSlashValue } from "./prompt.editor"
+import { promptOffsetIndex } from "../prompt/display"
 import {
   FOOTER_COMPACT_WIDTH,
   FOOTER_MENU_ROWS,
@@ -182,6 +183,7 @@ export type PromptState = {
   onContentChange: () => void
   onSizeChange: () => void
   current: () => RunPrompt
+  cursor: () => number
   replacePrompt: (prompt: RunPrompt, cursor?: number) => void
   insertPreset: (input: { text?: string; skill?: string; mode?: "normal" | "shell"; prompt?: RunPrompt; append?: boolean }) => void
   bind: (area?: TextareaRenderable) => void
@@ -1135,6 +1137,15 @@ export function createPromptState(input: PromptInput): PromptState {
       return
     }
 
+    if (next.kind === "mention" && next.part.type === "skill") {
+      const skillID = next.part.id
+      if (parts.some((part) => part.type === "skill" && part.id === skillID)) {
+        hide()
+        area.focus()
+        return
+      }
+    }
+
     if (next.kind === "slash") {
       if (next.action === "editor") {
         void openEditor({
@@ -1205,19 +1216,17 @@ export function createPromptState(input: PromptInput): PromptState {
         value: text,
       }
     }
+    if (part.type === "skill") {
+      part.source = {
+        start: startOffset,
+        end: endOffset,
+        value: text,
+      }
+    }
     if (part.type === "file" && part.source?.text) {
       part.source.text.start = startOffset
       part.source.text.end = endOffset
       part.source.text.value = text
-    }
-
-    if (part.type === "skill") {
-      const existing = parts.some((item) => item.type === "skill" && item.id === part.id)
-      if (existing) {
-        hide()
-        area.focus()
-        return
-      }
     }
 
     if (part.type === "file") {
@@ -1511,7 +1520,6 @@ export function createPromptState(input: PromptInput): PromptState {
       const inline = head ? lookupInlineCommand(head.name) : undefined
       const localName = localSlashAction(next.text)
       if (inline?.promptAction === "editor") {
-        resetDraft()
         void openEditor({ value: resolveEditorSlashValue(next.text) })
         return
       }
@@ -1687,6 +1695,7 @@ export function createPromptState(input: PromptInput): PromptState {
       syncDraft()
       return promptCopy(draft)
     },
+    cursor: () => (area && !area.isDestroyed ? area.cursorOffset : draftCursor),
     replacePrompt: restore,
     insertPreset(value) {
       if (value.prompt) {
@@ -1697,20 +1706,21 @@ export function createPromptState(input: PromptInput): PromptState {
         const current = promptCopy(draft)
         if (current.parts.some((part) => part.type === "skill" && part.id === value.skill)) return
         const text = `@${value.skill}`
-        const start = area && !area.isDestroyed ? area.cursorOffset : measure(current.text)
+        const cursor = area && !area.isDestroyed ? area.cursorOffset : measure(current.text)
+        const start = promptOffsetIndex(current.text, cursor, renderer.widthMethod)
         const prefix = current.text.slice(0, start)
         const suffix = current.text.slice(start)
         const needsSpace = prefix.length > 0 && !/\s$/.test(prefix)
         const insertion = `${needsSpace ? " " : ""}${text}${suffix.startsWith(" ") || suffix.length === 0 ? " " : ""}`
         const shift = needsSpace ? 1 : 0
         const nextText = prefix + insertion + suffix
-        const partStart = start + shift
-        const partEnd = partStart + text.length
+        const partStart = cursor + shift
+        const partEnd = partStart + measure(text)
         const parts = [
           ...current.parts.map((part) => {
             if (part.type === "file" && part.source?.text) {
               const range = part.source.text
-              if (range.start >= start)
+              if (range.start >= cursor)
                 return {
                   ...part,
                   source: {
@@ -1724,7 +1734,7 @@ export function createPromptState(input: PromptInput): PromptState {
                 }
             }
             if (part.type !== "file" && part.source) {
-              if (part.source.start >= start)
+              if (part.source.start >= cursor)
                 return {
                   ...part,
                   source: {

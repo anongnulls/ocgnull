@@ -35,8 +35,8 @@ export function DialogMessage(props: {
           value: "message.jump",
           description: "view message in session",
           onSelect: (dialog) => {
-            if (props.onJump) void Promise.resolve(props.onJump(props.messageID)).catch(toast.error)
             dialog.clear()
+            if (props.onJump) void Promise.resolve(props.onJump(props.messageID)).catch(toast.error)
           },
         },
         {

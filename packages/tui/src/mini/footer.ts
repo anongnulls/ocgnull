@@ -248,6 +248,7 @@ export class RunFooter implements FooterApi {
   private overlayOpen = false
   private tuiConfig: Accessor<RunTuiConfig>
   private setTuiConfig: Setter<RunTuiConfig>
+  private configGeneration = 0
 
   private createScrollback(wrote: boolean): RunScrollbackStream {
     return new RunScrollbackStream(this.renderer, this.theme(), {
@@ -424,7 +425,7 @@ export class RunFooter implements FooterApi {
               miniSettings: footer.miniSettings,
               history: footer.history,
               promptInsert: footer.promptInsertSignal,
-              onInlineCommand: footer.handleInlineCommand,
+              onInlineCommand: options.inline ? footer.handleInlineCommand : undefined,
               onSubmit: footer.handlePrompt,
               onPermissionReply: footer.handlePermissionReply,
               onFormReply: footer.handleFormReply,
@@ -530,13 +531,17 @@ export class RunFooter implements FooterApi {
     return this.promptState()?.current()
   }
 
-  public replacePrompt(prompt: RunPrompt): void {
+  public replacePrompt(prompt: RunPrompt, cursor?: number): void {
     const state = this.promptState()
     if (!state) {
       this.setPromptInsertSignal({ id: ++this.promptInsertID, input: { prompt } })
       return
     }
-    state.replacePrompt(prompt)
+    state.replacePrompt(prompt, cursor)
+  }
+
+  public getPromptCursor(): number | undefined {
+    return this.promptState()?.cursor()
   }
 
   public submitPrompt(): void {
@@ -553,12 +558,13 @@ export class RunFooter implements FooterApi {
 
   public async setConfig(config: import("../config").Config.Resolved): Promise<void> {
     if (this.isClosed) return
+    const generation = ++this.configGeneration
     const settings = resolveMiniSettings(config)
     this.setTuiConfig(config)
     this.setMiniSettings(settings)
     this.scrollback.setMarkdown(() => this.miniSettings().markdown)
     const theme = await resolveRunTheme(this.renderer, config.theme, settings.mono, this.options.appearance)
-    if (this.isGone || this.isClosed) {
+    if (this.isGone || this.isClosed || generation !== this.configGeneration) {
       theme.block.syntax?.destroy()
       return
     }
@@ -568,11 +574,15 @@ export class RunFooter implements FooterApi {
     }
     this.flush()
     this.flushing = this.flushing.then(async () => {
-      if (this.isGone || this.isClosed) {
+      if (this.isGone || this.isClosed || generation !== this.configGeneration) {
         theme.block.syntax?.destroy()
         return
       }
       await this.scrollback.setMono(settings.mono)
+      if (this.isGone || this.isClosed || generation !== this.configGeneration) {
+        theme.block.syntax?.destroy()
+        return
+      }
       batch(() => {
         this.applyTheme(theme)
         this.options.onMonoChange?.(settings.mono)

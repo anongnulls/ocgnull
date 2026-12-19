@@ -26,7 +26,13 @@ async function setup(options: {
     externalOutputMode: "capture-stdout",
     bufferedOutput: "memory",
   })
-  const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
+  const requests: string[] = []
+  const fixtureFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+    requests.push(url)
+    throw new Error("unexpected inline fixture request: " + url)
+  }) as unknown as typeof globalThis.fetch
+  const sdk = OpenCode.make({ baseUrl: "https://opencode.test", fetch: fixtureFetch })
   // Keep the event stream pending; this fixture exercises the mounted inline providers without a live server.
   sdk.event.subscribe = (() => ({
     [Symbol.asyncIterator]() {
@@ -98,7 +104,7 @@ async function setup(options: {
   await app.renderOnce()
   await app.flush()
   controller = footer.inline
-  return { app, dir, footer, getController: () => footer!.inline, controller }
+  return { app, dir, footer, requests, getController: () => footer!.inline, controller }
 }
 
 test("mounts shared providers inside the split footer and opens full-height inline surfaces", async () => {
@@ -221,7 +227,36 @@ test("stats surface renders usage statistics in an inline overlay", async () => 
   }
 })
 
-test("session-scoped surfaces report missing sessions and find honors its experiment flag", async () => {
+test("session-scoped surfaces report missing sessions from home", async () => {
+  const fixture = await setup({ config: { experimental: { "session-find": true } } })
+  const { app, footer } = fixture
+  const overlays: Record<string, string> = {
+    find: "Find in session",
+    history: "History",
+    goal: "No goal is set",
+    sidebar: "Session sidebar",
+    terminal: "Terminals",
+    "terminal.list": "Terminals",
+  }
+  try {
+    await app.renderOnce()
+    for (const [name, overlay] of Object.entries(overlays)) {
+      expect(await footer.inline!.command(name, "")).toBe(true)
+      await app.flush()
+      await app.renderOnce()
+      const frame = app.captureCharFrame()
+      expect(frame).toContain("Open a session first")
+      expect(frame).not.toContain(overlay)
+      expect(app.renderer.footerHeight).toBeLessThan(24)
+    }
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
+test("session find reports when its experiment flag is disabled", async () => {
   const fixture = await setup()
   const { app, footer } = fixture
   try {
@@ -230,12 +265,6 @@ test("session-scoped surfaces report missing sessions and find honors its experi
     await app.flush()
     await app.renderOnce()
     expect(app.captureCharFrame()).toContain("Session find is disabled")
-    expect(await footer.inline!.command("history", "")).toBe(true)
-    expect(await footer.inline!.command("goal", "")).toBe(true)
-    expect(await footer.inline!.command("sidebar", "")).toBe(true)
-    expect(await footer.inline!.command("terminal", "")).toBe(true)
-    expect(await footer.inline!.command("terminal.list", "")).toBe(true)
-    await app.flush()
   } finally {
     await fixture.dir[Symbol.asyncDispose]?.()
     footer.destroy()
@@ -362,7 +391,28 @@ test("stash saves and restores the prompt through inline commands", async () => 
 })
 
 test("history, find, and sidebar surfaces open for an active session route", async () => {
-  const fixture = await setup({ config: { experimental: { "session-find": true } } })
+  const fixture = await setup({
+    config: { experimental: { "session-find": true } },
+    prepare: (sdk) => {
+      sdk.message.list = (async () => ({ data: [], cursor: {} })) as never
+      sdk.shell.list = (async (input: { location?: { directory: string } }) => ({
+        location: input?.location ?? { directory: "." },
+        data: [],
+      })) as never
+      sdk.experimental.job.list = (async () => []) as never
+      sdk.experimental.usage.limits = (async (input: { location?: { directory: string } }) => ({
+        location: input?.location ?? { directory: "." },
+        data: null,
+      })) as never
+      sdk.rpc = Object.assign(
+        () => ({
+          get: async () => null,
+          events: { on: () => () => {}, subscribe: async function* () {} },
+        }),
+        { call: async () => ({ output: null }) },
+      ) as never
+    },
+  })
   const { app, footer } = fixture
   try {
     await app.renderOnce()
@@ -402,6 +452,7 @@ test("history, find, and sidebar surfaces open for an active session route", asy
     frame = app.captureCharFrame()
     expect(frame).toContain("Session sidebar")
     expect(frame).toContain("Workspace")
+    expect(fixture.requests).toEqual([])
   } finally {
     await fixture.dir[Symbol.asyncDispose]?.()
     footer.destroy()
@@ -487,13 +538,23 @@ test("blocking permission surfaces preempt open overlays and restore the dialog 
 test("submitted prompts persist to profile history without media bytes", async () => {
   const fixture = await setup()
   const { app, footer, dir } = fixture
+  const submitted: Array<{ text: string; parts: Array<{ type: string; url?: string }> }> = []
   try {
     await app.renderOnce()
-    await app.mockInput.typeText("remember this prompt")
+    footer.onPrompt((prompt) => submitted.push(prompt))
+    const image = "data:image/png;base64,AAAA"
+    footer.replacePrompt({
+      text: "remember this prompt",
+      parts: [{ type: "file", url: image, filename: "shot.png", mime: "image/png" }],
+    })
+    await app.flush()
     await app.renderOnce()
-    app.mockInput.pressEnter()
+    footer.submitPrompt()
     await app.renderOnce()
     await app.flush()
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0]?.text).toBe("remember this prompt")
+    expect(submitted[0]?.parts).toContainEqual(expect.objectContaining({ type: "file", url: image }))
     const file = path.join(dir.path, "state", "prompt-history.jsonl")
     const deadline = Date.now() + 2000
     let text = ""
@@ -504,6 +565,7 @@ test("submitted prompts persist to profile history without media bytes", async (
     }
     expect(text).toContain("remember this prompt")
     expect(text).not.toContain("data:image")
+    expect(text).not.toContain("base64")
   } finally {
     await fixture.dir[Symbol.asyncDispose]?.()
     footer.destroy()

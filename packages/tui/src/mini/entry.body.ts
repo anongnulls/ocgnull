@@ -223,7 +223,7 @@ export function entryBody(commit: StreamCommit, options?: ScrollbackOptions): Ru
       return commit.interrupted ? textBody("assistant interrupted") : RUN_ENTRY_NONE
     }
 
-    return markdownBody(raw)
+    return options?.markdown === "source" ? codeBody(raw, "markdown") : markdownBody(raw)
   }
 
   if (commit.kind === "reasoning") {

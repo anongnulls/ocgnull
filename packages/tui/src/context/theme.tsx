@@ -262,35 +262,47 @@ const themeContext = createSimpleContext({
       refreshPalette()
     }
 
+    const committed = { lock: store.lock as "dark" | "light" | undefined, mode: store.mode as "dark" | "light" }
+    let modeRequest = 0
+    let committedTheme = store.active
+    let themeRequest = 0
     function pin(mode: "dark" | "light" = store.mode, persist = true) {
-      const previous = store.lock
-      const previousMode = store.mode
       setStore("lock", mode)
       apply(mode)
       if (!persist) return
+      const request = ++modeRequest
       void configState
         .update((draft) => {
           draft.theme = { ...draft.theme, mode }
         })
+        .then(() => {
+          committed.lock = mode
+          committed.mode = mode
+        })
         .catch(() => {
-          setStore("lock", previous)
-          if (previousMode !== store.mode) apply(previousMode)
+          if (request !== modeRequest) return
+          setStore("lock", committed.lock)
+          if (committed.mode !== store.mode) apply(committed.mode)
         })
     }
 
     function free(persist = true) {
-      const previous = store.lock
-      const previousMode = store.mode
       setStore("lock", undefined)
       apply(appearance.current() ?? renderer.themeMode ?? props.mode)
       if (!persist) return
+      const request = ++modeRequest
       void configState
         .update((draft) => {
           draft.theme = { ...draft.theme, mode: "system" }
         })
+        .then(() => {
+          committed.lock = undefined
+          committed.mode = store.mode
+        })
         .catch(() => {
-          setStore("lock", previous)
-          if (previousMode !== store.mode) apply(previousMode)
+          if (request !== modeRequest) return
+          setStore("lock", committed.lock)
+          if (committed.mode !== store.mode) apply(committed.mode)
         })
     }
 
@@ -406,16 +418,20 @@ const themeContext = createSimpleContext({
       set(requested: string) {
         if (!has(requested)) return false
         const theme = alias(requested)
-        const previous = store.active
+        const request = ++themeRequest
         setStore("active", theme)
         if (theme === "system") refreshPalette()
         void configState
           .update((draft) => {
             draft.theme = { ...draft.theme, name: theme }
           })
+          .then(() => {
+            committedTheme = theme
+          })
           .catch(() => {
-            setStore("active", previous)
-            if (previous === "system") refreshPalette()
+            if (request !== themeRequest) return
+            setStore("active", committedTheme)
+            if (committedTheme === "system") refreshPalette()
           })
         return true
       },

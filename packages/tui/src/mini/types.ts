@@ -280,7 +280,7 @@ export type InlineSetup = {
   config: Config.Resolved
   configService?: InlineConfigService
   auto?: boolean
-  onNavigate: (route: InlineRoute) => void | Promise<void>
+  onNavigate: (route: InlineRoute) => boolean | void | Promise<boolean | void>
   onSelection: (selection: InlineSelection) => void
   onExitRequest?: () => boolean
   onPromptSubmit?: () => void
@@ -624,7 +624,8 @@ export type FooterApi = {
   setConfig?(config: Config.Resolved): Promise<void> | void
   appendPrompt?(prompt: InlinePromptInput): void
   getPrompt?(): RunPrompt | undefined
-  replacePrompt?(prompt: RunPrompt): void
+  getPromptCursor?(): number | undefined
+  replacePrompt?(prompt: RunPrompt, cursor?: number): void
   submitPrompt?(): void
   setPromptHistory?(api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined): void
   setEditorContextLabel?(label: string | undefined): void

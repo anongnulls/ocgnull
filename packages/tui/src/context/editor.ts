@@ -330,8 +330,9 @@ export const { use: useEditorContext, provider: EditorContextProvider, context: 
       preserveSelectionFromNewSession() {
         preserveSelectionOnReconnect = true
       },
-      markSelectionSent() {
+      markSelectionSent(key?: string) {
         if (!store.selection) return
+        if (key !== undefined && editorSelectionKey(store.selection) !== key) return
         setStore("selectionSent", true)
       },
       labelState(): EditorLabelState {

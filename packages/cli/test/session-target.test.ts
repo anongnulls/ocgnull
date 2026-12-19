@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import path from "node:path"
 import { OpenCode, type LocationGetOutput, type ModelRef, type SessionInfo } from "@opencode/client/promise"
+import { createReservedSessionTarget } from "../src/mini"
 import { createWorktreeLocation, resolveMiniSessionTarget, resolveSessionTarget, SessionTargetMutationError } from "../src/session-target"
 
 function location(directory: string): LocationGetOutput {
@@ -202,6 +203,77 @@ describe("session target resolver", () => {
     const target = await resolveMiniSessionTarget({ client, session: "ses_chosen", prepare })
     expect(create).not.toHaveBeenCalled()
     expect(target).toMatchObject({ fresh: true, reservedID: "ses_chosen", resume: false })
+  })
+
+  test("retains the reserved Mini session ID across failed creation attempts", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    spyOn(client.session, "get").mockRejectedValue({ _tag: "SessionNotFoundError" })
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+    const create = spyOn(client.session, "create")
+      .mockRejectedValueOnce(new Error("startup failed"))
+      .mockResolvedValueOnce(session("ses_chosen", "/project"))
+    let reservedID: string | undefined = "ses_chosen"
+    const creator = createReservedSessionTarget({
+      getReservedID: () => reservedID,
+      clearReservedID: () => {
+        reservedID = undefined
+      },
+      prepare,
+    })
+    const next = {
+      location: { directory: "/project" },
+      agent: undefined,
+      model: { providerID: "openai", modelID: "gpt-5" },
+      variant: "high",
+    }
+
+    await expect(creator(client, next)).rejects.toBeInstanceOf(SessionTargetMutationError)
+    expect(reservedID).toBe("ses_chosen")
+
+    const target = await creator(client, next)
+    expect(reservedID).toBeUndefined()
+    expect(target).toMatchObject({ sessionID: "ses_chosen", resume: false, model: next.model })
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ id: "ses_chosen" })
+    expect(create.mock.calls[1]?.[0]).toMatchObject({ id: "ses_chosen" })
+  })
+
+  test("retains the reserved Mini session ID when environment attachment fails after creation", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const get = spyOn(client.session, "get")
+      .mockRejectedValueOnce({ _tag: "SessionNotFoundError" })
+      .mockResolvedValueOnce(session("ses_chosen", "/project"))
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+    const create = spyOn(client.session, "create").mockResolvedValue(session("ses_chosen", "/project"))
+    const environment = spyOn(client.session, "environment")
+      .mockRejectedValueOnce(new Error("attach failed"))
+      .mockResolvedValueOnce()
+    let reservedID: string | undefined = "ses_chosen"
+    const creator = createReservedSessionTarget({
+      getReservedID: () => reservedID,
+      clearReservedID: () => {
+        reservedID = undefined
+      },
+      environment: { PATH: "/bin" },
+      prepare,
+    })
+    const next = {
+      location: { directory: "/project" },
+      agent: undefined,
+      model: { providerID: "openai", modelID: "gpt-5" },
+      variant: undefined,
+    }
+
+    await expect(creator(client, next)).rejects.toBeInstanceOf(SessionTargetMutationError)
+    expect(reservedID).toBe("ses_chosen")
+
+    const target = await creator(client, next)
+    expect(reservedID).toBeUndefined()
+    expect(target).toMatchObject({ sessionID: "ses_chosen", resume: false })
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ id: "ses_chosen" })
+    expect(environment).toHaveBeenCalledTimes(2)
   })
 
   test("resumes an existing Mini target and attaches its environment", async () => {

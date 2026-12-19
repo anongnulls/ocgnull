@@ -87,6 +87,7 @@ export type SessionTransport = {
   waitForIdle(): Promise<void>
   interruptActiveTurn(): Promise<void>
   selectSubagent(sessionID: string | undefined): void
+  refreshSubagents?(): void
   replayOnResize(input: SessionResizeReplayInput): Promise<boolean>
   close(): Promise<void>
   settleForm?(sessionID: string, formID: string): void
@@ -548,20 +549,21 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     attempt.generation === generation &&
     attempt.client === sdk
 
+  function refreshSubagents() {
+    if (state.closed || input.footer.isClosed) return
+    const snapshot = subagents.snapshot()
+    writeSessionOutput(
+      { footer: input.footer, trace: input.trace },
+      { commits: [], updates: [{ type: "stream.subagent", state: snapshot }] },
+    )
+    syncBlockers()
+  }
   const subagents = createSubagentTracker({
     sessionID: input.sessionID,
     thinking: showThinking,
     directory: input.location?.directory,
     signal: controller.signal,
-    emit: () => {
-      if (state.closed || input.footer.isClosed) return
-      const snapshot = subagents.snapshot()
-      writeSessionOutput(
-        { footer: input.footer, trace: input.trace },
-        { commits: [], updates: [{ type: "stream.subagent", state: snapshot }] },
-      )
-      syncBlockers()
-    },
+    emit: refreshSubagents,
   })
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
 
@@ -848,7 +850,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         part,
         messageID,
         phase,
-        phase === "progress" && !collapsedTools() ? delta : undefined,
+        phase === "progress" ? (collapsedTools() ? "completed" : delta) : undefined,
         input.location?.directory,
         version,
       ),
@@ -1073,7 +1075,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   const hydrate = async (attempt: Attempt, next: { render: boolean; reconnect?: boolean }) => {
     const client = attempt.client
     const options = { signal: attempt.signal }
-    const [projected, pending, permissions, forms, globals, active] = await Promise.all([
+    const [projected, pending, permissions, forms, globals, active, shells] = await Promise.all([
       projectedMessages(client, attempt.signal),
       client.session.inbox.list({ sessionID: input.sessionID }, options),
       client.permission.list({ sessionID: input.sessionID }, options),
@@ -1087,6 +1089,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           )
         : Promise.resolve(undefined),
       client.session.active(options),
+      input.location ? client.shell.list({ location: input.location }, options).then((result) => result.data).catch(() => []) : Promise.resolve([]),
     ])
     if (!current(attempt)) return
     state.pending = new Map(
@@ -1099,10 +1102,15 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.permissions = permissions
     pruneToolSources()
     for (const message of projected) renderMessage(message, next.render)
+    for (const shell of shells) {
+      if (shell.status !== "running" || shell.metadata?.sessionID !== input.sessionID) continue
+      if (state.shellEnded.has(shell.id)) continue
+      state.runningShells.set(shell.id, typeof shell.metadata?.messageID === "string" ? shell.metadata.messageID : "")
+    }
     if (next.reconnect && state.runningShells.size > 0) {
       // The replay window can omit running shells we saw before disconnecting.
       const projectedIDs = new Set(projected.map((message) => message.id))
-      const outsideReplay = [...state.runningShells].filter(([, messageID]) => !projectedIDs.has(messageID))
+      const outsideReplay = [...state.runningShells].filter(([, messageID]) => messageID && !projectedIDs.has(messageID))
       const resolved = await Promise.allSettled(
         outsideReplay.map(async ([shellID, messageID]) => ({
           shellID,
@@ -2017,6 +2025,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     selectSubagent(sessionID) {
       subagents.select(sdk, sessionID)
     },
+    refreshSubagents,
     settleForm(sessionID, formID) {
       if (sessionID === input.sessionID) state.forms = state.forms.filter((item) => item.id !== formID)
       else if (sessionID === "global") state.globalForms = state.globalForms.filter((item) => item.id !== formID)

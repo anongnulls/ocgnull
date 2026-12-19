@@ -213,7 +213,17 @@ export function RunFooterView(props: RunFooterViewProps) {
   const clearShortcut = () => shortcut("prompt.clear")
   const busy = createMemo(() => props.state().phase === "running")
   const started = createMemo(() => (busy() ? performance.now() : undefined))
-  const statusWidth = createMemo(() => Math.max(1, width() - (busy() ? 2 : 0)))
+  const goalLabel = createMemo(() =>
+    props.state().goal && footerDetails() ? "◎ " + props.state().goal : "",
+  )
+  const statusWidth = createMemo(() =>
+    Math.max(
+      1,
+      width() -
+        (busy() ? 2 : 0) -
+        (goalLabel() ? stringWidth(goalLabel()) + 1 : 0),
+    ),
+  )
   const armed = createMemo(() => props.state().interrupt > 0)
   const exiting = createMemo(() => props.state().exit > 0)
   const usage = createMemo(() => props.state().usage)
@@ -515,7 +525,7 @@ export function RunFooterView(props: RunFooterViewProps) {
   const statuslineLayout = createMemo(() => {
     const info = modelStatus()
     return footerStatuslinePolicy({
-      width: width(),
+      width: Math.max(1, width() - (goalLabel() ? stringWidth(goalLabel()) + 1 : 0)),
       mono: props.mono,
       status: {
         text: statusText(),
@@ -1024,9 +1034,9 @@ export function RunFooterView(props: RunFooterViewProps) {
                     />
                   </box>
                 </Show>
-                <Show when={props.state().goal && footerDetails()}>
+                <Show when={goalLabel()}>
                   <text fg={theme().muted} wrapMode="none" flexShrink={0}>
-                    ◎ {props.state().goal}
+                    {goalLabel()}
                   </text>
                 </Show>
                 <Show when={statusSections().length > 0}>

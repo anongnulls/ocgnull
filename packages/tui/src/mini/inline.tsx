@@ -18,7 +18,7 @@ import { AttentionProvider, useAttention } from "../context/attention"
 import { ClipboardProvider, useClipboard, type ClipboardService } from "../context/clipboard"
 import { ClientProvider, useClient } from "../context/client"
 import { DataProvider, useData } from "../context/data"
-import { EditorContextProvider, editorContextFileLabel, formatEditorContext, useEditorContext } from "../context/editor"
+import { EditorContextProvider, editorContextFileLabel, editorSelectionKey, formatEditorContext, useEditorContext } from "../context/editor"
 import { ExitProvider } from "../context/exit"
 import { Keymap } from "../context/keymap"
 import { LocationProvider, useLocation } from "../context/location"
@@ -87,6 +87,7 @@ import { InlineSettingsSurface } from "./inline-settings"
 import { usePromptRestore } from "../prompt/restore"
 import { usePromptStash } from "../prompt/stash"
 import { resolveMiniSettings } from "./runtime.boot"
+import { promptCopy, promptSame } from "./prompt.shared"
 import { verbosityChange, verbosityPreset } from "./verbosity"
 import { INLINE_COMMANDS, lookupInlineCommand, lookupInlineCommandByID } from "./commands"
 import type { PromptInfo } from "../prompt/history"
@@ -115,7 +116,7 @@ export type InlineProviderProps = {
   targetRoute?: Accessor<InlineRoute | undefined>
   targetSelection?: Accessor<InlineSelection | undefined>
   getPrompt?: () => RunPrompt | undefined
-  replacePrompt?: (prompt: RunPrompt) => void
+  replacePrompt?: (prompt: RunPrompt, cursor?: number) => void
 }
 
 function cloneConfigValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
@@ -350,6 +351,8 @@ function InlineBtwAnswer(props: { question: string }) {
     const id = route.data.type === "session" ? route.data.sessionID : undefined
     if (!id) {
       toast.show({ message: "Open a session first", variant: "warning" })
+      setFailed("Open a session first")
+      setPending(false)
       return
     }
     const instructions =
@@ -636,7 +639,7 @@ function InlineBridge(props: {
   targetSelection?: Accessor<InlineSelection | undefined>
   onController?: (controller: InlineController | undefined) => void
   getPrompt?: () => RunPrompt | undefined
-  replacePrompt?: (prompt: RunPrompt) => void
+  replacePrompt?: (prompt: RunPrompt, cursor?: number) => void
   blocking?: Accessor<boolean>
   suspended?: Accessor<boolean>
   setSuspended?: (suspended: boolean) => void
@@ -743,9 +746,10 @@ function InlineBridge(props: {
     )
   })
 
-  let reportedRouteKey = routeKey(
-    routeFromContext(route.data) ?? { type: "home", location: undefined },
-  )
+  const initialRoute = routeFromContext(route.data) ?? { type: "home" as const, location: undefined }
+  let reportedRouteKey = routeKey(initialRoute)
+  let committedRoute: InlineRoute = initialRoute
+  let navigationToken = 0
 
   createEffect(
     on(
@@ -771,11 +775,30 @@ function InlineBridge(props: {
     const target = untrack(() => props.targetRoute?.())
     if (target && key === routeKey(target)) {
       reportedRouteKey = key
+      committedRoute = next
       return
     }
     if (key === reportedRouteKey) return
-    reportedRouteKey = key
-    void setup.onNavigate(next)
+    const token = ++navigationToken
+    const restore = () => {
+      if (token !== navigationToken) return
+      const current = routeFromContext(untrack(() => route.data))
+      if (!current || routeKey(current) !== key) return
+      route.navigate(
+        committedRoute.type === "session"
+          ? { type: "session", sessionID: committedRoute.sessionID }
+          : { type: "home", location: committedRoute.location },
+      )
+    }
+    void Promise.resolve(setup.onNavigate(next)).then((accepted) => {
+      if (token !== navigationToken) return
+      if (accepted === false) {
+        restore()
+        return
+      }
+      reportedRouteKey = key
+      committedRoute = next
+    }, restore)
   })
 
   // Selection sync. Local owns the model/agent/variant preference store; runtime owns the stream's
@@ -882,12 +905,13 @@ function InlineBridge(props: {
     if (!id || id === "dummy") return
     const info = data.session.get(id)
     if (!info) return
-    const key = info.location.directory
+    const locationInfo = info.location as { directory: string; workspaceID?: string }
+    const key = JSON.stringify([locationInfo.directory, locationInfo.workspaceID ?? ""])
     if (key !== lastLocationKey) {
       lastLocationKey = key
       const ref = untrack(() => location.ref)
-      if (ref?.directory !== info.location.directory) {
-        location.set(info.location)
+      if (ref?.directory !== locationInfo.directory || ref?.workspaceID !== locationInfo.workspaceID) {
+        location.set(locationInfo)
       }
     }
     if (info.title !== lastTitle) {
@@ -925,7 +949,8 @@ function InlineBridge(props: {
       if (configState.data.prompt?.editor === false) return
       const selection = editor.selection()
       if (!selection || editor.labelState() !== "pending") return
-      return { text: formatEditorContext(selection), sent: () => editor.markSelectionSent() }
+      const key = editorSelectionKey(selection)
+      return { text: formatEditorContext(selection), sent: () => editor.markSelectionSent(key) }
     })
   })
   createEffect(() => {
@@ -951,7 +976,10 @@ function InlineBridge(props: {
       toast.show({ title: "Failed to save settings", message: errorMessage(error), variant: "error" })
     }
   }
-  let restoredForRedo = false
+  const restoredForRedo = new Map<string, RunPrompt>()
+  const recordRestoredDraft = (sessionID: string, restored: RunPrompt) => {
+    restoredForRedo.set(sessionID, promptCopy(restored))
+  }
   let suspendedFocus: { focus?: () => void; blur?: () => void; isDestroyed?: boolean } | null = null
   createEffect(() => {
     const blocked = props.blocking?.() === true
@@ -1162,9 +1190,9 @@ function InlineBridge(props: {
               await client.api.session.revert.stage({ sessionID: targetSession, messageID })
               if (prompt) {
                 const restored = promptInfoToRunPrompt(prompt)
-                restoredForRedo = true
                 if (props.replacePrompt) props.replacePrompt(restored)
                 else setup.onPromptInsert?.({ prompt: restored })
+                recordRestoredDraft(targetSession, restored)
               }
               setup.onReplay?.()
             }}
@@ -1199,7 +1227,10 @@ function InlineBridge(props: {
         return true
       }
       case "find": {
-        if (!targetSession) return false
+        if (!targetSession) {
+          toast.show({ message: "Open a session first", variant: "warning" })
+          return true
+        }
         dialog.replace(
           () => (
             <InlineFindSurface
@@ -1723,9 +1754,11 @@ function InlineBridge(props: {
         else {
           const index = current?.parentID ? children.findIndex((session) => session.id === id) : -1
           const target =
-            trimmed === "session.child.previous"
-              ? children[index < 0 ? children.length - 1 : (index - 1 + children.length) % children.length]!
-              : children[(index + 1) % children.length]!
+            trimmed === "session.child.first"
+              ? children[0]!
+              : trimmed === "session.child.previous"
+                ? children[index < 0 ? children.length - 1 : (index - 1 + children.length) % children.length]!
+                : children[(index + 1) % children.length]!
           route.navigate({ type: "session", sessionID: target.id })
         }
         return true
@@ -1767,10 +1800,10 @@ function InlineBridge(props: {
           const pending = data.session.pending
             .list(id)
             .some((item) => item.type === "user" && item.id === message.id)
-          restoredForRedo = true
           if (pending) {
             await client.api.session.inbox.cancel({ sessionID: id, inboxID: message.id })
             insertPrompt(restored)
+            recordRestoredDraft(id, promptInfoToRunPrompt(restored))
             setup.onReplay?.()
             return true
           }
@@ -1780,6 +1813,7 @@ function InlineBridge(props: {
           )
           await client.api.session.revert.stage({ sessionID: id, messageID: message.id })
           insertPrompt(restored)
+          recordRestoredDraft(id, promptInfoToRunPrompt(restored))
           setup.onReplay?.()
           toast.show({ message: "Reverted to previous message", variant: "info" })
         } catch (error) {
@@ -1793,10 +1827,14 @@ function InlineBridge(props: {
         if (!id) return true
         try {
           await client.api.session.revert.clear({ sessionID: id })
-          if (restoredForRedo) {
-            restoredForRedo = false
-            if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
-            else setup.onPromptClear?.()
+          const restored = restoredForRedo.get(id)
+          if (restored) {
+            restoredForRedo.delete(id)
+            const current = props.getPrompt?.()
+            if (activeSessionID() === id && current && promptSame(current, restored)) {
+              if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
+              else setup.onPromptClear?.()
+            }
           }
           await data.session.sync(id).catch(() => undefined)
           await data.session.message.sync(id).catch(() => undefined)
@@ -1877,35 +1915,30 @@ function InlineBridge(props: {
         return true
       }
       case "session.toggle.thinking": {
-        const current = configState.data.mini?.thinking ?? "show"
         await updateConfig((draft) => {
           if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
-          draft.mini.thinking = current === "show" ? "hide" : "show"
+          draft.mini.thinking = (draft.mini.thinking ?? "show") === "show" ? "hide" : "show"
         })
         return true
       }
       case "session.toggle.exploration_grouping": {
-        const next = (configState.data.mini?.grouping ?? "auto") === "none" ? "auto" : "none"
         await updateConfig((draft) => {
           if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
-          draft.mini.grouping = next
+          draft.mini.grouping = (draft.mini.grouping ?? "auto") === "none" ? "auto" : "none"
         })
         return true
       }
       case "session.verbosity.cycle": {
-        const current = resolveMiniSettings(configState.data)
-        const change = verbosityChange(current, 1)
-        if (change && change.key === "verbosity") {
-          await updateConfig((draft) => {
-            if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
-            Object.assign(draft.mini, verbosityPreset(change.value))
-          })
-        }
+        await updateConfig((draft) => {
+          if (!draft.mini || typeof draft.mini !== "object") draft.mini = {}
+          const change = verbosityChange(resolveMiniSettings(draft as any), 1)
+          if (change && change.key === "verbosity") Object.assign(draft.mini, verbosityPreset(change.value))
+        })
         return true
       }
       case "app.toggle.animations": {
         await updateConfig((draft) => {
-          draft.animations = !draft.animations
+          draft.animations = !(draft as any).animations
         })
         return true
       }

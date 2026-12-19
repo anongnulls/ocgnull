@@ -27,14 +27,17 @@ export function DialogPair() {
   const [info, { refetch }] = createResource(() =>
     Promise.all([client.api.server.info(), client.api.server.pair()])
       .then(([server, pairing]) => {
+        setLoadError(undefined)
         const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
-        const local = server.urls[0] ? new URL(server.urls[0]) : undefined
-        if (local) local.hostname = "localhost"
+        const isLoopback = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+        const parsed = server.urls.map((url) => new URL(url))
+        const loopback = parsed.find(isLoopback)
+        if (loopback) loopback.hostname = "localhost"
         return {
           links: server.urls.map(link),
-          localhost: local ? link(local.href) : undefined,
+          localhost: loopback ? link(loopback.href) : undefined,
           minutes: Math.round(pairing.expires_in / 60),
-          loopback: server.urls.some((url) => ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname)),
+          loopback: parsed.some(isLoopback),
         }
       })
       .catch((error) => {

@@ -1118,7 +1118,15 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         .map(tab)
       const child = selected ? children.get(selected) : undefined
       const details: Record<string, FooterSubagentDetail> =
-        child && !child.detailStale ? { [child.sessionID]: { commits: child.frames.map((item) => item.commit) } } : {}
+        child && !child.detailStale
+          ? {
+              [child.sessionID]: {
+                commits: child.frames
+                  .map((item) => item.commit)
+                  .filter((commit) => showThinking() || commit.kind !== "reasoning"),
+              },
+            }
+          : {}
       return {
         tabs,
         details,

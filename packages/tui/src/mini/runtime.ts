@@ -217,7 +217,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       }
     : undefined
   const inlineHooks: {
-    navigate?: (route: import("./types").InlineRoute) => void | Promise<void>
+    navigate?: (route: import("./types").InlineRoute) => boolean | void | Promise<boolean | void>
     selection?: (selection: import("./types").InlineSelection) => void
     config?: (config: Config.Resolved) => void
     title?: (title?: string) => void
@@ -295,7 +295,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     },
     onInlinePromptHistory: (api) => footer.setPromptHistory?.(api),
     onInlineEditorContextLabel: (label) => footer.setEditorContextLabel?.(label),
-    onInlineReplay: () => requestReplay(),
+    onInlineReplay: () => requestReplay(true),
     onPromptInsert: (prompt) => inlineHooks.insert?.(prompt),
     onPromptClear: () => inlineHooks.clear?.(),
     onMiniSettingChange: config
@@ -642,8 +642,6 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       state.model = created.model ?? state.model
       state.variants = variantsFor(state.providers, state.model)
       state.activeVariant = created.variant ?? state.activeVariant
-      state.history = []
-      state.localRows = []
       log?.write("session.new", { sessionID: state.sessionID })
       footer.event({ type: "agent", agent: state.agent })
       if (state.model)
@@ -771,7 +769,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     const [agents, references, skills, commands] = await Promise.all([
       loadRunAgents(attempt.sdk, state.location, attempt.signal),
       loadRunReferences(attempt.sdk, state.location, attempt.signal),
-      loadRunSkills(attempt.sdk, state.location, attempt.signal),
+      loadRunSkills(attempt.sdk, state.location, attempt.signal).catch(() => []),
       loadRunCommands(attempt.sdk, state.location, attempt.signal),
     ])
     return { agents, references, skills, commands }
@@ -1104,9 +1102,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
   let replayTask: Promise<void> | undefined
   let replayQueued = false
+  let replayQueuedForce = false
 
-  async function replayHistory() {
-    if (!state.sessionID || footer.isClosed || !replayEnabled()) return
+  async function replayHistory(force = false) {
+    if (!state.sessionID || footer.isClosed) return
+    if (!force && !replayEnabled()) return
     if (state.switching) await state.switching.catch(() => {})
     await footer.idle().catch(() => {})
     if (footer.isClosed) return
@@ -1117,14 +1117,17 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     await ensureStream()
   }
 
-  function requestReplay() {
+  function requestReplay(force = false) {
     if (footer.isClosed) return
     replayQueued = true
+    if (force) replayQueuedForce = true
     if (replayTask) return
     const task = (async () => {
       while (replayQueued && !footer.isClosed) {
         replayQueued = false
-        await replayHistory()
+        const runForce = replayQueuedForce
+        replayQueuedForce = false
+        await replayHistory(runForce)
       }
     })()
     replayTask = task
@@ -1132,7 +1135,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       .catch(() => {})
       .finally(() => {
         if (replayTask === task) replayTask = undefined
-        if (replayQueued && !footer.isClosed) requestReplay()
+        if (replayQueued && !footer.isClosed) requestReplay(replayQueuedForce)
       })
   }
 
@@ -1140,6 +1143,14 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     const previous = configState.full
     configState.full = next
     configState.current = resolveMiniSettings(next)
+    if (previous && previous.mini?.thinking !== next.mini?.thinking) {
+      const stream = state.stream
+      if (stream) {
+        void stream
+          .then((item) => item.handle.refreshSubagents?.())
+          .catch(() => {})
+      }
+    }
     shell.setTerminalTitleEnabled?.(next.terminal?.title ?? true)
     await Promise.resolve(footer.setConfig?.(next)).catch(() => {})
     if (!previous || footer.isClosed || !state.sessionID) return
@@ -1148,12 +1159,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     requestReplay()
   }
 
-  const sessionDrafts = new Map<string, RunPrompt>()
+  const sessionDrafts = new Map<string, { prompt: RunPrompt; cursor?: number }>()
   const saveCurrentDraft = () => {
     const id = state.sessionID
     if (!id || id === "dummy") return
     const draft = footer.getPrompt?.()
-    if (draft && (draft.text.trim() || draft.parts.length > 0)) sessionDrafts.set(id, draft)
+    if (draft && (draft.text.trim() || draft.parts.length > 0))
+      sessionDrafts.set(id, { prompt: draft, cursor: footer.getPromptCursor?.() })
     else sessionDrafts.delete(id)
   }
 
@@ -1217,9 +1229,29 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     }
   }
 
-  const switchSession = async (sessionID: string, prompt?: RunPrompt) => {
-    if (!sessionID || sessionID === state.sessionID) return
+  const switchSession = async (sessionID: string, prompt?: RunPrompt): Promise<boolean> => {
+    if (!sessionID || sessionID === state.sessionID) return true
     await state.switching?.catch(() => {})
+    const previous = {
+      sessionID: state.sessionID,
+      sessionTitle: state.sessionTitle,
+      session: state.session,
+      fresh: state.fresh,
+      agent: state.agent,
+      location: state.location,
+      model: state.model,
+      variants: state.variants,
+      activeVariant: state.activeVariant,
+      shown: state.shown,
+      history: state.history,
+      localRows: state.localRows,
+      first: session.first,
+      sessionHistory: session.history,
+      sessionModel: session.model,
+      sessionVariant: session.variant,
+    }
+    let streamClosed = false
+    let outcome = true
     const switching = (async () => {
       // Keep the previous draft only after the target session resolves, so a failed switch keeps the prompt intact.
       const info = await state.sdk.session
@@ -1228,12 +1260,17 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           const message = errorMessage(error)
           if (footer.inline) footer.inline.notify({ title: "Could not switch session", message, variant: "error" })
           else footer.event({ type: "stream.patch", patch: { status: `failed to switch session: ${message}` } })
+          syncInline()
           return undefined
         })
-      if (!info || footer.isClosed) return
+      if (!info || footer.isClosed) {
+        outcome = false
+        return
+      }
       saveCurrentDraft()
       await footer.idle().catch(() => {})
       await state.stream?.then((item) => item.handle.close()).catch(() => {})
+      streamClosed = true
       state.stream = undefined
       state.session = undefined
       state.fresh = false
@@ -1279,7 +1316,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         })
       footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
       syncInline()
-      footer.replacePrompt?.(prompt ?? sessionDrafts.get(state.sessionID) ?? { text: "", parts: [] })
+      const restoredDraft = prompt ? { prompt } : sessionDrafts.get(state.sessionID)
+      footer.replacePrompt?.(restoredDraft?.prompt ?? { text: "", parts: [] }, restoredDraft?.cursor)
       await shell.resetForReplay()
       await ensureStream()
       void requestCatalogRefresh()
@@ -1289,20 +1327,57 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     try {
       await switching
     } catch (error) {
+      outcome = false
       const message = errorMessage(error)
       if (footer.inline) footer.inline.notify({ title: "Could not switch session", message, variant: "error" })
       else footer.event({ type: "stream.patch", patch: { status: `failed to switch session: ${message}` } })
+      if (streamClosed) {
+        state.sessionID = previous.sessionID
+        state.sessionTitle = previous.sessionTitle
+        state.session = previous.session
+        state.fresh = previous.fresh
+        state.agent = previous.agent
+        state.location = previous.location
+        state.model = previous.model
+        state.variants = previous.variants
+        state.activeVariant = previous.activeVariant
+        state.shown = previous.shown
+        state.history = previous.history
+        state.localRows = previous.localRows
+        session.first = previous.first
+        session.history = previous.sessionHistory
+        session.model = previous.sessionModel
+        session.variant = previous.sessionVariant
+        state.stream = undefined
+        shell.setTitle(state.sessionTitle)
+        footer.event({ type: "agent", agent: state.agent })
+        footer.event({ type: "history", history: state.history })
+        footer.event({ type: "first", first: previous.first })
+        if (state.model)
+          footer.event({
+            type: "model",
+            model: formatModelLabel(state.model, state.activeVariant, state.providers),
+            selection: state.model,
+          })
+        footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
+        if (previous.sessionID && !footer.isClosed) {
+          try {
+            await shell.resetForReplay()
+            await ensureStream()
+          } catch {}
+        }
+      }
+      syncInline()
     } finally {
       if (state.switching === switching) state.switching = undefined
     }
+    return outcome
   }
 
   inlineHooks.navigate = async (route) => {
-    if (route.type === "session") {
-      await switchSession(route.sessionID, route.prompt)
-      return
-    }
+    if (route.type === "session") return switchSession(route.sessionID, route.prompt)
     await startFreshSession(route.location)
+    return true
   }
 
   const sendEditorContext = async (prompt: RunPrompt) => {
@@ -1362,6 +1437,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       },
       onAdmissionError: renderPromptError,
       onCompact: async () => {
+        await modelTask
+        if (!state.sessionID) {
+          footer.event({ type: "stream.patch", patch: { status: "no session to compact" } })
+          return
+        }
         await state.sdk.session.compact({ sessionID: state.sessionID }, formRequestOptions(state.location))
       },
       settle: async () => {

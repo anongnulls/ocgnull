@@ -12,6 +12,7 @@ import os from "node:os"
 import path from "path"
 import {
   CliRenderEvents,
+  RendererControlState,
   buildKittyKeyboardFlags,
   type CliRenderer,
   type ScrollbackWriter,
@@ -81,7 +82,7 @@ export type LifecycleInput = {
   sdk?: RunInput["sdk"]
   resolvedConfig?: Config.Resolved
   configService?: InlineConfigService
-  onInlineNavigate?: (route: InlineRoute) => void | Promise<void>
+  onInlineNavigate?: (route: InlineRoute) => boolean | void | Promise<boolean | void>
   onInlineSelection?: (selection: InlineSelection) => void
   onInlineConfigChange?: (config: Config.Resolved) => void
   onInlineSessionTitle?: (title?: string) => void
@@ -219,7 +220,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
   let titleOwned = false
   const renderTitle = () => {
     if (!titleEnabled) {
-      if (titleOwned) {
+      if (titleOwned && renderer.controlState !== RendererControlState.EXPLICIT_SUSPENDED) {
         setTerminalTitle(renderer, "")
         titleOwned = false
       }

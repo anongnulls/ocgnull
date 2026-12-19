@@ -30,13 +30,14 @@ export type FormBodyState = {
 
 export function createFormBodyState(form: FormInfo): FormBodyState {
   const initial = formInitialValues(form.fields)
+  const first = formActiveFields(form, initial.answers)[0] ?? form.fields[0]
   return {
     formID: form.id,
     field: 0,
     answers: initial.answers,
     custom: initial.custom,
-    selected: formSelected(form.fields[0], initial.answers[form.fields[0]?.key ?? ""]),
-    editing: formTextual(form.fields[0]),
+    selected: formSelected(first, initial.answers[first?.key ?? ""]),
+    editing: formTextual(first),
     externalReady: {},
     submitting: false,
     error: "",
@@ -82,7 +83,7 @@ function formFieldActive(
 
 /** Interactive fields active for the current answers. Inactive and hidden fields are neither shown nor answerable. */
 export function formActiveFields(form: FormInfo, answers: Record<string, FormValue | undefined>) {
-  const activeAnswers: Record<string, FormValue | undefined> = {}
+  const activeAnswers: Record<string, FormValue | undefined> = Object.create(null)
   return form.fields.filter((field) => {
     if (field.type === "external") return true
     const conditions = (field as FormField & { when?: readonly FormCondition[] }).when
@@ -94,7 +95,7 @@ export function formActiveFields(form: FormInfo, answers: Record<string, FormVal
 
 /** Fields whose answers belong in the reply: active fields plus hidden fields carrying a default. */
 function formAnswerFields(form: FormInfo, answers: Record<string, FormValue | undefined>) {
-  const activeAnswers: Record<string, FormValue | undefined> = {}
+  const activeAnswers: Record<string, FormValue | undefined> = Object.create(null)
   return form.fields.filter((field) => {
     if (field.type === "external") return true
     const conditions = (field as FormField & { when?: readonly FormCondition[] }).when

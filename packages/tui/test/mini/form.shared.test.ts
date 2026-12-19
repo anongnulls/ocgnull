@@ -126,4 +126,17 @@ describe("Mini form state", () => {
     expect(committed.editing).toBe(false)
     expect(formAnswer(form, committed)).toEqual({ tags: ["a"] })
   })
+
+  test("retains prototype-named keys and evaluates their dependent conditions", () => {
+    const form = request([
+      { key: "__proto__", type: "boolean", default: true },
+      { key: "dependent", type: "string", default: "yes", when: [{ key: "__proto__", op: "eq", value: true }] },
+    ])
+    const state = createFormBodyState(form)
+    expect(formActiveFields(form, state.answers).map((field) => field.key)).toEqual(["__proto__", "dependent"])
+    expect(state.answers["__proto__"]).toBe(true)
+    expect(state.answers.dependent).toBe("yes")
+    expect(formAnswer(form, state)).toEqual({ ["__proto__"]: true, dependent: "yes" })
+    expect(formValidate(form, state)).toBeUndefined()
+  })
 })

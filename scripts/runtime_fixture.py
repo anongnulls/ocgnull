@@ -78,6 +78,11 @@ def strip_ansi(data):
     return ANSI_RE.sub(b"", data)
 
 
+# Markers rendered by the split-footer composer: the normal/mono placeholder and the
+# statusline command hint shown once the placeholder is suppressed on resumed sessions.
+COMPOSER_MARKERS = (b"Ask anything, / for commands", b"ctrl+p menu")
+
+
 def check_terminal(command, startup=10, hold=5, readiness="canvas"):
     master, slave = pty.openpty()
     try:
@@ -93,6 +98,7 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
         deadline = time.monotonic() + startup
         ready = False
         buf = b""
+        tail = b""
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"TUI exited prematurely with rc={proc.returncode}")
@@ -106,13 +112,16 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
                 data = b""
             if not data:
                 raise RuntimeError("TUI closed its terminal prematurely")
+            if readiness == "inline":
+                detect = tail + data
+                if b"\x1b[?1049h" in detect or b"\x1b[?47h" in detect:
+                    raise RuntimeError("Inline TUI entered the alternate screen")
+                tail = detect[-16:]
             if not ready:
                 buf += data
                 if readiness == "inline":
-                    if b"\x1b[?1049h" in buf or b"\x1b[?47h" in buf:
-                        raise RuntimeError("Inline TUI entered the alternate screen")
                     clean = strip_ansi(buf)
-                    ready_now = b"Ask anything" in clean or b"menu" in clean
+                    ready_now = any(marker in clean for marker in COMPOSER_MARKERS)
                 else:
                     ready_now = b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
                 if ready_now:

@@ -205,8 +205,17 @@ export interface Keymap {
 function use(): Keymap {
   const value = useValue()
   const enabled = useInteractivity()
-  const leader = value.config.keybinds.get("leader")?.[0]?.key
-  const isLeader = leader ? value.keymap.createKeyMatcher(leader) : () => false
+  let matcherLeader: unknown
+  let matcher: ((event: KeyEvent) => boolean) | undefined
+  const isLeader = (event: KeyEvent) => {
+    const leader = value.config.keybinds.get("leader")?.[0]?.key
+    if (!leader) return false
+    if (leader !== matcherLeader) {
+      matcherLeader = leader
+      matcher = value.keymap.createKeyMatcher(leader)
+    }
+    return matcher?.(event) === true
+  }
   return {
     dispatch(id, input) {
       value.dispatch(id, input)

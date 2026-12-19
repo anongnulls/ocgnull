@@ -15,12 +15,18 @@ import { useSessionFindExperiment } from "../config"
 import { Locale } from "../util/locale"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { errorMessage } from "../util/error"
+import { toolDisplayContent } from "../util/tool-display"
 import { resolveMiniSettings } from "./runtime.boot"
 import type { MiniSettings } from "./types"
 
 const EXPANSION = new Map<string, Set<string>>()
 
-function toolSummary(message: SessionMessageInfo, part: Extract<Extract<SessionMessageInfo, { type: "assistant" }>["content"][number], { type: "tool" }>, settings: MiniSettings) {
+function toolSummary(
+  _message: SessionMessageInfo,
+  part: Extract<Extract<SessionMessageInfo, { type: "assistant" }>["content"][number], { type: "tool" }>,
+  settings: MiniSettings,
+  expanded = false,
+) {
   const input =
     typeof part.state.input === "object" && part.state.input
       ? Object.entries(part.state.input)
@@ -29,12 +35,15 @@ function toolSummary(message: SessionMessageInfo, part: Extract<Extract<SessionM
           .join(" ")
       : ""
   const output =
-    "output" in part.state && typeof part.state.output === "string"
-      ? part.state.output
-      : "error" in part.state && typeof part.state.error === "string"
-        ? part.state.error
-        : ""
-  if (settings.tools === "collapsed") return "Tool " + part.name + " (" + part.state.status + ")" + (input ? " " + input : "")
+    part.state.status === "error"
+      ? part.state.error.message
+      : part.state.status === "streaming"
+        ? ""
+        : toolDisplayContent(part.state)
+            .flatMap((entry) => (entry.type === "text" ? [entry.text] : [entry.name ?? entry.uri]))
+            .join("\n")
+  if (settings.tools === "collapsed" && !expanded)
+    return "Tool " + part.name + " (" + part.state.status + ")" + (input ? " " + input : "")
   const showOutput = settings.shell_output === "show" || !["shell", "bash"].includes(part.name)
   return (
     "Tool " +
@@ -62,12 +71,7 @@ export function messageHistoryText(
         if (part.type === "reasoning") return settings.thinking === "hide" ? [] : ["Reasoning: " + part.text]
         if (part.type === "tool") {
           if (settings.tools === "hide") return []
-          const summary = toolSummary(message, part, settings)
-          if (settings.tools === "collapsed" && !isExpanded) {
-            const first = summary.split("\n")[0] ?? summary
-            return [first]
-          }
-          return [summary]
+          return [toolSummary(message, part, settings, isExpanded)]
         }
         return []
       })
@@ -352,7 +356,6 @@ export function InlineHistorySurface(props: {
                   paddingLeft={1}
                   paddingRight={1}
                   marginBottom={1}
-                  onMouseUp={() => setSelected(index())}
                 >
                   <box flexDirection="row" gap={2}>
                     <text
@@ -392,6 +395,8 @@ export function InlineFindSurface(props: {
   const [selected, setSelected] = createSignal(0)
   const [loading, setLoading] = createSignal(false)
   const [error, setError] = createSignal("")
+  const [scroll, setScroll] = createSignal<ScrollBoxRenderable>()
+  const rows = new Map<number, { y: number; height: number }>()
   const settings = createMemo(() => resolveMiniSettings(config.data))
   const entries = createMemo(() => {
     const needle = query().trim().toLowerCase()
@@ -412,9 +417,19 @@ export function InlineFindSurface(props: {
       .finally(() => setLoading(false))
   })
 
+  const reveal = (index: number) => {
+    const view = scroll()
+    const node = rows.get(index)
+    if (!view || !node) return
+    const y = node.y - view.y
+    if (y + node.height > view.height) view.scrollBy(y + node.height - view.height)
+    if (y < 0) view.scrollBy(y)
+  }
   const move = (delta: number) => {
     if (entries().length === 0) return
-    setSelected((Math.max(0, Math.min(entries().length - 1, selected() + delta)) + entries().length) % entries().length)
+    const next = (Math.max(0, Math.min(entries().length - 1, selected() + delta)) + entries().length) % entries().length
+    setSelected(next)
+    queueMicrotask(() => reveal(next))
   }
   const open = (index = selected()) => {
     const entry = entries()[index]
@@ -486,7 +501,7 @@ export function InlineFindSurface(props: {
         focusedTextColor={theme.text.base}
         cursorColor={theme.text.base}
       />
-      <scrollbox flexGrow={1} maxHeight={20} scrollbarOptions={{ visible: true }}>
+      <scrollbox ref={setScroll} flexGrow={1} maxHeight={20} scrollbarOptions={{ visible: true }}>
         <Show
           when={entries().length > 0}
           fallback={
@@ -500,11 +515,13 @@ export function InlineFindSurface(props: {
               const active = () => index() === selected()
               return (
                 <box
+                  ref={(node) => {
+                    rows.set(index(), { y: node.y, height: node.height })
+                  }}
                   flexDirection="column"
                   backgroundColor={active() ? theme.background.raised.high : undefined}
                   paddingLeft={1}
                   paddingRight={1}
-                  onMouseUp={() => setSelected(index())}
                 >
                   <box flexDirection="row" gap={2}>
                     <text fg={active() ? theme.text.base : theme.text.muted} attributes={active() ? TextAttributes.BOLD : undefined}>

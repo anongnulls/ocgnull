@@ -13,6 +13,7 @@ import { DialogExportOptions } from "../ui/dialog-export-options"
 import { DialogExportResult } from "../ui/dialog-export-result"
 import { useToast } from "../ui/toast"
 import { toolDisplayContent } from "../util/tool-display"
+import { errorMessage } from "../util/error"
 import { resolveMiniSettings } from "./runtime.boot"
 import type { InlineSetup } from "./types"
 
@@ -87,9 +88,8 @@ export function InlineExport(props: { sessionID: string; setup: InlineSetup }) {
       await mkdir(path.dirname(filepath), { recursive: true, mode: 0o700 })
       await writeFile(filepath, content, { flag: "wx", mode: 0o600 })
       dialog.replace(() => <DialogExportResult path={filepath} />)
-    } catch {
-      toast.show({ message: "Failed to export session", variant: "error" })
-      dialog.clear()
+    } catch (cause) {
+      toast.show({ message: "Failed to export session: " + errorMessage(cause), variant: "error" })
     }
   }
 
