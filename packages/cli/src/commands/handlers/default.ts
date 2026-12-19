@@ -17,6 +17,17 @@ import { findSession } from "../../session-target"
 import { errorMessage } from "../../util/error"
 import { resolve } from "@opencode/tui/config"
 
+function readInteractiveConfig(read: Effect.Effect<Config.Info, Error>): Effect.Effect<Config.Info> {
+  return read.pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        process.stderr.write("Warning: could not read CLI configuration: " + errorMessage(error) + "\n")
+        return {}
+      }),
+    ),
+  )
+}
+
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
     const requestedDirectory = Option.getOrUndefined(input.directory)
@@ -72,7 +83,7 @@ export default Runtime.handler(Commands, (input) =>
       const { runMini, validateMiniTerminal } = yield* Effect.promise(() => import("../../mini"))
       yield* Effect.promise(async () => validateMiniTerminal())
       const global = yield* Global.Service
-      const resolved = resolve(yield* config.get(), {
+      const resolved = resolve(yield* readInteractiveConfig(config.get()), {
         terminalSuspend: process.platform !== "win32",
       })
       yield* Effect.promise(() =>
@@ -173,6 +184,9 @@ export default Runtime.handler(Commands, (input) =>
         continue: input.continue,
         sessionID: sessionExists ? session : undefined,
         newSessionID: sessionExists ? undefined : session,
+        fork: input.fork,
+        model: Option.getOrUndefined(input.model),
+        agent: Option.getOrUndefined(input.agent),
         prompt: Option.getOrUndefined(input.prompt),
         auto: input.auto || input.yolo || input.dangerouslySkipPermissions,
       },

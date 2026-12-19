@@ -358,6 +358,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       } finally {
         detachIgnore()
         attachSigint()
+        if (!closed && !renderer.isDestroyed) renderTitle()
       }
     },
     subscribeThemeSignal: input.host.signals.sigusr2.subscribe,

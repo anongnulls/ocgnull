@@ -105,11 +105,12 @@ function input(fullscreen: boolean) {
   }
 }
 
-async function runDefault(fullscreen: boolean) {
+async function runDefault(fullscreen: boolean, options: { malformedConfig?: boolean } = {}) {
   await using root = await tmpdir()
   const config = path.join(root.path, "config")
   const state = path.join(root.path, "state")
   await mkdir(config, { recursive: true })
+  if (options.malformedConfig) await Bun.write(path.join(config, "cli.json"), "{ not valid json")
   const handler = (await import("../src/commands/handlers/default")).default
   await Effect.runPromise(
     handler(input(fullscreen) as any).pipe(
@@ -165,4 +166,20 @@ test("--fullscreen without a version mismatch still loads the full TUI preflight
   expect(preflightCalls).not.toContain("begin")
   expect(preflightCalls).toContain("loading")
   expect(preflightCalls).toContain("finish")
+})
+
+test.each([false, true])("malformed cli.json does not block interactive startup (fullscreen=%s)", async (fullscreen) => {
+  miniInputs = []
+  tuiInputs = []
+  preflightCalls = []
+  onStartMismatch = false
+  miniError = undefined
+  await runDefault(fullscreen, { malformedConfig: true })
+  if (fullscreen) {
+    expect(tuiInputs).toHaveLength(1)
+    expect(tuiInputs[0]?.config?.path).toBeDefined()
+  } else {
+    expect(miniInputs).toHaveLength(1)
+    expect(miniInputs[0]?.resolvedConfig).toBeDefined()
+  }
 })

@@ -38,6 +38,7 @@ type ActiveEntry = {
   committedBlocks: number
   pendingSpacerRows: number
   rendered: boolean
+  markdownMode?: "rendered" | "source"
 }
 
 function commitMarkdownBlocks(input: {
@@ -152,7 +153,7 @@ export class RunScrollbackStream {
 
     // Rebuild the Markdown tree, keeping its source and printed block boundary.
     // Mono hooks are one-way, and ending the entry would lose open fence/list context.
-    const next = this.createEntry(active.commit, active.body)
+    const next = this.createEntry(active.commit, active.body, active.markdownMode)
     this.active = { ...active, surface: next.surface, renderable: next.renderable, syntax: next.syntax }
     active.surface.destroy()
     active.syntax?.destroy()
@@ -198,7 +199,15 @@ export class RunScrollbackStream {
     active.renderable.syntaxStyle = syntax
   }
 
-  private createEntry(commit: StreamCommit, body: ActiveBody): ActiveEntry {
+  private markdownValue(): "rendered" | "source" | undefined {
+    return typeof this.markdown === "function" ? this.markdown() : this.markdown
+  }
+
+  private createEntry(
+    commit: StreamCommit,
+    body: ActiveBody,
+    markdownMode: "rendered" | "source" | undefined = this.markdownValue(),
+  ): ActiveEntry {
     const surface = this.renderer.createScrollbackSurface({
       startOnNewLine: entryFlags(commit).startOnNewLine,
     })
@@ -253,6 +262,7 @@ export class RunScrollbackStream {
       committedBlocks: 0,
       pendingSpacerRows: rows || (!this.rendered && this.wrote ? 1 : 0),
       rendered: false,
+      markdownMode,
     }
   }
 
@@ -393,10 +403,14 @@ export class RunScrollbackStream {
     return active.rendered ? active.commit : undefined
   }
 
-  private async writeStreaming(commit: StreamCommit, body: ActiveBody): Promise<void> {
+  private async writeStreaming(
+    commit: StreamCommit,
+    body: ActiveBody,
+    markdownMode: "rendered" | "source" | undefined,
+  ): Promise<void> {
     if (!this.active || !sameEntryGroup(this.active.commit, commit) || this.active.body.type !== body.type) {
       this.markRendered(await this.finishActive(false))
-      this.active = this.createEntry(commit, body)
+      this.active = this.createEntry(commit, body, markdownMode)
     }
 
     this.active.body = body
@@ -497,10 +511,11 @@ export class RunScrollbackStream {
       return
     }
 
+    const markdown = this.active?.markdownMode ?? this.markdownValue()
     const body = entryBody(commit, {
       shellOutput: this.shellOutput(),
       mono: this.mono,
-      markdown: typeof this.markdown === "function" ? this.markdown() : this.markdown,
+      markdown,
     })
     if (body.type === "none") {
       if (entryDone(commit)) {
@@ -515,7 +530,7 @@ export class RunScrollbackStream {
       body.type !== "structured" &&
       (entryCanStream(commit, body) || (commit.kind === "tool" && commit.phase === "final" && body.type === "markdown"))
     ) {
-      await this.writeStreaming(commit, body)
+      await this.writeStreaming(commit, body, markdown)
       if (entryDone(commit)) {
         this.markRendered(await this.finishActive(entryFlags(commit).trailingNewline))
       }

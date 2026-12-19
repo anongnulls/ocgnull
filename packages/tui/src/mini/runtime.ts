@@ -43,6 +43,7 @@ type BootContext = Pick<RunInput, "sdk" | "agent" | "model" | "variant"> & {
 
 type CreateSessionInput = {
   location: LocationRef
+  freshContext?: number
   agent: string | undefined
   model: RunInput["model"]
   variant: string | undefined
@@ -139,6 +140,7 @@ type RuntimeState = {
   session?: Promise<void>
   creating?: Promise<void>
   fresh?: boolean
+  freshContext: number
   stream?: Promise<StreamState>
 }
 
@@ -251,6 +253,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     localRows: [],
     agent: ctx.agent,
     location: ctx.location,
+    freshContext: 0,
   }
   const settleForm = async (sessionID: string, formID: string) => {
     if (!state.stream) return
@@ -629,6 +632,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (footer.isClosed || runtimeController.signal.aborted || state.sessionID) return
       const created = await input.createSession!(state.sdk, {
         location: state.location,
+        freshContext: state.freshContext,
         agent: state.agent,
         model: state.model ?? state.defaultModel,
         variant: state.activeVariant,
@@ -954,7 +958,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     streamTask = import("./stream-v2.transport")
     return streamTask
   }
-  const ensureStream = (options?: { failInitialHydration?: boolean }) => {
+  const ensureStream = (options?: { failInitialHydration?: boolean; replay?: boolean }) => {
     if (state.stream) {
       return state.stream
     }
@@ -989,7 +993,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         toolsCollapsed: () => configState.current.tools === "collapsed",
         grouping: () => configState.current.grouping,
         isExpanded: (key) => getExpansionOverride(state.sessionID, key),
-        replay: replayEnabled(),
+        replay: options?.replay ?? replayEnabled(),
         replayLimit: replayLimit(),
         failInitialHydration: options?.failInitialHydration === true,
         footer,
@@ -1108,10 +1112,21 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   let replayTask: Promise<void> | undefined
   let replayQueued = false
   let replayQueuedForce = false
+  let activeTurn: Promise<void> | undefined
+  let activeSettle: Promise<void> | undefined
+
+  async function waitForActiveWork() {
+    while (activeTurn || activeSettle) {
+      await Promise.allSettled([activeTurn, activeSettle].filter((item): item is Promise<void> => !!item))
+    }
+  }
 
   async function replayHistory(force = false) {
     if (!state.sessionID || footer.isClosed) return
     if (!force && !replayEnabled()) return
+    if (state.switching) await state.switching.catch(() => {})
+    await waitForActiveWork()
+    if (footer.isClosed) return
     if (state.switching) await state.switching.catch(() => {})
     await footer.idle().catch(() => {})
     if (footer.isClosed) return
@@ -1119,7 +1134,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     state.stream = undefined
     state.localRows = []
     await shell.resetForReplay()
-    await ensureStream()
+    await ensureStream({ replay: true })
   }
 
   function requestReplay(force = false) {
@@ -1158,7 +1173,13 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     }
     shell.setTerminalTitleEnabled?.(next.terminal?.title ?? true)
     await Promise.resolve(footer.setConfig?.(next)).catch(() => {})
-    if (!previous || footer.isClosed || !state.sessionID) return
+    if (!previous) return
+    if (previous.session?.permissions !== next.session?.permissions && state.stream) {
+      await state.stream
+        .then((item) => item.handle.refreshBlockers?.())
+        .catch(() => {})
+    }
+    if (footer.isClosed || !state.sessionID) return
     if (!replayEnabled()) return
     if (configTranscriptKey(previous) === configTranscriptKey(next)) return
     requestReplay()
@@ -1181,6 +1202,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     const switching = (async () => {
       const mode = configState.full?.session.new_location ?? (await tuiConfigTask).session.new_location
       const target = location ?? newSessionLocation(mode, input.directory, state.location)
+      state.freshContext += 1
       await footer.idle().catch(() => {})
       await state.stream?.then((item) => item.handle.close()).catch(() => {})
       state.stream = undefined
@@ -1376,8 +1398,17 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         if (previous.sessionID && !footer.isClosed) {
           try {
             await shell.resetForReplay()
-            await ensureStream()
-          } catch {}
+            await ensureStream({ failInitialHydration: true })
+          } catch (restoreError) {
+            const restoreMessage = errorMessage(restoreError)
+            if (footer.inline)
+              footer.inline.notify({ title: "Could not restore session", message: restoreMessage, variant: "error" })
+            else
+              footer.event({
+                type: "stream.patch",
+                patch: { status: "failed to restore session: " + restoreMessage },
+              })
+          }
         }
       }
       syncInline()
@@ -1458,8 +1489,15 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         await state.sdk.session.compact({ sessionID: state.sessionID }, formRequestOptions(state.location))
       },
       settle: async () => {
-        const next = await ensureStream()
-        await next.handle.waitForIdle()
+        const settled = Promise.withResolvers<void>()
+        activeSettle = settled.promise
+        try {
+          const next = await ensureStream()
+          await next.handle.waitForIdle()
+        } finally {
+          settled.resolve()
+          if (activeSettle === settled.promise) activeSettle = undefined
+        }
       },
       onNewSession: createSession ? () => startFreshSession() : undefined,
       run: async (prompt, signal, admitted) => {
@@ -1467,6 +1505,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           return
         }
 
+        const turn = Promise.withResolvers<void>()
+        activeTurn = turn.promise
         await state.switching?.catch(() => {})
 
         try {
@@ -1495,6 +1535,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
           if (prompt.mode !== "shell" && prompt.command?.source !== "skill") includeFiles = false
         } catch (error) {
           await renderPromptError(prompt, error, signal)
+        } finally {
+          turn.resolve()
+          if (activeTurn === turn.promise) activeTurn = undefined
         }
       },
     })

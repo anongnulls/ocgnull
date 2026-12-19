@@ -384,8 +384,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         if (item.type === "reasoning") {
           const fragment = fragmentRef(message.id, "reasoning", reasoningOrdinal++)
           const update = child.fragments.project(fragment, item.text, true)
-          if (showThinking())
-            setFrame(child, update.key, {
+          setFrame(child, update.key, {
               kind: "reasoning",
               source: "reasoning",
               text: `Thinking: ${item.text}`,
@@ -739,16 +738,15 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         event.data.delta,
       )
       if (!update) return
-      if (!showThinking()) return
       setFrame(child, update.key, {
         kind: "reasoning",
         source: "reasoning",
-        text: `Thinking: ${update.text}`,
+        text: "Thinking: " + update.text,
         phase: "progress",
         messageID: event.data.assistantMessageID,
         partID: update.partID,
       })
-      notifyDetail(child)
+      if (showThinking()) notifyDetail(child)
       return
     }
     if (event.type === "session.reasoning.ended") {
@@ -756,16 +754,15 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         fragmentRef(event.data.assistantMessageID, "reasoning", event.data.ordinal),
         event.data.text,
       )
-      if (!showThinking()) return
       setFrame(child, update.key, {
         kind: "reasoning",
         source: "reasoning",
-        text: `Thinking: ${event.data.text}`,
+        text: "Thinking: " + event.data.text,
         phase: "progress",
         messageID: event.data.assistantMessageID,
         partID: update.partID,
       })
-      notifyDetail(child)
+      if (showThinking()) notifyDetail(child)
       return
     }
     if (event.type === "session.tool.input.started") {

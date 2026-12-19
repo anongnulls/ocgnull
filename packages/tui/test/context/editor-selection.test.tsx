@@ -47,7 +47,9 @@ test("editor context helpers distinguish empty and non-empty selections", () => 
 
 test("markSelectionSent ignores a mismatched key for the current selection", async () => {
   const previousTerm = process.env.ZED_TERM
+  const previousPort = process.env.OCGNULL_EDITOR_SSE_PORT
   process.env.ZED_TERM = "true"
+  delete process.env.OCGNULL_EDITOR_SSE_PORT
   const selection: EditorSelection = { filePath: "src/a.ts", ranges: [selected] }
   let editor: ReturnType<typeof useEditorContext> | undefined
   function Probe() {
@@ -79,5 +81,7 @@ test("markSelectionSent ignores a mismatched key for the current selection", asy
     app.renderer.destroy()
     if (previousTerm === undefined) delete process.env.ZED_TERM
     else process.env.ZED_TERM = previousTerm
+    if (previousPort === undefined) delete process.env.OCGNULL_EDITOR_SSE_PORT
+    else process.env.OCGNULL_EDITOR_SSE_PORT = previousPort
   }
 })

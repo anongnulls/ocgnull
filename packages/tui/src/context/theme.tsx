@@ -30,6 +30,7 @@ import {
   type Accessor,
   type ParentProps,
 } from "solid-js"
+import { untrack } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { useConfig, useNewDesigns } from "../config"
@@ -176,11 +177,13 @@ const themeContext = createSimpleContext({
 
     createEffect(() => {
       const mode = config.theme?.mode
-      if (mode === "dark" || mode === "light") {
-        pin(mode, false)
-        return
-      }
-      if (mode === "system" && store.lock !== undefined) free(false)
+      untrack(() => {
+        if (mode === "dark" || mode === "light") {
+          pin(mode, false)
+          return
+        }
+        if (mode === "system" && store.lock !== undefined) free(false)
+      })
     })
 
     function syncCustomThemes() {
@@ -286,9 +289,17 @@ const themeContext = createSimpleContext({
         })
         .catch(() => {
           if (request !== modeRequest) return
-          setStore("lock", committed.lock)
-          if (committed.mode !== store.mode) apply(committed.mode)
+          restoreCommitted()
         })
+    }
+
+    function restoreCommitted() {
+      setStore("lock", committed.lock)
+      if (committed.lock === undefined) {
+        apply(appearance.current() ?? renderer.themeMode ?? props.mode)
+        return
+      }
+      if (committed.mode !== store.mode) apply(committed.mode)
     }
 
     function free(persist = true) {
@@ -310,8 +321,7 @@ const themeContext = createSimpleContext({
         })
         .catch(() => {
           if (request !== modeRequest) return
-          setStore("lock", committed.lock)
-          if (committed.mode !== store.mode) apply(committed.mode)
+          restoreCommitted()
         })
     }
 

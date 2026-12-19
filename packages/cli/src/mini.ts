@@ -173,7 +173,8 @@ export async function runMini(input: MiniCommandInput) {
 }
 
 type CreateSessionInput = {
-  location: { directory: string }
+  location: { directory: string; workspaceID?: string }
+  freshContext?: number
   agent: string | undefined
   model: Model
   variant: string | undefined
@@ -186,7 +187,9 @@ export function createReservedSessionTarget(input: {
   environment?: Readonly<Record<string, string>>
   prepare: SessionTargetPreparation
 }) {
-  let cached: SessionTarget | undefined
+  const contextKey = (next: CreateSessionInput) =>
+    JSON.stringify([next.freshContext ?? null, next.location.directory, next.location.workspaceID ?? ""])
+  let cached: { target: SessionTarget; context: string; reserved: boolean } | undefined
   const output = (target: SessionTarget) => ({
     sessionID: target.session.id,
     sessionTitle: target.session.title,
@@ -197,25 +200,32 @@ export function createReservedSessionTarget(input: {
     resume: false,
   })
   return async (client: OpenCodeClient, next: CreateSessionInput, signal?: AbortSignal) => {
-    if (cached) {
+    const context = contextKey(next)
+    if (cached && cached.context === context) {
       try {
         if (input.environment !== undefined)
           await client.session.environment(
-            { sessionID: cached.session.id, variables: input.environment },
+            { sessionID: cached.target.session.id, variables: input.environment },
             ...(signal ? [{ signal }] : []),
           )
       } catch (error) {
         throw new SessionTargetMutationError(error)
       }
-      const target = cached
+      const target = cached.target
       cached = undefined
       input.clearReservedID()
       return output(target)
     }
+    if (cached) {
+      // A created session belongs to the fresh context that requested it. Leaving that context
+      // abandons the target; a reserved ID was already consumed by the created session.
+      if (cached.reserved) input.clearReservedID()
+      cached = undefined
+    }
     const id = input.getReservedID()
     const target = await createSessionTarget({
       client,
-      location: { directory: next.location.directory },
+      location: next.location,
       agent: next.agent,
       environment: input.environment,
       ...(id ? { session: id } : {}),
@@ -225,7 +235,7 @@ export function createReservedSessionTarget(input: {
       prepare: input.prepare,
       signal,
       onCreated: (created) => {
-        cached = created
+        cached = { target: created, context, reserved: id !== undefined }
       },
     })
     cached = undefined

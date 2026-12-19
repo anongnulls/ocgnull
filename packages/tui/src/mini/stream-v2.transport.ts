@@ -99,6 +99,7 @@ export type SessionTransport = {
   interruptActiveTurn(): Promise<void>
   selectSubagent(sessionID: string | undefined): void
   refreshSubagents?(): void
+  refreshBlockers?(): void
   replayOnResize(input: SessionResizeReplayInput): Promise<boolean>
   close(): Promise<void>
   settleForm?(sessionID: string, formID: string): void
@@ -164,6 +165,7 @@ type State = {
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
   skillMessages: Set<string>
+  instructionMessages: Set<string>
   runningShells: Map<string, string>
   shellCommands: Map<string, string>
   shellStarted: Set<string>
@@ -523,6 +525,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     toolMessages: new Set(),
     quietText: new Map(),
     skillMessages: new Set(),
+    instructionMessages: new Set(),
     runningShells: new Map(),
     shellCommands: new Map(),
     shellStarted: new Set(),
@@ -654,8 +657,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         kind: "exploration"
         id: string
         firstMessageID: string
-        tools: Map<string, { commit: StreamCommit; name: string }>
+        latest: Map<string, { commit: StreamCommit; name: string }>
         order: string[]
+        commits: StreamCommit[]
         extras: StreamCommit[]
       }
     | {
@@ -671,8 +675,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   const addExplorationCommit = (commit: StreamCommit) => {
     const key = toolKeyOf(commit)
     if (pendingGroup?.kind === "exploration") {
-      if (!pendingGroup.tools.has(key)) pendingGroup.order.push(key)
-      pendingGroup.tools.set(key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" })
+      if (!pendingGroup.latest.has(key)) pendingGroup.order.push(key)
+      pendingGroup.latest.set(key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" })
+      pendingGroup.commits.push(commit)
       return
     }
     const firstPart = commit.part?.id ?? commit.partID ?? "tool"
@@ -680,8 +685,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       kind: "exploration",
       id: expansionKey.explorationGroup(commit.messageID ?? "", firstPart),
       firstMessageID: commit.messageID ?? "",
-      tools: new Map([[key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" }]]),
+      latest: new Map([[key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" }]]),
       order: [key],
+      commits: [commit],
       extras: [],
     }
   }
@@ -706,7 +712,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     pendingGroup = undefined
     const expanded = input.isExpanded?.(group.id) === true
     if (group.kind === "exploration") {
-      const entries = group.order.flatMap((key) => group.tools.get(key) ?? [])
+      const entries = group.order.flatMap((key) => group.latest.get(key) ?? [])
       const completed = entries.every((entry) => entry.commit.toolState !== "running")
       const label = explorationGroupLabel(
         entries.map((entry) => entry.name),
@@ -721,7 +727,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         partID: `group:${group.id}`,
         group: { id: group.id, kind: "exploration", label, expanded },
       })
-      if (expanded) output.push(...entries.map((entry) => entry.commit), ...group.extras)
+      if (expanded) output.push(...group.commits, ...group.extras)
       return
     }
     const label = instructionGroupLabel(group.paths.size)
@@ -737,7 +743,13 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (expanded) output.push(...group.commits)
   }
   const processCommits = (commits: StreamCommit[], flush = false) => {
-    if (groupingMode() !== "auto") return commits
+    if (groupingMode() !== "auto") {
+      if (!pendingGroup) return commits
+      const output: StreamCommit[] = []
+      flushGroup(output)
+      output.push(...commits)
+      return output
+    }
     const output: StreamCommit[] = []
     for (const commit of commits) {
       if (commit.instruction) {
@@ -1085,7 +1097,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     if (message.type === "synthetic") {
       const paths = instructionPaths(message)
-      if (paths.length === 0 || !render) return
+      if (paths.length === 0 || !render || state.instructionMessages.has(message.id)) return
+      state.instructionMessages.add(message.id)
       write(
         paths.map((path) => ({
           kind: "system" as const,
@@ -1271,10 +1284,17 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.permissions = permissions
     pruneToolSources()
     for (const message of projected) renderMessage(message, next.render)
+    const runningShellIDs = new Set<string>()
     for (const shell of shells) {
       if (shell.status !== "running" || shell.metadata?.sessionID !== input.sessionID) continue
+      runningShellIDs.add(shell.id)
       if (state.shellEnded.has(shell.id)) continue
       state.runningShells.set(shell.id, typeof shell.metadata?.messageID === "string" ? shell.metadata.messageID : "")
+    }
+    if (next.reconnect) {
+      for (const [shellID, messageID] of [...state.runningShells]) {
+        if (!messageID && !runningShellIDs.has(shellID)) state.runningShells.delete(shellID)
+      }
     }
     if (next.reconnect && state.runningShells.size > 0) {
       // The replay window can omit running shells we saw before disconnecting.
@@ -2018,6 +2038,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.toolMessages.clear()
       state.quietText.clear()
       state.skillMessages.clear()
+      state.instructionMessages.clear()
       state.shellCommands.clear()
       state.shellStarted.clear()
       state.activeCompaction = undefined
@@ -2227,6 +2248,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       subagents.select(sdk, sessionID)
     },
     refreshSubagents,
+    refreshBlockers() {
+      syncBlockers()
+    },
     settleForm(sessionID, formID) {
       if (sessionID === input.sessionID) state.forms = state.forms.filter((item) => item.id !== formID)
       else if (sessionID === "global") state.globalForms = state.globalForms.filter((item) => item.id !== formID)

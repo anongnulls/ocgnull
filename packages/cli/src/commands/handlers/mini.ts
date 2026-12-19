@@ -6,6 +6,18 @@ import { ServerConnection } from "../../services/server-connection"
 import { Config } from "../../config"
 import { resolve } from "@opencode/tui/config"
 import { Global } from "@opencode/util/global"
+import { errorMessage } from "../../util/error"
+
+function readInteractiveConfig(read: Effect.Effect<Config.Info, Error>): Effect.Effect<Config.Info> {
+  return read.pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        process.stderr.write("Warning: could not read CLI configuration: " + errorMessage(error) + "\n")
+        return {}
+      }),
+    ),
+  )
+}
 
 export default Runtime.handler(Commands.commands.mini, (input) =>
   Effect.gen(function* () {
@@ -41,7 +53,9 @@ export default Runtime.handler(Commands.commands.mini, (input) =>
     })
     const config = yield* Config.Service
     const global = yield* Global.Service
-    const resolved = resolve(yield* config.get(), { terminalSuspend: process.platform !== "win32" })
+    const resolved = resolve(yield* readInteractiveConfig(config.get()), {
+      terminalSuspend: process.platform !== "win32",
+    })
     const fileSystem = yield* FileSystem.FileSystem
     const runServicePromise = Effect.runPromiseWith(Context.make(FileSystem.FileSystem, fileSystem))
     const service = server.service

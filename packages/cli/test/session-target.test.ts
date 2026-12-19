@@ -275,6 +275,39 @@ describe("session target resolver", () => {
     expect(environment).toHaveBeenCalledTimes(2)
   })
 
+  test("does not reuse a cached created Mini target after the fresh context location changes", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    spyOn(client.location, "get").mockImplementation((request: any) =>
+      Promise.resolve(location(request?.location?.directory ?? "/project")),
+    )
+    const create = spyOn(client.session, "create").mockImplementation((request: any) =>
+      Promise.resolve(session(request.id ?? "ses_generated", request.location.directory)),
+    )
+    spyOn(client.session, "environment")
+      .mockRejectedValueOnce(new Error("attach failed"))
+      .mockResolvedValueOnce(undefined)
+    const creator = createReservedSessionTarget({
+      getReservedID: () => undefined,
+      clearReservedID: () => {},
+      environment: { PATH: "/bin" },
+      prepare,
+    })
+    const base = {
+      agent: undefined,
+      model: { providerID: "openai", modelID: "gpt-5" },
+      variant: undefined,
+    }
+
+    await expect(creator(client, { ...base, location: { directory: "/project-a" }, freshContext: 1 })).rejects.toBeInstanceOf(
+      SessionTargetMutationError,
+    )
+    const target = await creator(client, { ...base, location: { directory: "/project-b" }, freshContext: 2 })
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(create.mock.calls[1]?.[0]).toMatchObject({ location: { directory: "/project-b" } })
+    expect(target.location.directory).toBe("/project-b")
+    expect(target.sessionID).toBe("ses_generated")
+  })
+
   test("resumes an existing Mini target and attaches its environment", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     const selected = session("ses_resume", "/project")

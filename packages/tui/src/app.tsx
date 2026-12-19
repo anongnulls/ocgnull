@@ -217,7 +217,16 @@ export type TuiInput = {
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const log = input.log ?? (() => {})
   const global = yield* Global.Service
-  const config = Config.resolve(yield* Effect.tryPromise(() => input.config.get()), {
+  const initialConfig = yield* Effect.tryPromise(() => input.config.get()).pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        const message = error instanceof Error ? error.message : String(error)
+        process.stderr.write("Warning: could not read CLI configuration: " + message + "\n")
+        return {}
+      }),
+    ),
+  )
+  const config = Config.resolve(initialConfig, {
     terminalSuspend: process.platform !== "win32",
   })
   const headers = Service.headers(input.server.endpoint)
