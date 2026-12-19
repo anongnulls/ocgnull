@@ -365,6 +365,7 @@ const ConfigContext = createContext<{
   revision: Accessor<number>
   error: Accessor<string | undefined>
   update: Interface["update"]
+  reload: () => Promise<void>
 }>()
 
 export function ConfigProvider(props: {
@@ -399,6 +400,21 @@ export function ConfigProvider(props: {
     pending = save.catch(() => {})
     return save
   }
+  const reload = () => {
+    if (!host) return Promise.resolve()
+    const task = pending.then(async () => {
+      try {
+        const info = await host.get()
+        if (info === undefined) throw new Error("Invalid configuration file")
+        apply(info)
+      } catch (cause) {
+        setError(message(cause))
+        throw cause
+      }
+    })
+    pending = task.catch(() => {})
+    return task
+  }
   const watchers = host?.path
     ? watchFile(host.path, () => {
         pending = pending.then(async () => {
@@ -414,7 +430,7 @@ export function ConfigProvider(props: {
     : []
   onCleanup(() => watchers.forEach((watcher) => watcher?.close()))
   return (
-    <ConfigContext.Provider value={{ data: config, path: host?.path, revision, error, update }}>
+    <ConfigContext.Provider value={{ data: config, path: host?.path, revision, error, update, reload }}>
       {props.children}
     </ConfigContext.Provider>
   )

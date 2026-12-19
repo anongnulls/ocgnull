@@ -671,12 +671,13 @@ function InlineBridge(props: {
     )
   }
   const matchesDirectory = (directory: string | undefined) =>
-    directory === undefined || directory === activeDirectory()
+    directory !== undefined && directory === activeDirectory()
 
   let executeControlCommand: (name: string) => Promise<boolean> = async () => false
   onCleanup(
     client.event.on("tui.command.execute", (evt) => {
       if (!matchesDirectory(evt.location?.directory)) return
+      if (dialog.stack.length > 0 || props.blocking?.() === true) return
       const name = evt.data.command
       void executeControlCommand(name).then((handled) => {
         if (handled) return
@@ -708,6 +709,7 @@ function InlineBridge(props: {
   onCleanup(
     client.event.on("tui.prompt.append", (evt) => {
       if (!matchesDirectory(evt.location?.directory)) return
+      if (dialog.stack.length > 0 || props.blocking?.() === true) return
       setup.onPromptInsert?.({ text: evt.data.text, append: true })
     }),
   )
@@ -1852,7 +1854,11 @@ function InlineBridge(props: {
         toast.show({ variant: "info", message: "Reloading configuration…", duration: 30000 })
         await client.api.location
           .reload()
-          .then(() => toast.show({ variant: "success", message: "Configuration reloaded" }))
+          .then(async () => {
+            await configState.reload()
+            await Promise.allSettled([data.project.sync(), data.location.sync()])
+            toast.show({ variant: "success", message: "Configuration reloaded" })
+          })
           .catch(toast.error)
         return true
       }
