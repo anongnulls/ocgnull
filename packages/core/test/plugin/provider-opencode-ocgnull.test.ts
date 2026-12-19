@@ -1972,6 +1972,91 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     }),
   )
 
+  it.effect("treats a token-only legacy revocation as requiring authenticated recovery", () =>
+    Effect.gen(function* () {
+      let mode: "active" | "unavailable" = "active"
+      const handler = (req: Request) => {
+        if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+        if (mode === "unavailable") return new Response(null, { status: 520 })
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "legacy-binding-model": { name: "Legacy Binding Model" } },
+            },
+          },
+        })
+      }
+      const bus = yield* Bus.Service
+      const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const server = "http://127.0.0.1:19987"
+      const orgID = "wrk_legacy_binding"
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_legacy_binding",
+          metadata: { server, orgID, orgName: "Legacy Binding" },
+        }),
+      })
+      const workspace = JSON.stringify([
+        server,
+        `credential:${created.id}`,
+        orgID,
+        Hash.sha256("sk_legacy_binding").slice(0, 16),
+      ])
+      const remoteFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+      const markerFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.signed-out`)
+      fs.rmSync(remoteFile, { recursive: true, force: true })
+      fs.rmSync(markerFile, { force: true })
+      const graphLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+        ])
+      const visible = () =>
+        Effect.gen(function* () {
+          const models = yield* Model.Service
+          return (yield* models.available()).some((model) => model.id === "legacy-binding-model")
+        })
+      try {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(true)
+          }).pipe(Effect.provide(graphLayer())),
+        )
+        expect(fs.existsSync(remoteFile)).toBe(true)
+        yield* credentials.update(created.id, {
+          value: Credential.Key.make({
+            type: "key",
+            key: "sk_legacy_binding",
+            metadata: {
+              server,
+              orgID,
+              orgName: "Legacy Binding",
+              consoleSignedOut: "legacy-revoked-token",
+            },
+          }),
+        })
+        mode = "unavailable"
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(false)
+          }).pipe(Effect.provide(graphLayer())),
+        )
+      } finally {
+        fs.rmSync(remoteFile, { recursive: true, force: true })
+        fs.rmSync(markerFile, { force: true })
+      }
+    }),
+  )
+
   it.effect("direct 401 SignedOutError clears cached Console config and Config.integration Failed does not advance snapshot", () =>
     Effect.gen(function* () {
       let configMode: "ok" | "401" = "ok"

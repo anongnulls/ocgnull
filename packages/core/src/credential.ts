@@ -180,31 +180,63 @@ const layer = Layer.effect(
               return current.value
             }
             const value = yield* input.refresh(current.value).pipe(Effect.timeout("30 seconds"))
-            const latest = yield* service.get(id)
-            if (latest?.value.type !== "oauth") return undefined
-            if (latest.value.access !== current.value.access || latest.value.refresh !== current.value.refresh) {
-              yield* Effect.logWarning("credential refresh discarded", {
-                credentialID: id,
-                reason: "changed_meanwhile",
-              })
-              return latest.value
+            const beforeMetadata = current.value.metadata
+            let committed: OAuth | undefined
+            let committedMetadata: Record<string, unknown> | undefined = value.metadata
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const latest = yield* service.get(id)
+              if (latest?.value.type !== "oauth") return undefined
+              if (latest.value.access !== current.value.access || latest.value.refresh !== current.value.refresh) {
+                yield* Effect.logWarning("credential refresh discarded", {
+                  credentialID: id,
+                  reason: "changed_meanwhile",
+                })
+                return latest.value
+              }
+              // Preserve metadata written concurrently (e.g. a revocation marker) while applying the
+              // refresh's own metadata changes, so rotated tokens are still committed on metadata-only races.
+              const latestMetadata = latest.value.metadata
+              const afterMetadata = value.metadata
+              const hasMetadata =
+                latestMetadata !== undefined || beforeMetadata !== undefined || afterMetadata !== undefined
+              const mergedMetadata: Record<string, unknown> | undefined = hasMetadata
+                ? (() => {
+                    const merged: Record<string, unknown> = { ...(latestMetadata ?? {}) }
+                    for (const [key, next] of Object.entries(afterMetadata ?? {})) {
+                      if (!Object.is(beforeMetadata?.[key], next)) merged[key] = next
+                    }
+                    for (const key of Object.keys(beforeMetadata ?? {})) {
+                      if (!(key in (afterMetadata ?? {}))) delete merged[key]
+                    }
+                    return merged
+                  })()
+                : undefined
+              const { metadata: _discard, ...restValue } = value
+              const nextValue = (mergedMetadata === undefined
+                ? restValue
+                : { ...restValue, metadata: mergedMetadata }) as OAuth
+              const metadataSnapshot = JSON.stringify(latestMetadata ?? null)
+              const updated = yield* db
+                .update(CredentialTable)
+                .set({ value: nextValue })
+                .where(
+                  and(
+                    eq(CredentialTable.id, id),
+                    sql`json_extract(${CredentialTable.value}, '$.access') = ${current.value.access}`,
+                    sql`json_extract(${CredentialTable.value}, '$.refresh') = ${current.value.refresh}`,
+                    sql`COALESCE(json_extract(${CredentialTable.value}, '$.metadata'), json('null')) = ${metadataSnapshot}`,
+                  )!,
+                )
+                .returning({ id: CredentialTable.id })
+                .get()
+                .pipe(logFailure("credential refresh failed", { credentialID: id }))
+              if (updated) {
+                committed = nextValue
+                committedMetadata = mergedMetadata
+                break
+              }
             }
-            const metadataSnapshot = JSON.stringify(current.value.metadata ?? null)
-            const updated = yield* db
-              .update(CredentialTable)
-              .set({ value })
-              .where(
-                and(
-                  eq(CredentialTable.id, id),
-                  sql`json_extract(${CredentialTable.value}, '$.access') = ${current.value.access}`,
-                  sql`json_extract(${CredentialTable.value}, '$.refresh') = ${current.value.refresh}`,
-                  sql`COALESCE(json_extract(${CredentialTable.value}, '$.metadata'), json('null')) = ${metadataSnapshot}`,
-                )!,
-              )
-              .returning({ id: CredentialTable.id })
-              .get()
-              .pipe(logFailure("credential refresh failed", { credentialID: id }))
-            if (!updated) {
+            if (!committed) {
               const after = yield* service.get(id)
               if (after?.value.type !== "oauth") return undefined
               yield* Effect.logWarning("credential refresh discarded", {
@@ -220,8 +252,8 @@ const layer = Layer.effect(
               labelChanged: false,
             })
             if (
-              value.metadata?.orgID !== current.value.metadata?.orgID ||
-              value.metadata?.server !== current.value.metadata?.server
+              committedMetadata?.orgID !== beforeMetadata?.orgID ||
+              committedMetadata?.server !== beforeMetadata?.server
             ) {
               yield* bus.publish(
                 Event.Updated,
@@ -229,7 +261,7 @@ const layer = Layer.effect(
                 { global: true },
               )
             }
-            return value
+            return committed
           }),
         ),
       ),

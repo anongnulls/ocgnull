@@ -234,17 +234,22 @@ const layer = Layer.effect(
           { concurrency: "unbounded" },
         )
       }
-      const items = Array.from(pending.values())
-      pending.clear()
-      for (const item of items) item.settled = true
+      // A waiter whose Always save is still running keeps its own reply outcome; close settles only
+      // unclaimed waiters and leaves claimed entries for the claiming reply to settle.
+      const items = Array.from(pending.values()).filter((item) => item.claim === undefined && !item.settled)
+      for (const item of items) {
+        pending.delete(item.request.id)
+        item.settled = true
+      }
+      yield* Effect.forEach(items, (item) => Deferred.fail(item.deferred, new DeclinedError()), {
+        concurrency: "unbounded",
+      })
       yield* Effect.forEach(items, (item) =>
-        bus
-          .publish(Permission.Event.Replied, {
-            sessionID: item.request.sessionID,
-            requestID: item.request.id,
-            reply: "reject",
-          })
-          .pipe(Effect.ensuring(Deferred.fail(item.deferred, new DeclinedError()))),
+        bus.publish(Permission.Event.Replied, {
+          sessionID: item.request.sessionID,
+          requestID: item.request.id,
+          reply: "reject",
+        }),
       ).pipe(Effect.ensuring(Effect.forEach(items, (item) => releaseClaim(item))))
     }).pipe(Effect.uninterruptible)
     yield* Effect.addFinalizer(() => close)
@@ -504,8 +509,9 @@ const layer = Layer.effect(
             for (const [, item] of pending) {
               if (item.request.sessionID !== existing.request.sessionID) continue
               if (item.request.source?.messageID !== existing.request.source?.messageID) continue
-              // Feedback applies to the whole batch, so parallel asks don't end the step.
-              yield* rejectItem(item, input.message)
+              // Feedback applies to the whole batch, so parallel asks don't end the step. Competing
+              // approval claims must not block cancellation of the rest of the batch.
+              yield* rejectItem(item, input.message, true)
             }
             return
           }

@@ -93,7 +93,11 @@ type ConsoleConfig = NonNullable<Effect.Success<ReturnType<typeof fetchConfig>>>
   readonly skills: (typeof ConsoleSkills.Type)["skills"]
 }
 // Each Location has its own snapshot, but explicit sign-out is shared for that workspace.
-type WorkspaceAuth = { readonly signedOut: boolean; readonly revokedToken?: string; readonly recoveredToken?: string }
+type WorkspaceAuth = {
+  readonly signedOut: boolean
+  readonly revokedToken?: string
+  readonly recoveredTokens?: readonly string[]
+}
 type ConsoleCacheResult =
   | { readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>; readonly auth: WorkspaceAuth | undefined }
   | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
@@ -315,11 +319,16 @@ export const OpencodePlugin = define<
         if (workspaceKey(connection, stored.value) !== workspace) return
         const storedToken = stored.value.metadata?.consoleSignedOut
         const storedWorkspace = stored.value.metadata?.consoleSignedOutWorkspace
-        if (typeof storedToken !== "string" || storedToken !== token || storedWorkspace !== workspace) return
+        if (typeof storedToken !== "string" || storedToken !== token) return
+        if (storedWorkspace !== undefined && storedWorkspace !== workspace) return
+        const ifEquals =
+          storedWorkspace === undefined
+            ? { consoleSignedOut: token }
+            : { consoleSignedOut: token, consoleSignedOutWorkspace: workspace }
         yield* credentials
           .patchMetadata(stored.id, {
             remove: ["consoleSignedOut", "consoleSignedOutWorkspace"],
-            ifEquals: { consoleSignedOut: token, consoleSignedOutWorkspace: workspace },
+            ifEquals,
           })
           .pipe(
             Effect.catchCause(() =>
@@ -332,7 +341,12 @@ export const OpencodePlugin = define<
     const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
       if (auth.get(workspace) !== previous || previous?.signedOut) return
       const revokedToken = globalThis.crypto.randomUUID()
-      auth.set(workspace, { signedOut: true, revokedToken })
+      const recoveredTokens = previous?.recoveredTokens
+      auth.set(workspace, {
+        signedOut: true,
+        revokedToken,
+        ...(recoveredTokens?.length ? { recoveredTokens } : {}),
+      })
       // Keep the revocation independently of the policy cache with an atomic metadata-only SQL patch so a
       // concurrent OAuth refresh's rotated tokens or organization metadata can never be overwritten.
       const active = yield* ctx.integration.connection.active("opencode")
@@ -408,7 +422,10 @@ export const OpencodePlugin = define<
         const workspace = workspaceKey(connection, stored.value)
         const token = stored.value.metadata?.consoleSignedOut
         const tokenWorkspace = stored.value.metadata?.consoleSignedOutWorkspace
-        const revoked = typeof token === "string" && tokenWorkspace === workspace
+        // Token-only records from before workspace binding upgrade are legacy revocations for this
+        // credential; an explicit different workspace binding is ignored.
+        const revoked =
+          typeof token === "string" && (tokenWorkspace === undefined || tokenWorkspace === workspace)
         return {
           workspace,
           organization: organizationName(stored.value),
@@ -503,7 +520,10 @@ export const OpencodePlugin = define<
       const preResolved = yield* storedWorkspace(connection)
       if (preResolved?.revoked) {
         const current = auth.get(preResolved.workspace)
-        if (current?.recoveredToken === preResolved.revokedToken) {
+        if (
+          preResolved.revokedToken !== undefined &&
+          current?.recoveredTokens?.includes(preResolved.revokedToken) === true
+        ) {
           // This shared Cache already recovered the observed revocation; do not re-seed from a stale read.
         } else if (!current?.signedOut) {
           auth.set(preResolved.workspace, { signedOut: true, revokedToken: preResolved.revokedToken })
@@ -568,9 +588,14 @@ export const OpencodePlugin = define<
                       // Only an authenticated config response recovers a sign-out; a 404 (undefined) does not.
                       if (atStart?.signedOut && remote !== undefined) {
                         const recoveredToken = atStart.revokedToken
+                        const priorRecovered = atStart.recoveredTokens ?? []
+                        const recoveredTokens =
+                          recoveredToken !== undefined && !priorRecovered.includes(recoveredToken)
+                            ? [...priorRecovered, recoveredToken]
+                            : priorRecovered
                         auth.set(workspace, {
                           signedOut: false,
-                          ...(recoveredToken === undefined ? {} : { recoveredToken }),
+                          ...(recoveredTokens.length ? { recoveredTokens } : {}),
                         })
                         clearPersistedSignedOut(workspace)
                         yield* clearStoredConsoleSignedOut(workspace, connection, atStart)

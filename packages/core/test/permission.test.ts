@@ -1132,6 +1132,43 @@ describe("Permission", () => {
     }),
   )
 
+  itSaved.effect("batch rejection does not wait on a sibling approval save", () =>
+    Effect.gen(function* () {
+      savedHold.added = 0
+      savedHold.started = yield* Deferred.make<void>()
+      savedHold.gate = yield* Deferred.make<void>()
+      const started = savedHold.started
+      const gate = savedHold.gate
+      try {
+        yield* setup()
+        const service = yield* Permission.Service
+        const sibling = yield* waitForRequest({
+          id: Permission.ID.create("per_sibling"),
+          resources: ["src/other.ts"],
+          save: ["src/*"],
+        })
+        const main = yield* waitForRequest({
+          id: Permission.ID.create("per_test"),
+          resources: ["src/index.ts"],
+          save: ["src/*"],
+        })
+        const approval = yield* Effect.forkScoped(service.reply({ requestID: sibling.request.id, reply: "always" }))
+        yield* Deferred.await(started)
+        expect(savedHold.added).toBe(1)
+        yield* service.reply({ requestID: main.request.id, reply: "reject" })
+        expect(yield* service.list()).toEqual([])
+        yield* Deferred.succeed(gate, undefined)
+        const approvalExit = yield* Fiber.await(approval)
+        expect(approvalExit._tag).toBe("Failure")
+        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Failure")
+        expect((yield* Fiber.await(main.fiber))._tag).toBe("Failure")
+      } finally {
+        savedHold.started = undefined
+        savedHold.gate = undefined
+      }
+    }),
+  )
+
   it.effect("rechecks save policy before recording an Always approval", () =>
     Effect.gen(function* () {
       yield* setup()

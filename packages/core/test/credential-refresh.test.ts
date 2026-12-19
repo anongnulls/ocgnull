@@ -58,7 +58,7 @@ describe("Credential.refresh", () => {
     }),
   )
 
-  it.effect("does not overwrite metadata patched while a refresh ran", () =>
+  it.effect("retains rotated tokens while preserving metadata patched during a refresh", () =>
     Effect.gen(function* () {
       const credentials = yield* Credential.Service
       const created = yield* credentials.create({
@@ -97,10 +97,15 @@ describe("Credential.refresh", () => {
       yield* credentials.patchMetadata(created.id, { set: { consoleSignedOut: "revoked-token" } })
       yield* Deferred.succeed(release, undefined)
       const result = yield* Fiber.join(fiber)
-      expect(result?.access).toBe("old-access")
+      expect(result?.access).toBe("new-access")
+      expect(result?.refresh).toBe("new-refresh")
+      expect(result?.metadata?.consoleSignedOut).toBe("revoked-token")
       const stored = yield* credentials.get(created.id)
       expect(stored?.value.type).toBe("oauth")
-      if (stored?.value.type === "oauth") expect(stored.value.access).toBe("old-access")
+      if (stored?.value.type === "oauth") {
+        expect(stored.value.access).toBe("new-access")
+        expect(stored.value.refresh).toBe("new-refresh")
+      }
       expect(stored?.value.metadata?.consoleSignedOut).toBe("revoked-token")
     }),
   )
