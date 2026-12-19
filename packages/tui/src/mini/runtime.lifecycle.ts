@@ -87,6 +87,9 @@ export type LifecycleInput = {
   onInlineSessionTitle?: (title?: string) => void
   onInlineSessionLocation?: (location: import("@opencode/client/promise").LocationRef) => void
   onInlineConfigUpdater?: (fn: (update: (draft: any) => void) => Promise<Config.Info>) => void
+  onInlineEditorContext?: (fn: () => { text: string; sent: () => void } | undefined) => void
+  onInlinePromptHistory?: (api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void }) => void
+  onInlineEditorContextLabel?: (label: string | undefined) => void
   onInlineReplay?: () => void
   onPromptInsert?: (prompt: InlinePromptInput) => void
   onPromptClear?: () => void
@@ -287,6 +290,9 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
           onSessionLocation: (location) => input.onInlineSessionLocation?.(location),
           registerConfigUpdater: (fn: (update: (draft: any) => void) => Promise<Config.Info>) =>
             input.onInlineConfigUpdater?.(fn),
+          registerEditorContext: (fn) => input.onInlineEditorContext?.(fn),
+          onPromptHistory: (api) => input.onInlinePromptHistory?.(api),
+          onEditorContextLabel: (label) => input.onInlineEditorContextLabel?.(label),
           onPromptInsert: (prompt: InlinePromptInput) =>
             input.onPromptInsert?.(prompt),
           onPromptClear: () => input.onPromptClear?.(),

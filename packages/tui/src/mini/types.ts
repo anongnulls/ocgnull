@@ -287,6 +287,9 @@ export type InlineSetup = {
   onReplay?: () => void
   onConfigChange?: (config: Config.Resolved) => void
   registerConfigUpdater?: (fn: (update: (draft: any) => void) => Promise<Config.Info>) => void
+  registerEditorContext?: (fn: () => { text: string; sent: () => void } | undefined) => void
+  onPromptHistory?: (api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void }) => void
+  onEditorContextLabel?: (label: string | undefined) => void
   onSessionTitle?: (title?: string) => void
   onSessionLocation?: (location: LocationRef) => void
   onPromptInsert?: (prompt: InlinePromptInput) => void
@@ -623,4 +626,6 @@ export type FooterApi = {
   getPrompt?(): RunPrompt | undefined
   replacePrompt?(prompt: RunPrompt): void
   submitPrompt?(): void
+  setPromptHistory?(api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined): void
+  setEditorContextLabel?(label: string | undefined): void
 }

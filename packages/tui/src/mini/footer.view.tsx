@@ -10,10 +10,8 @@
 /** @jsxImportSource @opentui/solid */
 import { useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
-import { PromptHistoryContext } from "../prompt/history"
-import { historyToPrompt, promptToHistory } from "./history-bridge"
 import { RGBA, TextBuffer, TextBufferView } from "@opentui/core"
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, useContext } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { OneCellSpinner } from "../component/one-cell-spinner"
 import { WORK_SPINNERS, SEED_MONO } from "../ui/one-cell-motion"
 import { entrySplashLayout } from "./splash"
@@ -132,6 +130,8 @@ type RunFooterViewProps = {
   onSubagentSelect?: (sessionID: string | undefined) => void
   onSubagentInterrupt?: (sessionID: string) => void
   onComposer?: (composer: import("./footer.prompt").PromptState) => void
+  promptHistory?: () => { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined
+  editorContextLabel?: () => string | undefined
   inline?: boolean
 }
 
@@ -251,6 +251,7 @@ export function RunFooterView(props: RunFooterViewProps) {
   })
   const block = createMemo(() => runTheme().block)
   const footerStatus = createMemo(() => {
+    const editorLabel = props.editorContextLabel?.()
     const current = model()?.model ?? props.state().model.trim()
     const variant = props.currentVariant()
     const details = [busy() ? "running" : "idle", `agent ${props.currentAgent()}`]
@@ -260,6 +261,7 @@ export function RunFooterView(props: RunFooterViewProps) {
     if (queuedPrompts().length > 0) details.push(`${queuedPrompts().length} pending`)
     if (activeTabs().length > 0) details.push(`${activeTabs().length} subagent${activeTabs().length === 1 ? "" : "s"}`)
     if (props.state().goal) details.push(`◎ ${props.state().goal}`)
+    if (editorLabel) details.push(editorLabel)
     return details.join(props.mono ? " - " : " · ")
   })
   const permission = createMemo<Extract<FooterView, { type: "permission" }> | undefined>(() => {
@@ -379,10 +381,7 @@ export function RunFooterView(props: RunFooterViewProps) {
 
     openTab(next.sessionID)
   }
-  const promptHistory = useContext(PromptHistoryContext)
-  const persistedHistory = createMemo(() =>
-    promptHistory ? promptHistory.entries.map(historyToPrompt) : undefined,
-  )
+  const promptHistory = () => props.promptHistory?.()
   const [promptRows, setPromptRows] = createSignal(1)
   const composer = createPromptState({
     directory: props.directory,
@@ -401,12 +400,11 @@ export function RunFooterView(props: RunFooterViewProps) {
     inline: props.inline,
     imagePreview: props.inline ? false : props.tuiConfig.prompt?.image_preview,
     clipboard: props.clipboard,
-    history: () => persistedHistory() ?? props.history?.() ?? [],
+    history: () => promptHistory()?.entries() ?? props.history?.() ?? [],
     queuedPrompts: queue,
     onQueuedPromptSteer: (inboxID) => queuedPromptAction("steer", inboxID),
     onSubmit: (input) => {
-      const entry = promptToHistory(input)
-      if (promptHistory && entry) void promptHistory.append(entry)
+      promptHistory()?.append(input)
       return props.onSubmit(input)
     },
     onCycle: props.onCycle,

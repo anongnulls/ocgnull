@@ -8,7 +8,7 @@
 //
 // Existing footer unit tests render RunFooterView without inline services; in that case RunFooter
 // keeps its original minimal provider tree and none of this code mounts.
-import { ErrorBoundary, createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
+import { useContext, ErrorBoundary, createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor, type JSX } from "solid-js"
 import { TextAttributes, type CliRenderer, type ScrollBoxRenderable } from "@opentui/core"
 import { useRenderer, useKeyboard } from "@opentui/solid"
 import path from "node:path"
@@ -18,7 +18,7 @@ import { AttentionProvider, useAttention } from "../context/attention"
 import { ClipboardProvider, useClipboard, type ClipboardService } from "../context/clipboard"
 import { ClientProvider, useClient } from "../context/client"
 import { DataProvider, useData } from "../context/data"
-import { EditorContextProvider } from "../context/editor"
+import { EditorContextProvider, editorContextFileLabel, formatEditorContext, useEditorContext } from "../context/editor"
 import { ExitProvider } from "../context/exit"
 import { Keymap } from "../context/keymap"
 import { LocationProvider, useLocation } from "../context/location"
@@ -40,7 +40,7 @@ import { StorageProvider } from "../context/storage"
 import { ThemeProvider, createThemeSource, useTheme, useThemes } from "../context/theme"
 import { LocalProvider, useLocal } from "../context/local"
 import { FrecencyProvider } from "../prompt/frecency"
-import { PromptHistoryProvider } from "../prompt/history"
+import { PromptHistoryContext, PromptHistoryProvider } from "../prompt/history"
 import { PromptStashProvider } from "../prompt/stash"
 import { Toast, ToastProvider, useToast } from "../ui/toast"
 import { DialogProvider, useDialog } from "../ui/dialog"
@@ -653,6 +653,8 @@ function InlineBridge(props: {
   const attention = useAttention()
   const clipboard = useClipboard()
   const themes = useThemes()
+  const editor = useEditorContext()
+  const promptHistoryContext = useContext(PromptHistoryContext)
   const restorePrompt = usePromptRestore()
   const promptStash = usePromptStash()
   const keymap = Keymap.use()
@@ -915,6 +917,30 @@ function InlineBridge(props: {
   )
   createEffect(() => {
     setup.registerConfigUpdater?.((update) => configState.update(update))
+  })
+  createEffect(() => {
+    setup.registerEditorContext?.(() => {
+      if (configState.data.prompt?.editor === false) return
+      const selection = editor.selection()
+      if (!selection || editor.labelState() !== "pending") return
+      return { text: formatEditorContext(selection), sent: () => editor.markSelectionSent() }
+    })
+  })
+  createEffect(() => {
+    setup.onPromptHistory?.({
+      entries: () => promptHistoryContext?.entries.map(promptInfoToRunPrompt) ?? [],
+      append: (prompt) => {
+        if (!promptHistoryContext) return
+        void promptHistoryContext.append(runPromptToPromptInfo(prompt))
+      },
+    })
+  })
+  createEffect(() => {
+    const enabled = configState.data.prompt?.editor !== false
+    const selection = enabled ? editor.selection() : undefined
+    setup.onEditorContextLabel?.(
+      selection ? (editor.labelState() === "pending" ? "◆ " : "") + editorContextFileLabel(selection) : undefined,
+    )
   })
   const updateConfig = async (update: (draft: any) => void) => {
     try {
@@ -1353,7 +1379,12 @@ function InlineBridge(props: {
         setup.onPromptSubmit?.()
         return true
       case "prompt.editor_context.clear":
-        toast.show({ message: "No editor context selection", variant: "info" })
+        if (editor.selection()) {
+          editor.clearSelection()
+          toast.show({ message: "Editor context cleared", variant: "info" })
+        } else {
+          toast.show({ message: "No editor context selection", variant: "info" })
+        }
         return true
       case "session.parent": {
         const id = activeSessionID()
@@ -2028,9 +2059,7 @@ function InlineBridge(props: {
     },
   }
 
-  createEffect(() => {
-    props.onController?.(controller)
-  })
+  props.onController?.(controller)
   onCleanup(() => props.onController?.(undefined))
 
   return null

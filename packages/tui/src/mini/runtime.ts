@@ -225,6 +225,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     clear?: () => void
     location?: (location: import("@opencode/client/promise").LocationRef) => void
     updateConfig?: (update: (draft: any) => void) => Promise<Config.Info>
+    takeEditorContext?: () => { text: string; sent: () => void } | undefined
   } = {}
   const ctx = await input.boot()
   const runtimeController = new AbortController()
@@ -289,6 +290,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     onInlineConfigUpdater: (fn) => {
       inlineHooks.updateConfig = fn
     },
+    onInlineEditorContext: (fn) => {
+      inlineHooks.takeEditorContext = fn
+    },
+    onInlinePromptHistory: (api) => footer.setPromptHistory?.(api),
+    onInlineEditorContextLabel: (label) => footer.setEditorContextLabel?.(label),
     onInlineReplay: () => requestReplay(),
     onPromptInsert: (prompt) => inlineHooks.insert?.(prompt),
     onPromptClear: () => inlineHooks.clear?.(),
@@ -1299,6 +1305,14 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     await startFreshSession(route.location)
   }
 
+  const sendEditorContext = async (prompt: RunPrompt) => {
+    if (prompt.mode === "shell") return
+    const context = inlineHooks.takeEditorContext?.()
+    if (!context) return
+    await state.sdk.session.synthetic({ sessionID: state.sessionID, text: context.text, resume: false })
+    context.sent()
+  }
+
   const runQueue = async () => {
     await firstPaint
     if (footer.isClosed) return
@@ -1332,6 +1346,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         await state.switching?.catch(() => {})
         await modelTask
         const next = await ensureStream()
+        await sendEditorContext(prompt)
         await next.handle.admitPromptTurn(
           {
             agent: state.agent,
@@ -1364,6 +1379,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         try {
           await modelTask
           const next = await ensureStream()
+          await sendEditorContext(prompt)
           await next.handle.runPromptTurn(
             {
               agent: state.agent,

@@ -239,6 +239,10 @@ export class RunFooter implements FooterApi {
   private setInlineSelectionTarget: Setter<InlineSelection | undefined>
   private promptInsertSignal: Accessor<{ id: number; input: InlinePromptInput } | undefined>
   private promptState: Accessor<import("./footer.prompt").PromptState | undefined>
+  private promptHistoryApi: Accessor<{ entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined>
+  private setPromptHistoryApi: Setter<{ entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined>
+  private editorContextLabelSignal: Accessor<string | undefined>
+  private setEditorContextLabelSignal: Setter<string | undefined>
   private setPromptInsertSignal: Setter<{ id: number; input: InlinePromptInput } | undefined>
   private promptInsertID = 0
   private overlayOpen = false
@@ -359,6 +363,15 @@ export class RunFooter implements FooterApi {
     this.setPromptInsertSignal = setPromptInsertSignal
     const [promptState, setPromptState] = createSignal<import("./footer.prompt").PromptState | undefined>()
     this.promptState = promptState
+    const [promptHistoryApi, setPromptHistoryApi] = createSignal<{
+      entries: () => RunPrompt[]
+      append: (prompt: RunPrompt) => void
+    } | undefined>()
+    this.promptHistoryApi = promptHistoryApi
+    this.setPromptHistoryApi = setPromptHistoryApi
+    const [editorContextLabelSignal, setEditorContextLabelSignal] = createSignal<string | undefined>()
+    this.editorContextLabelSignal = editorContextLabelSignal
+    this.setEditorContextLabelSignal = setEditorContextLabelSignal
     this.base = Math.max(1, renderer.footerHeight - TEXTAREA_MIN_ROWS)
     this.scrollback = this.createScrollback(options.wrote ?? false)
 
@@ -437,6 +450,8 @@ export class RunFooter implements FooterApi {
               onSubagentSelect: options.onSubagentSelect,
               onSubagentInterrupt: options.onSubagentInterrupt,
               onComposer: (state) => setPromptState(() => state),
+              promptHistory: footer.promptHistoryApi,
+              editorContextLabel: footer.editorContextLabelSignal,
               inline: !!options.inline,
             })
             if (!options.inline) return view
@@ -526,6 +541,14 @@ export class RunFooter implements FooterApi {
 
   public submitPrompt(): void {
     this.promptState()?.onSubmit()
+  }
+
+  public setPromptHistory(api: { entries: () => RunPrompt[]; append: (prompt: RunPrompt) => void } | undefined): void {
+    this.setPromptHistoryApi(() => api)
+  }
+
+  public setEditorContextLabel(label: string | undefined): void {
+    this.setEditorContextLabelSignal(label)
   }
 
   public async setConfig(config: import("../config").Config.Resolved): Promise<void> {

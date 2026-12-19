@@ -69,6 +69,8 @@ async function setup(options: {
     onSelection: () => {},
     onConfigChange: (config) => options.onConfigChange?.(config),
     onExitRequest: options.onExitRequest,
+    onPromptHistory: (api) => footer?.setPromptHistory(api),
+    onEditorContextLabel: (label) => footer?.setEditorContextLabel(label),
     onOverlayChange: (open) => footer?.setOverlay(open),
   }
   footer = new RunFooter(app.renderer, {
@@ -441,6 +443,67 @@ test("exit command requests confirmation", async () => {
     await app.renderOnce()
     expect(await footer.inline!.command("exit", "")).toBe(true)
     expect(exits).toBe(1)
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
+
+test("blocking permission surfaces preempt open overlays and restore the dialog state", async () => {
+  const fixture = await setup()
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    expect(footer.inline!.open("settings")).toBe(true)
+    await app.flush()
+    await app.renderOnce()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Settings")
+    footer.event({
+      type: "stream.view",
+      view: {
+        type: "permission",
+        request: { id: "per_preempt", sessionID: "ses_1", action: "read", resources: ["src/index.ts"] },
+      },
+    })
+    await app.flush()
+    await app.renderOnce()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("src/index.ts")
+    footer.event({ type: "stream.view", view: { type: "prompt" } })
+    await app.flush()
+    await app.renderOnce()
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Settings")
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
+test("submitted prompts persist to profile history without media bytes", async () => {
+  const fixture = await setup()
+  const { app, footer, dir } = fixture
+  try {
+    await app.renderOnce()
+    await app.mockInput.typeText("remember this prompt")
+    await app.renderOnce()
+    app.mockInput.pressEnter()
+    await app.renderOnce()
+    await app.flush()
+    const file = path.join(dir.path, "state", "prompt-history.jsonl")
+    const deadline = Date.now() + 2000
+    let text = ""
+    while (Date.now() < deadline) {
+      text = await Bun.file(file).text().catch(() => "")
+      if (text.includes("remember this prompt")) break
+      await Bun.sleep(25)
+    }
+    expect(text).toContain("remember this prompt")
+    expect(text).not.toContain("data:image")
   } finally {
     await fixture.dir[Symbol.asyncDispose]?.()
     footer.destroy()
