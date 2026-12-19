@@ -50,6 +50,7 @@ import type {
   FooterSubagentState,
   FooterView,
   FormCancel,
+  InlineSessionMatch,
   FormReply,
   MiniSettingChange,
   MiniSettings,
@@ -123,6 +124,9 @@ type RunFooterViewProps = {
   onModelSelect: (model: NonNullable<RunInput["model"]>) => void
   onVariantSelect: (variant: string | undefined) => void
   onInlineCommand?: (name: string, args: string) => boolean | Promise<boolean>
+  onInlineOpen?: (name: string, props?: Record<string, unknown>) => boolean
+  onInlineResolveSession?: (query: string) => Promise<InlineSessionMatch | undefined>
+  onInlineOpenSession?: (sessionID: string) => void
   onRows: (rows: number) => void
   onLayout: (input: { route: FooterPromptRoute; subagentRows: number }) => void
   onStatus: (text: string) => void
@@ -268,6 +272,10 @@ export function RunFooterView(props: RunFooterViewProps) {
     if (current) details.push(variant ? `${current} ${variant}` : current)
     if (contextUsage()) details.push(contextUsage())
     if (cost()) details.push(cost())
+    const tpsValue = props.state().tps
+    if (props.miniSettings().tps && tpsValue !== undefined && Number.isFinite(tpsValue)) {
+      details.push(`${tpsValue.toFixed(1)} tok/s`)
+    }
     if (queuedPrompts().length > 0) details.push(`${queuedPrompts().length} pending`)
     if (activeTabs().length > 0) details.push(`${activeTabs().length} subagent${activeTabs().length === 1 ? "" : "s"}`)
     if (props.state().goal) details.push(`◎ ${props.state().goal}`)
@@ -409,14 +417,13 @@ export function RunFooterView(props: RunFooterViewProps) {
     mono: () => props.mono,
     inline: props.inline,
     imagePreview: props.inline ? false : props.tuiConfig.prompt?.image_preview,
+    pasteMode: () => props.tuiConfig.prompt?.paste ?? "compact",
     clipboard: props.clipboard,
     history: () => promptHistory()?.entries() ?? props.history?.() ?? [],
     queuedPrompts: queue,
     onQueuedPromptSteer: (inboxID) => queuedPromptAction("steer", inboxID),
-    onSubmit: (input) => {
-      promptHistory()?.append(input)
-      return props.onSubmit(input)
-    },
+    onSubmit: (input) => props.onSubmit(input),
+    onHistoryAppend: (input) => promptHistory()?.append(input),
     onCycle: props.onCycle,
     onInterrupt: props.onInterrupt,
     onEditorOpen: props.onEditorOpen,
@@ -440,6 +447,12 @@ export function RunFooterView(props: RunFooterViewProps) {
     composer.insertPreset(next.input)
   })
   const shell = createMemo(() => prompt() && composer.shell())
+  const tps = createMemo(() => {
+    const value = props.state().tps
+    if (!props.miniSettings().tps || value === undefined || !Number.isFinite(value)) return
+    if (!footerDetails() || !prompt() || shell()) return
+    return `${value.toFixed(1)} tok/s`
+  })
   const rail = () => {
     if (theme().monochrome) return theme().border
     return shell() ? theme().formfieldFocusedText : agentColor()
@@ -543,6 +556,7 @@ export function RunFooterView(props: RunFooterViewProps) {
             }
           : undefined,
       cost: footerDetails() ? cost() : undefined,
+      tps: tps(),
       provider: info?.provider,
       menu: commandHint(),
       spinner: busy() ? (props.mono ? "*" : "\u25aa") : undefined,
@@ -851,6 +865,22 @@ export function RunFooterView(props: RunFooterViewProps) {
                             queued={queuedPrompts}
                             variants={props.variants}
                             variantCycle={variantCycle()}
+                            shortcutFor={(id) => {
+                              const value = shortcuts.all(id)
+                              return value ? monoShortcut(value, props.mono) : undefined
+                            }}
+                            resolveSession={props.onInlineResolveSession}
+                            onSession={(session) => {
+                              closePanel()
+                              props.onInlineOpenSession?.(session.id)
+                            }}
+                            onSetting={(setting) => {
+                              closePanel()
+                              if (props.onInlineOpen?.("settings", { setting: setting.title })) return
+                              if (props.inline && props.onInlineCommand)
+                                void Promise.resolve(props.onInlineCommand("settings", ""))
+                              else openSettings()
+                            }}
                             onClose={closePanel}
                             onAgent={openAgent}
                             onModel={openModel}

@@ -2801,3 +2801,83 @@ test("direct variant panel renders current variant selector", async () => {
     app.renderer.destroy()
   }
 })
+
+test("command panel exposes settings, configured shortcuts, and session lookup", async () => {
+  let chosen: string | undefined
+  let opened: string | undefined
+  const sessionID = "ses_12345678901234567890123456"
+  const app = await testRender(
+    () => (
+      <box width={100} height={RUN_COMMAND_PANEL_ROWS}>
+        <RunCommandMenuBody
+          theme={() => RUN_THEME_FALLBACK.footer}
+          commands={() => []}
+          subagents={() => []}
+          queued={() => []}
+          variants={() => []}
+          variantCycle="ctrl+t"
+          shortcutFor={(id) => (id === "prompt.editor" ? "ctrl+e" : undefined)}
+          resolveSession={async (id) =>
+            id === sessionID
+              ? { id, title: "Fix login", directory: "/repo/app", project: "App", archived: true }
+              : undefined
+          }
+          onSession={(session) => {
+            opened = session.id
+          }}
+          onSetting={(setting) => {
+            chosen = setting.title
+          }}
+          onClose={() => {}}
+          onAgent={() => {}}
+          onModel={() => {}}
+          onEditor={() => {}}
+          onSubagent={() => {}}
+          onQueued={() => {}}
+          onVariant={() => {}}
+          onVariantCycle={() => {}}
+          onStatus={() => {}}
+          onSettings={() => {}}
+          onCommand={() => {}}
+          onNew={() => {}}
+          onExit={() => {}}
+        />
+      </box>
+    ),
+    { width: 100, height: RUN_COMMAND_PANEL_ROWS + 1 },
+  )
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("ctrl+e")
+    await app.mockInput.typeText("large pastes")
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("Large pastes")
+    app.mockInput.pressEnter()
+    expect(chosen).toBe("Large pastes")
+    app.mockInput.pressKey("u", { ctrl: true })
+    await app.mockInput.typeText(sessionID)
+    await app.renderOnce()
+    await Bun.sleep(1)
+    await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Fix login")
+    expect(frame).toContain("archived")
+    app.mockInput.pressEnter()
+    expect(opened).toBe(sessionID)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("statusline shows streaming tokens per second only when enabled", async () => {
+  const app = await renderFooter({ state: { tps: 12.34 }, height: 8 })
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("12.3 tok/s")
+    app.setMiniSettings({ ...resolveMiniSettings(), tps: false })
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("tok/s")
+  } finally {
+    app.cleanup()
+  }
+})

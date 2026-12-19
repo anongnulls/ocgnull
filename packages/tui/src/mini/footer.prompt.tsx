@@ -19,6 +19,7 @@ import {
 import { useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { deleteCells, normalizePromptContent } from "../prompt/content"
+import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../prompt/part"
 import { deduplicatePromptImages, promptAttachmentLabel } from "../prompt/attachment"
 import { resolvePastedAttachments } from "../component/prompt/local-attachment"
 import { createTuiClipboard, type OwnedClipboardService } from "../clipboard"
@@ -50,6 +51,7 @@ import {
   mentionTriggerIndex,
   slashTriggerIndex,
   isNewCommand,
+  expandPromptPaste,
   movePromptHistory,
   promptCopy,
   pushPromptHistory,
@@ -73,6 +75,7 @@ import type {
   RunAgent,
   RunCommand,
   RunDelivery,
+  RunPastedText,
   RunPrompt,
   RunPromptPart,
   RunReference,
@@ -144,11 +147,13 @@ type PromptInput = {
   mono: Accessor<boolean>
   inline?: boolean
   imagePreview?: boolean
+  pasteMode?: Accessor<"compact" | "full">
   clipboard?: Pick<ClipboardService, "read">
   history?: Accessor<RunPrompt[]>
   queuedPrompts: Accessor<FooterQueuedPrompt[]>
   onQueuedPromptSteer: (inboxID: string) => Promise<boolean>
   onSubmit: (input: RunPrompt) => boolean | Promise<boolean>
+  onHistoryAppend?: (input: RunPrompt) => void
   onCycle: () => void
   onInterrupt: () => boolean
   onEditorOpen: (input: { value: string }) => Promise<string | undefined>
@@ -393,8 +398,11 @@ export function createPromptState(input: PromptInput): PromptState {
   let tick = false
   let prev = input.view()
   let type = 0
+  let pasteType = 0
   let parts: Mention[] = []
   let marks = new Map<number, number>()
+  let pasted: RunPastedText[] = []
+  let pasteMarks = new Map<number, number>()
   const [draftParts, setDraftParts] = createSignal<RunPromptPart[]>([])
   const attachments = createMemo(() =>
     draftParts().flatMap((part) =>
@@ -759,7 +767,28 @@ export function createPromptState(input: PromptInput): PromptState {
     }
     parts = []
     marks = new Map()
+    pasted = []
+    pasteMarks = new Map()
     setDraftParts([])
+  }
+
+  const restorePastes = (value: RunPastedText[]) => {
+    if (!area || area.isDestroyed || pasteType === 0) return
+    pasted = structuredClone(value)
+    pasteMarks = new Map()
+    pasted.forEach((part, index) => {
+      const start = part.source.start
+      const end = part.source.end
+      if (start === undefined || end === undefined) return
+      const id = area!.extmarks.create({
+        start,
+        end,
+        virtual: true,
+        typeId: pasteType,
+        data: { pastedText: part.text },
+      })
+      pasteMarks.set(id, index)
+    })
   }
 
   const restoreParts = (value: RunPromptPart[]) => {
@@ -803,6 +832,7 @@ export function createPromptState(input: PromptInput): PromptState {
     hide()
     area.setText(value.text)
     restoreParts(value.parts)
+    restorePastes(value.pasted ?? [])
     area.cursorOffset = Math.min(cursor, measure(value.text))
     scheduleRows()
     area.focus()
@@ -896,6 +926,24 @@ export function createPromptState(input: PromptInput): PromptState {
     if (type === 0) {
       type = area.extmarks.registerType("run-direct-prompt-part")
     }
+    if (pasteType === 0) {
+      pasteType = area.extmarks.registerType("run-direct-prompt-pasted")
+    }
+    Object.assign(area, {
+      getClipboardText: (text: string) => {
+        const range = area?.getSelection()
+        if (!range || !area || text !== area.getSelectedText()) return expandPastedTextPlaceholders(text, pasted)
+        const ranges = pasted.flatMap((part) => {
+          if (part.source.start < range.start || part.source.end > range.end) return []
+          return [{
+            start: part.source.start - range.start,
+            end: part.source.end - range.start,
+            text: part.text,
+          }]
+        })
+        return expandTrackedPastedText(text, ranges, renderer.widthMethod)
+      },
+    })
     area.on("line-info-change", scheduleRows)
     queueMicrotask(() => {
       if (!area || area.isDestroyed || !input.prompt()) {
@@ -907,23 +955,51 @@ export function createPromptState(input: PromptInput): PromptState {
     })
   }
 
+  const syncPastes = () => {
+    if (!area || area.isDestroyed || pasteType === 0) return
+    const next: RunPastedText[] = []
+    const nextMarks = new Map<number, number>()
+    for (const item of area.extmarks.getAllForTypeId(pasteType)) {
+      const idx = pasteMarks.get(item.id)
+      const part = idx === undefined ? undefined : pasted[idx]
+      const expected = part?.source.text ?? (typeof item.data?.pastedText === "string" ? "[Pasted]" : undefined)
+      if (!part || !expected) continue
+      const text = area.getTextRange(item.start, item.end)
+      if (text !== expected) {
+        area.extmarks.delete(item.id)
+        continue
+      }
+      nextMarks.set(item.id, next.length)
+      next.push({
+        text: part.text,
+        source: { start: item.start, end: item.end, text },
+      })
+    }
+    pasted = next
+    pasteMarks = nextMarks
+  }
+
   const syncDraft = () => {
     if (!area || area.isDestroyed) {
       return
     }
 
     syncParts()
+    syncPastes()
     setDraftParts(parts)
     const command = shell() ? undefined : selectedCommand(area.plainText, draft.command)
+    const pastedCopy = pasted.length ? structuredClone(pasted) : undefined
     draft = shell()
       ? {
           text: area.plainText,
           parts: structuredClone(parts),
+          ...(pastedCopy ? { pasted: pastedCopy } : {}),
           mode: "shell",
         }
       : {
           text: area.plainText,
           parts: structuredClone(parts),
+          ...(pastedCopy ? { pasted: pastedCopy } : {}),
           ...(command ? { command } : {}),
         }
   }
@@ -946,6 +1022,64 @@ export function createPromptState(input: PromptInput): PromptState {
     marks.set(id, parts.length)
     parts.push(part)
     syncDraft()
+  }
+
+  const expandPastedMark = (extmarkId: number) => {
+    if (!area || area.isDestroyed) return false
+    const mark = area.extmarks.get(extmarkId)
+    const index = pasteMarks.get(extmarkId)
+    if (!mark || index === undefined) return false
+    const part = pasted[index]
+    if (!part) return false
+    area.setSelection(mark.start, mark.end)
+    area.insertText(part.text)
+    area.clearSelection()
+    return true
+  }
+
+  const insertPastedText = (content: string, virtualText: string) => {
+    if (!area || area.isDestroyed || pasteType === 0) return false
+    syncDraft()
+    const start = area.cursorOffset
+    const end = start + measure(virtualText)
+    area.insertText(virtualText + " ")
+    const id = area.extmarks.create({
+      start,
+      end,
+      virtual: true,
+      typeId: pasteType,
+      data: { pastedText: content },
+    })
+    pasteMarks.set(id, pasted.length)
+    pasted.push({ text: content, source: { start, end, text: virtualText } })
+    syncDraft()
+    return true
+  }
+
+  const insertPastedContent = (content: string, virtualText?: string) => {
+    if (!area || area.isDestroyed) return
+    const compactText = content.trim()
+    const lineCount = (compactText.match(/\n/g)?.length ?? 0) + 1
+    const compact =
+      virtualText !== undefined ||
+      ((lineCount >= 3 || compactText.length > 150) && input.pasteMode?.() !== "full")
+    if (!compact) {
+      area.insertText(content)
+      return
+    }
+    if (virtualText === undefined) {
+      const cursor = area.cursorOffset
+      const adjacent = area.extmarks.getAllForTypeId(pasteType).find((mark) => {
+        const index = pasteMarks.get(mark.id)
+        return (
+          (mark.end === cursor || mark.end + 1 === cursor) &&
+          index !== undefined &&
+          pasted[index]?.text === compactText
+        )
+      })
+      if (adjacent && expandPastedMark(adjacent.id)) return
+    }
+    insertPastedText(virtualText === undefined ? compactText : content, virtualText ?? `[Pasted ~${lineCount} lines]`)
   }
 
   const paste = (text?: string) => {
@@ -982,9 +1116,9 @@ export function createPromptState(input: PromptInput): PromptState {
               pasteAttachment(file)
               return
             }
-            target.insertText(file.content)
+            insertPastedContent(file.content, `[SVG: ${file.filename || "image"}]`)
           })
-          if (!files) target.insertText(normalized)
+          if (!files) insertPastedContent(normalized)
         } finally {
           applyingPaste = false
         }
@@ -1092,7 +1226,7 @@ export function createPromptState(input: PromptInput): PromptState {
     syncDraft()
     hide()
 
-    const current = promptCopy(draft)
+    const current = expandPromptPaste(promptCopy(draft), renderer.widthMethod)
     try {
       const content = await input.onEditorOpen({
         value: inputValue?.value ?? current.text,
@@ -1501,6 +1635,9 @@ export function createPromptState(input: PromptInput): PromptState {
 
     if (submitting) return
 
+    const historyEntry = promptCopy(next)
+    next = expandPromptPaste(next, renderer.widthMethod)
+
     if (!next.text.trim() && !next.parts.some((part) => part.type === "file")) {
       const queued = delivery === "steer" ? input.queuedPrompts()[0] : undefined
       if (queued) {
@@ -1582,14 +1719,15 @@ export function createPromptState(input: PromptInput): PromptState {
     queueMicrotask(async () => {
       try {
         if (await input.onSubmit(submit)) {
-          push(next)
+          push(historyEntry)
+          input.onHistoryAppend?.(historyEntry)
           if (shellMode) {
             setShellMode(false)
             draft = emptyPrompt(false)
           }
           return
         }
-        restore(next)
+        restore(historyEntry)
       } finally {
         submitting = false
       }

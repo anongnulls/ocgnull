@@ -3,7 +3,8 @@ import { TextAttributes, type InputRenderable, type KeyEvent } from "@opentui/co
 import { useKeyboard, useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 import fuzzysort from "fuzzysort"
-import { createEffect, createMemo, createSignal, type Accessor } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, type Accessor } from "solid-js"
+import { parseSessionID } from "@opencode/util/session-mention"
 import { Keymap } from "../context/keymap"
 import { Config } from "../config"
 import { OneCellSpinner } from "../component/one-cell-spinner"
@@ -21,6 +22,7 @@ import type { RunFooterTheme } from "./theme"
 import type {
   FooterQueuedPrompt,
   FooterSubagentTab,
+  InlineSessionMatch,
   MiniSettingChange,
   MiniSettings,
   RunAgent,
@@ -28,6 +30,7 @@ import type {
   RunInput,
   RunProvider,
 } from "./types"
+import { INLINE_SETTINGS, type InlineSetting } from "./inline-settings"
 import { matchMiniVerbosity, verbosityChange, verbosityLabel } from "./verbosity"
 import { INLINE_COMMANDS } from "./commands"
 
@@ -46,6 +49,9 @@ type CommandEntry =
   | (PanelEntry & { action: "variant.cycle" })
   | (PanelEntry & { action: "variant.list" })
   | (PanelEntry & { action: "settings" })
+  | (PanelEntry & { action: "setting"; setting: InlineSetting })
+  | (PanelEntry & { action: "session"; session: InlineSessionMatch })
+  | (PanelEntry & { action: "session-loading" })
   | (PanelEntry & { action: "slash"; name: string })
   | (PanelEntry & { action: "clear" })
   | (PanelEntry & { action: "exit" })
@@ -138,7 +144,7 @@ function match<T extends PanelEntry>(query: string, entries: T[]) {
   }
 
   return fuzzysort
-    .go(text, entries, { keys: ["display", "category", "description", "keywords"] })
+    .go(text, entries, { keys: ["display", "category", "description", "keywords"], threshold: 0.3 })
     .map((item) => item.obj)
 }
 
@@ -151,6 +157,7 @@ function createSearchablePanelController<T extends PanelEntry>(input: {
   closeOnFirstUp?: boolean
   onKey?: (event: KeyEvent, item: T | undefined) => boolean
   onRows?: (rows: number) => void
+  onQuery?: (query: string) => void
 }) {
   const renderer = useRenderer()
   const term = useTerminalDimensions()
@@ -160,7 +167,11 @@ function createSearchablePanelController<T extends PanelEntry>(input: {
     return footerPanelLayout(renderer.terminalHeight, input.limit)
   })
   let field: InputRenderable | undefined
-  const [query, setQuery] = createSignal("")
+  const [query, setQuerySignal] = createSignal("")
+  const setQuery = (value: string) => {
+    setQuerySignal(value)
+    input.onQuery?.(value)
+  }
   const items = createMemo<T[]>(() => match(query(), input.entries()))
   const menu = createFooterMenuState({ count: () => items().length, limit: () => layout().limit })
   const selected = () => items()[menu.selected()]
@@ -411,20 +422,81 @@ export function RunCommandMenuBody(props: {
   onVariantCycle: () => void
   onStatus: () => void
   onSettings: () => void
+  onSetting?: (setting: InlineSetting) => void
   onCommand: (name: string) => void
   onNew: () => void
   onClear?: () => void
   onExit: () => void
   clearShortcut?: string
+  shortcutFor?: (id: string) => string | undefined
+  resolveSession?: (query: string) => Promise<InlineSessionMatch | undefined>
+  onSession?: (session: InlineSessionMatch) => void
   mono?: boolean
 }) {
+  const shortcut = (id?: string) => {
+    if (!id) return
+    const value = props.shortcutFor?.(id)?.trim()
+    return value || undefined
+  }
+  const [query, setQuery] = createSignal("")
+  const sessionQueryID = createMemo(() => {
+    const raw = query().trim()
+    if (!raw || !props.resolveSession) return
+    return parseSessionID(raw)
+  })
+  const [matchedSession] = createResource(sessionQueryID, (id) =>
+    props.resolveSession ? props.resolveSession(id).catch(() => undefined) : Promise.resolve(undefined),
+  )
+  const sessionEntries = createMemo<CommandEntry[]>(() => {
+    const id = sessionQueryID()
+    if (!id || !props.resolveSession) return []
+    if (matchedSession.loading) {
+      return [
+        {
+          action: "session-loading",
+          category: "Session",
+          display: "Searching session…",
+          footer: "loading",
+          keywords: `session ${id} ${query()} searching`,
+        },
+      ]
+    }
+    const session = matchedSession()
+    if (!session || session.id !== id) return []
+    const details = [
+      session.project,
+      session.directory,
+      session.archived ? "archived" : undefined,
+    ]
+      .filter(Boolean)
+      .join(" · ")
+    return [
+      {
+        action: "session",
+        category: "Session",
+        display: session.title || session.id,
+        description: details || undefined,
+        footer: session.archived ? "archived" : "session",
+        keywords: [
+          session.id,
+          query(),
+          session.title,
+          session.project ?? "",
+          session.directory,
+          session.archived ? "archived" : "",
+        ].join(" "),
+        session,
+      },
+    ]
+  })
   const activeSubagentCount = createMemo(() => props.subagents().filter((item) => item.status === "running").length)
-  const entries = createMemo<CommandEntry[]>(() => {
+  const baseEntries = createMemo<CommandEntry[]>(() => {
     const session: CommandEntry[] = [
       {
         action: "editor",
         category: "Session",
         display: "Open editor",
+        description: shortcut("prompt.editor"),
         footer: "/editor",
         keywords: "editor compose draft external editor",
       },
@@ -440,6 +512,7 @@ export function RunCommandMenuBody(props: {
               action: "subagent" as const,
               category: "Session",
               display: "View subagents",
+              description: shortcut("session.child.first"),
               footer:
                 activeSubagentCount() > 0 ? `${activeSubagentCount()} active` : `${props.subagents().length} recent`,
               keywords: props
@@ -454,6 +527,7 @@ export function RunCommandMenuBody(props: {
         category: "Session",
         name: "compact",
         display: "Compact session",
+        description: shortcut("session.compact"),
         footer: "/compact",
         keywords: "compact session context",
       },
@@ -462,6 +536,7 @@ export function RunCommandMenuBody(props: {
         category: "Session",
         name: "new",
         display: "New session",
+        description: shortcut("session.new"),
         footer: "/new",
         keywords: "new session clear",
       },
@@ -471,12 +546,14 @@ export function RunCommandMenuBody(props: {
         action: "agent",
         category: "Agent",
         display: "Switch agent",
+        description: shortcut("agent.list"),
         footer: "/agent",
       },
       {
         action: "model",
         category: "Agent",
         display: "Switch model",
+        description: shortcut("model.list"),
         footer: "/model",
       },
       ...(props.queued().length > 0
@@ -485,6 +562,7 @@ export function RunCommandMenuBody(props: {
               action: "queued" as const,
               category: "Agent",
               display: "View pending prompts",
+              description: shortcut("session.queued_prompts"),
               footer: `${props.queued().length} pending`,
               keywords: props
                 .queued()
@@ -497,6 +575,7 @@ export function RunCommandMenuBody(props: {
         action: "variant.cycle",
         category: "Agent",
         display: "Variant cycle",
+        description: shortcut("variant.cycle"),
         footer: props.variantCycle,
         keywords: "variant cycle",
       },
@@ -506,6 +585,7 @@ export function RunCommandMenuBody(props: {
               action: "variant.list" as const,
               category: "Agent",
               display: "Switch model variant",
+              description: shortcut("variant.list"),
               footer: "/variant",
               keywords: `variant variants ${props.variants().join(" ")}`,
             },
@@ -533,12 +613,14 @@ export function RunCommandMenuBody(props: {
     ])
     const catalog: CommandEntry[] = INLINE_COMMANDS.filter(
       (item) => item.palette !== false && !represented.has(item.name),
-    ).map(
-      (item) => ({
+    ).map((item) => {
+      const binding = shortcut(item.bind) ?? shortcut(item.id)
+      return {
         action: "slash" as const,
         category: "System",
         name: item.name,
         display: item.description,
+        description: binding,
         footer: `/${item.name}`,
         keywords: [
           item.id,
@@ -546,18 +628,35 @@ export function RunCommandMenuBody(props: {
           ...(item.aliases ?? []),
           item.usage ?? "",
           item.description,
+          item.bind ?? "",
+          binding ?? "",
           "inline command",
         ].join(" "),
-      }),
-    )
+      }
+    })
+    const settings: CommandEntry[] = INLINE_SETTINGS.map((setting) => ({
+      action: "setting" as const,
+      category: `Settings · ${setting.category}`,
+      display: setting.title,
+      keywords: [
+        setting.title,
+        setting.category,
+        ...(setting.keywords ?? []),
+        setting.path.join("."),
+        "setting settings",
+      ].join(" "),
+      setting,
+    }))
     return [
       ...session,
       ...agent,
       ...catalog,
+      ...settings,
       {
         action: "clear",
         category: "System",
         display: "Clear screen",
+        description: shortcut("app.clear"),
         footer: props.clearShortcut,
         keywords: "clear screen cls redraw",
       },
@@ -565,12 +664,21 @@ export function RunCommandMenuBody(props: {
         action: "settings",
         category: "System",
         display: "Settings",
+        description: shortcut("opencode.settings"),
         footer: "/settings",
         keywords: "/settings settings preferences configuration",
       },
-      { action: "exit", category: "System", display: "Exit", footer: "/exit", keywords: "/exit exit" },
+      {
+        action: "exit",
+        category: "System",
+        display: "Exit",
+        description: shortcut("app.exit"),
+        footer: "/exit",
+        keywords: "/exit exit",
+      },
     ]
   })
+  const entries = createMemo<CommandEntry[]>(() => [...sessionEntries(), ...baseEntries()])
   const pick = (item: CommandEntry) => {
     if (item.action === "agent") {
       props.onAgent()
@@ -617,6 +725,20 @@ export function RunCommandMenuBody(props: {
       return
     }
 
+    if (item.action === "setting") {
+      props.onSetting?.(item.setting)
+      return
+    }
+
+    if (item.action === "session") {
+      props.onSession?.(item.session)
+      return
+    }
+
+    if (item.action === "session-loading") {
+      return
+    }
+
     if (item.action === "clear") {
       props.onClear?.()
       return
@@ -639,6 +761,7 @@ export function RunCommandMenuBody(props: {
     limit: PANEL_LIST_ROWS,
     onClose: props.onClose,
     onSelect: pick,
+    onQuery: setQuery,
   })
 
   return (

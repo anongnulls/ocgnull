@@ -1191,6 +1191,24 @@ export function toolStructuredFinal(commit: StreamCommit): boolean {
   )
 }
 
+/** Compact one-line summary for a collapsed tool entry. */
+export function toolCollapsedText(commit: StreamCommit): string {
+  const state = commit.toolState ?? commit.part?.state.status
+  const marker = state === "error" ? "✖" : state === "running" || state === "streaming" ? "…" : "✓"
+  if (commit.part) {
+    const info = toolInlineInfo(commit.part, commit.directory)
+    const error =
+      state === "error"
+        ? (commit.toolError ?? (commit.part.state.status === "error" ? commit.part.state.error.message : ""))
+        : ""
+    const description = info.description ? ` · ${info.description}` : ""
+    return `${marker} ${info.title || commit.part.name}${description}${error ? ` · ${error}` : ""}`
+  }
+  if (commit.shell) return `${marker} $ ${commit.shell.command}`
+  const line = commit.toolError || commit.text.trim() || commit.tool || "tool"
+  return `${marker} ${line}`
+}
+
 export function toolInlineInfo(part: SessionMessageAssistantTool, directory?: string): ToolInline {
   const ctx = frame(part, directory)
   const draw = rule(ctx.name)?.run

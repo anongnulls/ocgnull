@@ -23,6 +23,7 @@ import {
   resolveSessionInfo,
 } from "./runtime.boot"
 import { createRuntimeLifecycle } from "./runtime.lifecycle"
+import { getExpansionOverride } from "./transcript"
 import { cycleVariant, formatModelLabel, resolveVariant } from "./variant.shared"
 import { verbosityPreset } from "./verbosity"
 import type {
@@ -662,7 +663,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       footer.event({ type: "queued.prompts", prompts: [] })
       footer.event({
         type: "stream.patch",
-        patch: { phase: "idle", usage: undefined, first: true, status: "", notice: "" },
+        patch: { phase: "idle", usage: undefined, tps: undefined, first: true, status: "", notice: "" },
       })
       syncInline()
     })()
@@ -986,6 +987,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         thinking,
         tools: () => configState.current.tools !== "hide",
         toolsCollapsed: () => configState.current.tools === "collapsed",
+        grouping: () => configState.current.grouping,
+        isExpanded: (key) => getExpansionOverride(state.sessionID, key),
         replay: replayEnabled(),
         replayLimit: replayLimit(),
         failInitialHydration: options?.failInitialHydration === true,
@@ -1202,7 +1205,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       footer.event({ type: "queued.prompts", prompts: [] })
       footer.event({
         type: "stream.patch",
-        patch: { phase: "idle", usage: undefined, first: true, status: "", notice: "" },
+        patch: { phase: "idle", usage: undefined, tps: undefined, first: true, status: "", notice: "" },
       })
       syncInline()
       footer.replacePrompt?.({ text: "", parts: [] })

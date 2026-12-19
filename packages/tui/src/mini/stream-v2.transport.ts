@@ -19,6 +19,14 @@ import { toolImageCommits, userImageCommits, type ImageCommit } from "./stream-v
 import { messagePrompt } from "./session.shared"
 import { createSubagentTracker, toolCommit, toolFinalPhase, toolNetworkCommit } from "./stream-v2.subagent"
 import { normalizeTool, toolOutputText } from "./tool"
+import { createTpsTracker } from "./tps"
+import {
+  expansionKey,
+  explorationGroupLabel,
+  instructionGroupLabel,
+  instructionPaths,
+  isExplorationTool,
+} from "./transcript"
 import { toolDisplayContent } from "../util/tool-display"
 import type { PendingSession } from "../context/program-status"
 import type {
@@ -51,6 +59,8 @@ type StreamInput = {
   thinking: boolean | (() => boolean)
   tools?: boolean | (() => boolean)
   toolsCollapsed?: boolean | (() => boolean)
+  grouping?: "auto" | "none" | (() => "auto" | "none")
+  isExpanded?: (key: string) => boolean | undefined
   replay?: boolean
   replayLimit?: number
   failInitialHydration?: boolean
@@ -172,6 +182,7 @@ type State = {
   admitted: Set<string>
   stepModel: RunInput["model"]
   activeCompaction?: string
+  tps: ReturnType<typeof createTpsTracker>
 }
 
 export function formatUnknownError(error: unknown): string {
@@ -525,6 +536,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     pending: new Map(),
     admitted: new Set(),
     stepModel: undefined,
+    tps: createTpsTracker(),
   }
   let readyResolve!: () => void
   let readyReject!: (error: unknown) => void
@@ -633,10 +645,130 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     write([], { phase: "idle", status })
   }
 
-  const write = (commits: StreamCommit[], patch?: Pick<FooterPatch, "phase" | "status" | "usage">) => {
+  const groupingMode = () => {
+    const value = typeof input.grouping === "function" ? input.grouping() : input.grouping
+    return value ?? "none"
+  }
+  type PendingGroup =
+    | {
+        kind: "exploration"
+        id: string
+        firstMessageID: string
+        tools: Map<string, { commit: StreamCommit; name: string }>
+        order: string[]
+        extras: StreamCommit[]
+      }
+    | {
+        kind: "instructions"
+        id: string
+        firstMessageID: string
+        paths: Set<string>
+        commits: StreamCommit[]
+      }
+  let pendingGroup: PendingGroup | undefined
+  const toolKeyOf = (commit: StreamCommit) =>
+    `${commit.messageID ?? ""}\u0000${commit.part?.id ?? commit.partID ?? "tool"}`
+  const addExplorationCommit = (commit: StreamCommit) => {
+    const key = toolKeyOf(commit)
+    if (pendingGroup?.kind === "exploration") {
+      if (!pendingGroup.tools.has(key)) pendingGroup.order.push(key)
+      pendingGroup.tools.set(key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" })
+      return
+    }
+    const firstPart = commit.part?.id ?? commit.partID ?? "tool"
+    pendingGroup = {
+      kind: "exploration",
+      id: expansionKey.explorationGroup(commit.messageID ?? "", firstPart),
+      firstMessageID: commit.messageID ?? "",
+      tools: new Map([[key, { commit, name: commit.tool ?? commit.part?.name ?? "tool" }]]),
+      order: [key],
+      extras: [],
+    }
+  }
+  const addInstructionCommit = (commit: StreamCommit) => {
+    const paths = commit.instruction?.paths ?? []
+    if (pendingGroup?.kind === "instructions") {
+      paths.forEach((path) => pendingGroup!.kind === "instructions" && pendingGroup!.paths.add(path))
+      pendingGroup.commits.push(commit)
+      return
+    }
+    pendingGroup = {
+      kind: "instructions",
+      id: expansionKey.instructionsGroup(commit.messageID ?? ""),
+      firstMessageID: commit.messageID ?? "",
+      paths: new Set(paths),
+      commits: [commit],
+    }
+  }
+  const flushGroup = (output: StreamCommit[]) => {
+    const group = pendingGroup
+    if (!group) return
+    pendingGroup = undefined
+    const expanded = input.isExpanded?.(group.id) === true
+    if (group.kind === "exploration") {
+      const entries = group.order.flatMap((key) => group.tools.get(key) ?? [])
+      const completed = entries.every((entry) => entry.commit.toolState !== "running")
+      const label = explorationGroupLabel(
+        entries.map((entry) => entry.name),
+        completed,
+      )
+      output.push({
+        kind: "tool",
+        source: "tool",
+        phase: "final",
+        text: label,
+        messageID: group.firstMessageID,
+        partID: `group:${group.id}`,
+        group: { id: group.id, kind: "exploration", label, expanded },
+      })
+      if (expanded) output.push(...entries.map((entry) => entry.commit), ...group.extras)
+      return
+    }
+    const label = instructionGroupLabel(group.paths.size)
+    output.push({
+      kind: "system",
+      source: "system",
+      phase: "final",
+      text: label,
+      messageID: group.firstMessageID,
+      partID: `group:${group.id}`,
+      group: { id: group.id, kind: "instructions", label, expanded },
+    })
+    if (expanded) output.push(...group.commits)
+  }
+  const processCommits = (commits: StreamCommit[], flush = false) => {
+    if (groupingMode() !== "auto") return commits
+    const output: StreamCommit[] = []
+    for (const commit of commits) {
+      if (commit.instruction) {
+        if (pendingGroup && pendingGroup.kind !== "instructions") flushGroup(output)
+        addInstructionCommit(commit)
+        continue
+      }
+      if (commit.kind === "tool" && commit.messageID && isExplorationTool(commit.tool ?? commit.part?.name)) {
+        if (pendingGroup && pendingGroup.kind !== "exploration") flushGroup(output)
+        addExplorationCommit(commit)
+        continue
+      }
+      if (pendingGroup?.kind === "exploration" && commit.partID?.endsWith(":network")) {
+        pendingGroup.extras.push(commit)
+        continue
+      }
+      flushGroup(output)
+      output.push(commit)
+    }
+    if (flush) flushGroup(output)
+    return output
+  }
+  const write = (
+    commits: StreamCommit[],
+    patch?: Pick<FooterPatch, "phase" | "status" | "usage" | "tps">,
+    flush = false,
+  ) => {
     if (state.closed || controller.signal.aborted || input.footer.isClosed) return
+    const output = processCommits(commits, flush || patch?.phase === "idle")
     if (!state.initial && state.buffered === undefined)
-      commits.forEach((commit) => {
+      output.forEach((commit) => {
         if (!commit.messageID || !commit.partID || (commit.kind !== "assistant" && commit.kind !== "reasoning")) {
           input.onCommit?.(commit)
           return
@@ -649,7 +781,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       })
     writeSessionOutput(
       { footer: input.footer, trace: input.trace },
-      { commits, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
+      { commits: output, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
     )
     reportProgramStatus()
   }
@@ -798,6 +930,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     )
   }
 
+  const expandedTool = (messageID: string, partID: string) =>
+    input.isExpanded?.(expansionKey.tool(messageID, partID)) ??
+    input.isExpanded?.(expansionKey.message(messageID)) === true
+
   const renderTool = (messageID: string, item: SessionMessageAssistantTool, visible = true) => {
     const render = visible && showTools()
     if (!showTools()) rememberToolMessage(messageID)
@@ -813,6 +949,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.tools.set(key, { part, output: "", version: 0, started: false })
       return
     }
+    const collapsed = collapsedTools() && !expandedTool(messageID, part.id)
     const current = state.tools.get(key)
     const output = toolOutputText(part.name, toolDisplayContent(part.state))
     const prefix = current ? output.startsWith(current.output) : false
@@ -821,17 +958,17 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (part.state.status === "running") {
       const started = current?.started === true
       const ready = part.name !== "websearch" || typeof part.state.metadata.provider === "string"
-      if (render && !started && ready)
+      if (render && !collapsed && !started && ready)
         write([toolCommit(part, messageID, "start", undefined, input.location?.directory, version)], {
           phase: "running",
           status: `running ${part.name}`,
         })
-      if (render && delta && !collapsedTools())
+      if (render && delta && !collapsed)
         write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
       state.tools.set(key, { part, output, version, started: started || (render && ready) })
       return
     }
-    if (render && !current?.started)
+    if (!collapsed && render && !current?.started)
       write([toolCommit(part, messageID, "start", undefined, input.location?.directory, version)])
     state.finishedTools.add(key)
     state.tools.delete(key)
@@ -843,15 +980,25 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (network) write([network])
       return
     }
+    if (collapsed) {
+      write([
+        {
+          ...toolCommit(part, messageID, "final", undefined, input.location?.directory, version),
+          collapsed: true,
+        },
+        ...images,
+      ])
+      return
+    }
     const phase = toolFinalPhase(part)
-    if (part.state.status === "error" && delta && !collapsedTools())
+    if (part.state.status === "error" && delta)
       write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
     write([
       toolCommit(
         part,
         messageID,
         phase,
-        phase === "progress" ? (collapsedTools() ? "completed" : delta) : undefined,
+        phase === "progress" ? delta : undefined,
         input.location?.directory,
         version,
       ),
@@ -936,6 +1083,22 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       ])
       return
     }
+    if (message.type === "synthetic") {
+      const paths = instructionPaths(message)
+      if (paths.length === 0 || !render) return
+      write(
+        paths.map((path) => ({
+          kind: "system" as const,
+          source: "system" as const,
+          phase: "final" as const,
+          text: `Loaded ${path}`,
+          messageID: message.id,
+          partID: `instruction:${path}`,
+          instruction: { paths: [path] },
+        })),
+      )
+      return
+    }
     if (message.type !== "assistant") return
     state.messageIDs.add(message.id)
     const hasTools = message.content.some((item) => item.type === "tool")
@@ -1006,7 +1169,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           : { sessionID: input.sessionID, limit: size, order: "desc" },
         { signal },
       )
-      listed.push(...page.data.filter((message) => replayedTypes.has(message.type)))
+      listed.push(
+        ...page.data.filter(
+          (message) => replayedTypes.has(message.type) || instructionPaths(message).length > 0,
+        ),
+      )
       if (listed.length >= limit || page.data.length < size || !page.cursor.next) return listed.toReversed()
       cursor = page.cursor.next
     }
@@ -1093,6 +1260,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       input.location ? client.shell.list({ location: input.location }, options).then((result) => result.data).catch(() => []) : Promise.resolve([]),
     ])
     if (!current(attempt)) return
+    pendingGroup = undefined
     state.pending = new Map(
       pending.flatMap((item) => {
         const prompt = pendingPrompt(item)
@@ -1143,10 +1311,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       reconnect: next.reconnect,
     })
     if (!current(attempt)) return
-    write([], {
-      phase: state.rootActive ? "running" : "idle",
-      status: state.rootActive ? "assistant responding" : blockerStatus(state.view),
-    })
+    write(
+      [],
+      {
+        phase: state.rootActive ? "running" : "idle",
+        status: state.rootActive ? "assistant responding" : blockerStatus(state.view),
+      },
+      true,
+    )
     if (!state.rootActive && !next.reconnect) await input.footer.idle()
     if (!current(attempt)) return
   }
@@ -1221,7 +1393,16 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
     if (event.type === "session.step.started") {
       state.stepModel = { providerID: event.data.model.providerID, modelID: event.data.model.id }
+      state.tps.started(event.data.started)
       write([], { phase: "running", status: "assistant responding" })
+      return
+    }
+    if (event.type === "session.step.first-token") {
+      state.tps.firstToken(event.created)
+      return
+    }
+    if (event.type === "session.step.streamed") {
+      state.tps.streamed(event.created)
       return
     }
     if (event.type === "session.skill.activated") {
@@ -1520,6 +1701,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       const limit = state.stepModel ? input.contextLimit?.(state.stepModel) : undefined
       state.stepModel = undefined
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
+      const tps = state.tps.ended({
+        output: event.data.tokens.output,
+        reasoning: event.data.tokens.reasoning,
+      })
       write([], {
         usage:
           total > 0 || event.data.cost
@@ -1529,31 +1714,40 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
                 cost: event.data.cost || undefined,
               }
             : undefined,
+        tps,
       })
       return
     }
     if (event.type === "session.step.failed") {
       state.stepModel = undefined
+      const tps = state.tps.failed()
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
       const rendered = state.errors.has(event.data.assistantMessageID)
       state.errors.add(event.data.assistantMessageID)
       if (state.wait) state.wait.failureRendered = true
-      if (rendered) return
-      write([
-        {
-          kind: "error",
-          source: "system",
-          text: errorMessage(event.data.error),
-          phase: "start",
-          messageID: event.data.assistantMessageID,
-        },
-      ])
+      if (rendered) {
+        write([], { tps })
+        return
+      }
+      write(
+        [
+          {
+            kind: "error",
+            source: "system",
+            text: errorMessage(event.data.error),
+            phase: "start",
+            messageID: event.data.assistantMessageID,
+          },
+        ],
+        { tps },
+      )
       return
     }
     if (event.type === "session.execution.started") {
       state.executionEpoch++
       state.rootActive = true
-      write([], { phase: "running" })
+      state.tps.reset()
+      write([], { phase: "running", tps: undefined })
       return
     }
     if (
@@ -1829,6 +2023,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.activeCompaction = undefined
       state.shellEnded.clear()
       state.errors.clear()
+      state.tps.reset()
+      pendingGroup = undefined
       await hydrate(attempt, { render: true })
     } catch (error) {
       failure = error

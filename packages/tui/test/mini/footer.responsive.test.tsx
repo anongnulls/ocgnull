@@ -14,7 +14,7 @@ const sizes = [
   [112, 30],
 ] as const
 
-async function setup(mono = false) {
+async function setup(mono = false, promptPaste?: "compact" | "full") {
   const app = await createTestRenderer({
     width: 112,
     height: 30,
@@ -35,7 +35,7 @@ async function setup(mono = false) {
     variant: undefined,
     first: false,
     theme,
-    tuiConfig: createTuiResolvedConfig(),
+    tuiConfig: createTuiResolvedConfig(promptPaste ? { prompt: { paste: promptPaste } } : {}),
     miniSettings: {
       current: { ...resolveMiniSettings(), mono },
     },
@@ -345,7 +345,7 @@ test("subagent menu recalculates its twelve-row window after shrink, filter, and
 })
 
 test.each([false, true])("wrapped notices reserve space beside a six-line draft (mono=%s)", async (mono) => {
-  const app = await setup(mono)
+  const app = await setup(mono, "full")
   const draft = "first\nsecond\nthird\nfourth\nfifth\nsixth"
   try {
     await app.settle()
@@ -396,7 +396,7 @@ test("shell prompt text before a picker command stays intact", async () => {
 })
 
 test.each([false, true])("composer and autocomplete share the physical height budget (mono=%s)", async (mono) => {
-  const app = await setup(mono)
+  const app = await setup(mono, "full")
   const draft = "first\nsecond\nthird\nfourth\nfifth\nsixth"
   try {
     await app.settle()
@@ -463,6 +463,54 @@ test.each([false, true])("composer and autocomplete share the physical height bu
       await app.settle()
       expect(app.selected()).toContain("/agent")
     }
+  } finally {
+    app.cleanup()
+  }
+})
+
+test("compact paste uses a placeholder, expands on submit, and restores from history", async () => {
+  const app = await setup()
+  const draft = "first line\nsecond line\nthird line\nfourth line"
+  try {
+    await app.settle()
+    app.mockInput.pasteBracketedText(draft)
+    await app.flush()
+    expect(app.renderer.currentFocusedEditor?.plainText).toContain("[Pasted ~4 lines]")
+    app.mockInput.pressEnter()
+    await app.settle()
+    expect(app.prompts.at(-1)?.text).toBe(draft + " ")
+    app.mockInput.pressKey("ARROW_UP")
+    await app.settle()
+    expect(app.renderer.currentFocusedEditor?.plainText).toContain("[Pasted ~4 lines]")
+  } finally {
+    app.cleanup()
+  }
+})
+
+test("compact paste expands when the same content is pasted twice", async () => {
+  const app = await setup()
+  const draft = "alpha\nbeta\ngamma"
+  try {
+    await app.settle()
+    app.mockInput.pasteBracketedText(draft)
+    await app.flush()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe("[Pasted ~3 lines] ")
+    app.mockInput.pasteBracketedText(draft)
+    await app.flush()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe(draft + " ")
+  } finally {
+    app.cleanup()
+  }
+})
+
+test("prompt.paste full keeps large pasted text inline", async () => {
+  const app = await setup(false, "full")
+  const draft = "one\ntwo\nthree\nfour"
+  try {
+    await app.settle()
+    app.mockInput.pasteBracketedText(draft)
+    await app.flush()
+    expect(app.renderer.currentFocusedEditor?.plainText).toBe(draft)
   } finally {
     app.cleanup()
   }

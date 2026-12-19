@@ -37,7 +37,7 @@ export function promptToHistory(prompt: RunPrompt): PromptInfo | undefined {
     files,
     agents,
     skills,
-    pasted: [],
+    pasted: structuredClone(prompt.pasted ?? []),
     ...(prompt.mode === "shell" ? { mode: "shell" as const } : {}),
   }
 }
@@ -45,6 +45,7 @@ export function promptToHistory(prompt: RunPrompt): PromptInfo | undefined {
 export function historyToPrompt(info: PromptInfo): RunPrompt {
   return {
     text: info.text,
+    ...(info.pasted?.length ? { pasted: structuredClone(info.pasted) } : {}),
     parts: [
       ...(info.files ?? []).map((file): RunPromptPart => ({
         type: "file",

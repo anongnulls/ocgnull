@@ -9,7 +9,7 @@ import { DialogThemeList, themeLabel } from "../component/dialog-theme-list"
 import { resolveMiniSettings } from "./runtime.boot"
 import { matchMiniVerbosity, verbosityChange, verbosityLabel, verbosityPreset } from "./verbosity"
 
-type InlineSetting = {
+export type InlineSetting = {
   title: string
   category: string
   path: string[]
@@ -26,7 +26,7 @@ type InlineSetting = {
   open?: (dialog: DialogContext) => void
 }
 
-const INLINE_SETTINGS: InlineSetting[] = [
+export const INLINE_SETTINGS: InlineSetting[] = [
   {
     title: "Theme",
     category: "Appearance",
@@ -445,12 +445,23 @@ function setPath(draft: Record<string, unknown>, path: string[], value: unknown)
   parent[path.at(-1)!] = value
 }
 
-export function InlineSettingsSurface() {
+function settingIndex(value: string | undefined) {
+  if (!value) return 0
+  const index = INLINE_SETTINGS.findIndex(
+    (setting) =>
+      setting.title === value ||
+      `${setting.category} · ${setting.title}` === value ||
+      setting.path.join(".") === value,
+  )
+  return Math.max(0, index)
+}
+
+export function InlineSettingsSurface(props: { initialSetting?: string } = {}) {
   const config = useConfig()
   const themes = useThemes()
   const dialog = useDialog()
   const toast = useToast()
-  const [selected, setSelected] = createSignal(0)
+  const [selected, setSelected] = createSignal(settingIndex(props.initialSetting))
   const [saving, setSaving] = createSignal(false)
 
   onMount(() => {

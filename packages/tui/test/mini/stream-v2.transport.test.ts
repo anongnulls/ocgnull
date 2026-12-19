@@ -5072,4 +5072,188 @@ describe("V2 mini transport", () => {
     ])
     await transport.close()
   })
+
+  test("reports measured step tokens per second and clears on a new execution", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    events.push({
+      id: "evt_step_started",
+      created: 1,
+      type: "session.step.started",
+      durable: durable("ses_1", 1),
+      data: {
+        started: 0,
+        sessionID: "ses_1",
+        assistantMessageID: "msg_a",
+        agent: "build",
+        model: { providerID: "test", id: "model" },
+      },
+    })
+    events.push({
+      id: "evt_step_first",
+      created: 500,
+      type: "session.step.first-token",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a" },
+    })
+    events.push({
+      id: "evt_step_streamed",
+      created: 1500,
+      type: "session.step.streamed",
+      durable: durable("ses_1", 3),
+      data: { sessionID: "ses_1", assistantMessageID: "msg_a" },
+    })
+    events.push({
+      id: "evt_step_ended",
+      created: 1600,
+      type: "session.step.ended",
+      durable: durable("ses_1", 4),
+      data: {
+        sessionID: "ses_1",
+        assistantMessageID: "msg_a",
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 10, output: 40, reasoning: 10, cache: { read: 0, write: 0 } },
+      },
+    })
+    const patches = () =>
+      ui.events.flatMap((event) => (event.type === "stream.patch" ? [event.patch] : []))
+    while (!patches().some((patch) => patch.tps !== undefined)) {
+      await Bun.sleep(0)
+    }
+    expect(patches().findLast((patch) => patch.tps !== undefined)?.tps).toBe(50)
+    events.push({
+      id: "evt_execution",
+      created: 1700,
+      type: "session.execution.started",
+      durable: durable("ses_1", 5),
+      data: { sessionID: "ses_1" },
+    })
+    while (!patches().at(-1)?.phase) await Bun.sleep(0)
+    expect(patches().at(-1)).toMatchObject({ tps: undefined })
+    await transport.close()
+  })
+
+  test("groups exploration runs into one collapsible summary", async () => {
+    const events = feed()
+    events.push(connected())
+    const read = canonicalToolPart(
+      "read",
+      {
+        status: "completed",
+        input: { path: "a.ts" },
+        content: [{ type: "text", text: "contents" }],
+        metadata: {},
+      },
+      "call_read",
+    )
+    const grep = canonicalToolPart(
+      "grep",
+      {
+        status: "completed",
+        input: { pattern: "needle" },
+        content: [{ type: "text", text: "match" }],
+        metadata: {},
+      },
+      "call_grep",
+    )
+    const client = sdk({
+      streams: [events],
+      messages: {
+        ses_1: [
+          {
+            id: "msg_tools",
+            type: "assistant",
+            agent: "build",
+            model: { providerID: "test", id: "model" },
+            content: [read, grep],
+            time: { created: 1, completed: 2 },
+          },
+        ],
+      },
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      grouping: "auto",
+      replay: true,
+      footer: ui.api,
+    })
+    const summary = ui.commits.find((commit) => commit.group)
+    expect(summary?.group).toMatchObject({
+      kind: "exploration",
+      label: "Explored: 1 read, 1 search",
+      expanded: false,
+    })
+    expect(ui.commits.filter((commit) => commit.kind === "tool" && !commit.group)).toEqual([])
+    await transport.close()
+  })
+
+  test("collapsed tools render one-line summaries unless individually expanded", async () => {
+    const events = feed()
+    events.push(connected())
+    const shell = canonicalToolPart(
+      "shell",
+      {
+        status: "completed",
+        input: { command: "echo hi" },
+        content: [{ type: "text", text: "first line\nsecond line" }],
+        metadata: { exit: 0 },
+      },
+      "call_shell",
+    )
+    const message = {
+      id: "msg_shell",
+      type: "assistant" as const,
+      agent: "build",
+      model: { providerID: "test", id: "model" },
+      content: [shell],
+      time: { created: 1, completed: 2 },
+    }
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events], messages: { ses_1: [message] } }),
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      toolsCollapsed: true,
+      grouping: "none",
+      replay: true,
+      footer: ui.api,
+    })
+    const commit = ui.commits.find((item) => item.kind === "tool")
+    expect(commit?.collapsed).toBe(true)
+    const body = entryBody(commit!)
+    expect(body.type).toBe("text")
+    if (body.type === "text") expect(body.content).not.toContain("second line")
+    await transport.close()
+
+    const expandedEvents = feed()
+    expandedEvents.push(connected())
+    const expandedUi = footer()
+    const expanded = await createSessionTransport({
+      sdk: sdk({ streams: [expandedEvents], messages: { ses_1: [message] } }),
+      sessionID: "ses_1",
+      thinking: false,
+      tools: true,
+      toolsCollapsed: true,
+      grouping: "none",
+      replay: true,
+      isExpanded: (key) => key === "tool:msg_shell:call_shell",
+      footer: expandedUi.api,
+    })
+    expect(expandedUi.commits.some((item) => item.kind === "tool" && item.collapsed !== true && item.text.includes("second line"))).toBe(true)
+    await expanded.close()
+  })
 })

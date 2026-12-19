@@ -77,10 +77,20 @@ export type RunProvider = {
 
 export type RunDelivery = SessionInbox.Delivery
 
+export type RunPastedText = {
+  text: string
+  source: {
+    start: number
+    end: number
+    text: string
+  }
+}
+
 export type RunPrompt = {
   messageID?: string
   text: string
   parts: RunPromptPart[]
+  pasted?: RunPastedText[]
   delivery?: RunDelivery
   mode?: "shell"
   command?: {
@@ -235,8 +245,18 @@ export type InlineToast = {
   duration?: number
 }
 
+export type InlineSessionMatch = {
+  id: string
+  title: string
+  directory: string
+  project?: string
+  archived: boolean
+}
+
 export type InlineController = {
   open(name: string, props?: Record<string, unknown>): boolean
+  resolveSession(query: string): Promise<InlineSessionMatch | undefined>
+  openSession(sessionID: string): void
   close(): void
   command(name: string, args: string): boolean | Promise<boolean>
   dispatch(id: string, input?: string): void
@@ -312,6 +332,7 @@ export type FooterState = {
   notice: string
   model: string
   usage: { tokens: number; percent?: number; cost?: number } | undefined
+  tps?: number
   first: boolean
   interrupt: number
   exit: number
@@ -598,6 +619,16 @@ export type StreamCommit = {
   toolError?: string
   shell?: {
     command: string
+  }
+  collapsed?: boolean
+  group?: {
+    id: string
+    kind: "exploration" | "instructions"
+    label: string
+    expanded: boolean
+  }
+  instruction?: {
+    paths: string[]
   }
 }
 

@@ -17,9 +17,17 @@ import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { errorMessage } from "../util/error"
 import { toolDisplayContent } from "../util/tool-display"
 import { resolveMiniSettings } from "./runtime.boot"
+import {
+  expansionKey,
+  expansionOverrides,
+  expansionVersion,
+  explorationGroupLabel,
+  instructionGroupLabel,
+  instructionPaths,
+  isExplorationTool,
+  toggleExpansionOverride,
+} from "./transcript"
 import type { MiniSettings } from "./types"
-
-const EXPANSION = new Map<string, Set<string>>()
 
 function toolSummary(
   _message: SessionMessageInfo,
@@ -65,13 +73,15 @@ export function messageHistoryText(
     case "user":
       return message.text
     case "assistant": {
-      const isExpanded = expanded?.has(message.id) === true
+      const messageExpanded = expanded?.has(message.id) === true || expanded?.has(expansionKey.message(message.id)) === true
       const lines = message.content.flatMap((part) => {
         if (part.type === "text") return [part.text]
         if (part.type === "reasoning") return settings.thinking === "hide" ? [] : ["Reasoning: " + part.text]
         if (part.type === "tool") {
           if (settings.tools === "hide") return []
-          return [toolSummary(message, part, settings, isExpanded)]
+          const toolExpanded =
+            messageExpanded || expanded?.has(expansionKey.tool(message.id, part.id)) === true
+          return [toolSummary(message, part, settings, toolExpanded)]
         }
         return []
       })
@@ -86,8 +96,10 @@ export function messageHistoryText(
       return message.summary ?? ""
     case "system":
       return "text" in message && typeof message.text === "string" ? message.text : message.type
-    case "synthetic":
-      return message.text
+    case "synthetic": {
+      const paths = instructionPaths(message)
+      return paths.length > 0 ? paths.map((path) => "Loaded " + path).join("\n") : message.text
+    }
     case "agent-switched":
       return "Agent switched to " + message.agent
     case "model-switched":
@@ -122,6 +134,158 @@ function messageTime(message: SessionMessageInfo) {
     : ""
 }
 
+export type HistoryRow =
+  | {
+      kind: "entry"
+      key: string
+      message: SessionMessageInfo
+      text: string
+      role: string
+      time: string
+      depth?: number
+    }
+  | {
+      kind: "group"
+      key: string
+      groupKey: string
+      groupKind: "exploration" | "instructions"
+      messages: SessionMessageInfo[]
+      text: string
+      label: string
+      role: string
+      time: string
+      expanded: boolean
+      searchText: string
+      depth?: number
+    }
+
+function isExplorationMessage(message: SessionMessageInfo, settings: MiniSettings) {
+  if (message.type !== "assistant" || settings.tools === "hide") return false
+  const tools = message.content.filter((part) => part.type === "tool")
+  if (tools.length === 0 || !tools.every((part) => isExplorationTool(part.name))) return false
+  return message.content.every((part) => {
+    if (part.type === "text") return !part.text.trim()
+    if (part.type === "reasoning") return settings.thinking === "hide" || !part.text.trim()
+    if (part.type === "tool") return isExplorationTool(part.name)
+    return true
+  })
+}
+
+function firstExplorationPart(message: SessionMessageInfo) {
+  if (message.type !== "assistant") return
+  return message.content.find(
+    (part): part is Extract<(typeof message)["content"][number], { type: "tool" }> =>
+      part.type === "tool" && isExplorationTool(part.name),
+  )
+}
+
+function explorationStatus(message: SessionMessageInfo) {
+  if (message.type !== "assistant") return true
+  return message.content.every(
+    (part) => part.type !== "tool" || (part.state.status !== "streaming" && part.state.status !== "running"),
+  )
+}
+
+export function messageHistoryRows(
+  messages: readonly SessionMessageInfo[],
+  settings: MiniSettings = resolveMiniSettings(),
+  expanded: ReadonlySet<string> = new Set(),
+  target?: string,
+): HistoryRow[] {
+  const rows: HistoryRow[] = []
+  const entryText = (message: SessionMessageInfo) => messageHistoryText(message, settings, expanded)
+  const entryRow = (message: SessionMessageInfo, depth = 0): HistoryRow => ({
+    kind: "entry",
+    key: "entry:" + message.id,
+    message,
+    text: entryText(message),
+    role: messageRole(message),
+    time: messageTime(message),
+    ...(depth > 0 ? { depth } : {}),
+  })
+  const pushEntry = (message: SessionMessageInfo) => {
+    const text = entryText(message)
+    if (!text.trim() && message.type !== "compaction" && message.type !== "shell") return
+    rows.push(entryRow(message))
+  }
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!
+    if (settings.grouping === "auto" && isExplorationMessage(message, settings)) {
+      const groupMessages: SessionMessageInfo[] = [message]
+      let next = index + 1
+      while (next < messages.length && isExplorationMessage(messages[next]!, settings)) {
+        groupMessages.push(messages[next]!)
+        next++
+      }
+      const firstPart = firstExplorationPart(groupMessages[0]!)
+      const groupKey = expansionKey.explorationGroup(groupMessages[0]!.id, firstPart?.id ?? "group")
+      const names = groupMessages.flatMap((item) =>
+        item.type === "assistant"
+          ? item.content.flatMap((part) => (part.type === "tool" && isExplorationTool(part.name) ? [part.name] : []))
+          : [],
+      )
+      const completed = groupMessages.every(explorationStatus)
+      const label = explorationGroupLabel(names, completed)
+      const expandedGroup = expanded.has(groupKey) || groupMessages.some((item) => item.id === target)
+      const searchText = groupMessages.map(entryText).join("\n")
+      rows.push({
+        kind: "group",
+        key: "group:" + groupKey,
+        groupKey,
+        groupKind: "exploration",
+        messages: groupMessages,
+        text: (expandedGroup ? "▾ " : "▸ ") + label,
+        label,
+        role: "Exploration",
+        time: messageTime(groupMessages[0]!),
+        expanded: expandedGroup,
+        searchText,
+      })
+      if (expandedGroup) {
+        for (const item of groupMessages) rows.push(entryRow(item, 1))
+      }
+      index = next - 1
+      continue
+    }
+    if (settings.grouping === "auto" && message.type === "synthetic" && instructionPaths(message).length > 0) {
+      const groupMessages: SessionMessageInfo[] = [message]
+      let next = index + 1
+      while (
+        next < messages.length &&
+        messages[next]!.type === "synthetic" &&
+        instructionPaths(messages[next]!).length > 0
+      ) {
+        groupMessages.push(messages[next]!)
+        next++
+      }
+      const paths = new Set(groupMessages.flatMap((item) => instructionPaths(item)))
+      const groupKey = expansionKey.instructionsGroup(groupMessages[0]!.id)
+      const label = instructionGroupLabel(paths.size)
+      const expandedGroup = expanded.has(groupKey) || groupMessages.some((item) => item.id === target)
+      rows.push({
+        kind: "group",
+        key: "group:" + groupKey,
+        groupKey,
+        groupKind: "instructions",
+        messages: groupMessages,
+        text: (expandedGroup ? "▾ " : "▸ ") + label,
+        label,
+        role: "Instructions",
+        time: messageTime(groupMessages[0]!),
+        expanded: expandedGroup,
+        searchText: label + " " + groupMessages.map(entryText).join("\n"),
+      })
+      if (expandedGroup) {
+        for (const item of groupMessages) rows.push(entryRow(item, 1))
+      }
+      index = next - 1
+      continue
+    }
+    pushEntry(message)
+  }
+  return rows
+}
+
 function historyMessages(data: ReturnType<typeof useData>, sessionID: string) {
   const all = data.session.message.list(sessionID)
   const revertID = data.session.get(sessionID)?.revert?.messageID
@@ -134,6 +298,7 @@ export function InlineHistorySurface(props: {
   sessionID: string
   nav: { open(name: string, props?: Record<string, unknown>): boolean }
   initialTarget?: string
+  onReplay?: () => void
   onClose: () => void
 }) {
   const data = useData()
@@ -150,25 +315,24 @@ export function InlineHistorySurface(props: {
   const [scroll, setScroll] = createSignal<ScrollBoxRenderable>()
   const [loadingOlder, setLoadingOlder] = createSignal(false)
   const [error, setError] = createSignal("")
-  const [expanded, setExpanded] = createSignal<Set<string>>(new Set(EXPANSION.get(props.sessionID) ?? []))
   let input: InputRenderable | undefined
   const nodes = new Map<number, { y: number; height: number }>()
   const settings = createMemo(() => resolveMiniSettings(config.data))
   const messages = createMemo(() => historyMessages(data, props.sessionID))
-  const entries = createMemo(() =>
-    messages()
-      .map((message) => ({
-        message,
-        text: messageHistoryText(message, settings(), expanded()),
-      }))
-      .filter((entry) => entry.text.trim().length > 0 || entry.message.type === "compaction" || entry.message.type === "shell"),
-  )
+  const expanded = createMemo(() => {
+    expansionVersion()
+    return new Set([...expansionOverrides(props.sessionID).entries()].filter(([, expanded]) => expanded).map(([key]) => key))
+  })
+  const entries = createMemo(() => messageHistoryRows(messages(), settings(), expanded(), props.initialTarget))
   const filtered = createMemo(() => {
     const needle = query().trim().toLowerCase()
     if (!needle) return entries()
     return entries().filter((entry) => {
-      const haystack = (messageRole(entry.message) + " " + entry.text + " " + entry.message.id).toLowerCase()
-      return haystack.includes(needle)
+      const search =
+        entry.kind === "group"
+          ? entry.role + " " + entry.text + " " + entry.searchText + " " + entry.messages.map((item) => item.id).join(" ")
+          : entry.role + " " + entry.text + " " + entry.message.id
+      return search.toLowerCase().includes(needle)
     })
   })
   const selectedEntry = createMemo(() => filtered()[selected()])
@@ -192,9 +356,11 @@ export function InlineHistorySurface(props: {
     dialog.clear()
     props.onClose()
   }
-  const openActions = (entry: { message: SessionMessageInfo } | undefined) => {
+  const openActions = (entry: ReturnType<typeof selectedEntry> | undefined) => {
     if (!entry) return
-    props.nav.open("message", { messageID: entry.message.id })
+    const message = entry.kind === "group" ? entry.messages[0] : entry.message
+    if (!message) return
+    props.nav.open("message", { messageID: message.id })
   }
   const copySelected = () => {
     const entry = selectedEntry()
@@ -207,11 +373,9 @@ export function InlineHistorySurface(props: {
   const toggleExpand = () => {
     const entry = selectedEntry()
     if (!entry) return
-    const next = new Set(expanded())
-    if (next.has(entry.message.id)) next.delete(entry.message.id)
-    else next.add(entry.message.id)
-    EXPANSION.set(props.sessionID, next)
-    setExpanded(next)
+    if (entry.kind === "group") toggleExpansionOverride(props.sessionID, entry.groupKey, false)
+    else toggleExpansionOverride(props.sessionID, expansionKey.message(entry.message.id), false)
+    props.onReplay?.()
   }
   const loadOlder = async (all = false) => {
     if (loadingOlder() || !older()) return
@@ -232,7 +396,12 @@ export function InlineHistorySurface(props: {
     const target = props.initialTarget
     if (!target) return
     const list = filtered()
-    const index = list.findIndex((entry) => entry.message.id === target)
+    let index = list.findIndex((entry) => entry.kind === "entry" && entry.message.id === target)
+    if (index < 0) {
+      index = list.findIndex(
+        (entry) => entry.kind === "group" && entry.messages.some((message) => message.id === target),
+      )
+    }
     if (index >= 0) {
       if (!targetApplied) {
         targetApplied = true
@@ -345,7 +514,10 @@ export function InlineHistorySurface(props: {
           <For each={filtered()}>
             {(entry, index) => {
               const active = () => index() === selected()
-              const target = () => props.initialTarget === entry.message.id
+              const target = () =>
+                entry.kind === "group"
+                  ? entry.messages.some((message) => message.id === props.initialTarget)
+                  : props.initialTarget === entry.message.id
               return (
                 <box
                   ref={(node) => {
@@ -353,7 +525,7 @@ export function InlineHistorySurface(props: {
                   }}
                   flexDirection="column"
                   backgroundColor={active() ? theme.background.raised.high : undefined}
-                  paddingLeft={1}
+                  paddingLeft={1 + (entry.depth ?? 0) * 2}
                   paddingRight={1}
                   marginBottom={1}
                 >
@@ -362,9 +534,9 @@ export function InlineHistorySurface(props: {
                       fg={active() ? theme.text.base : theme.text.muted}
                       attributes={active() ? TextAttributes.BOLD : undefined}
                     >
-                      {messageRole(entry.message)}
+                      {entry.role}
                     </text>
-                    <text fg={theme.text.muted}>{messageTime(entry.message)}</text>
+                    <text fg={theme.text.muted}>{entry.time}</text>
                     <Show when={target()}>
                       <text fg={theme.text.base}>target</text>
                     </Show>

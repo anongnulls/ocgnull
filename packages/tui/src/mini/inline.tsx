@@ -12,6 +12,7 @@ import { useContext, ErrorBoundary, createEffect, createMemo, createSignal, on, 
 import { TextAttributes, type CliRenderer, type ScrollBoxRenderable } from "@opentui/core"
 import { useRenderer, useKeyboard } from "@opentui/solid"
 import path from "node:path"
+import { parseSessionID } from "@opencode/util/session-mention"
 import { ConfigProvider, useConfig, type Config } from "../config"
 import { ArgsProvider } from "../context/args"
 import { AttentionProvider, useAttention } from "../context/attention"
@@ -170,6 +171,7 @@ function selectionKey(selection: InlineSelection | undefined): string {
 function promptInfoToRunPrompt(info: PromptInfo): import("./types").RunPrompt {
   return {
     text: info.text,
+    ...(info.pasted?.length ? { pasted: structuredClone(info.pasted) } : {}),
     parts: [
       ...(info.files ?? []).map((file) => ({
         type: "file" as const,
@@ -257,7 +259,7 @@ function runPromptToPromptInfo(prompt: RunPrompt): PromptInfo {
     files,
     agents,
     skills,
-    pasted: [],
+    pasted: structuredClone(prompt.pasted ?? []),
     ...(prompt.mode ? { mode: prompt.mode } : {}),
   }
 }
@@ -1054,7 +1056,15 @@ function InlineBridge(props: {
         return true
       case "settings":
       case "config":
-        dialog.replace(() => <InlineSettingsSurface />, undefined, { size: "large" })
+        dialog.replace(
+          () => (
+            <InlineSettingsSurface
+              initialSetting={typeof surfaceProps?.setting === "string" ? surfaceProps.setting : undefined}
+            />
+          ),
+          undefined,
+          { size: "large" },
+        )
         dialog.setFit(true)
         return true
       case "themes":
@@ -1096,6 +1106,7 @@ function InlineBridge(props: {
                     sessionID={targetSession}
                     nav={nav}
                     initialTarget={messageID}
+                    onReplay={setup.onReplay}
                     onClose={() => dialog.clear()}
                   />
                 ),
@@ -1183,6 +1194,7 @@ function InlineBridge(props: {
                     sessionID={targetSession}
                     nav={nav}
                     initialTarget={messageID}
+                    onReplay={setup.onReplay}
                     onClose={() => dialog.clear()}
                   />
                 ),
@@ -1222,6 +1234,7 @@ function InlineBridge(props: {
               sessionID={targetSession}
               nav={nav}
               initialTarget={typeof surfaceProps?.target === "string" ? surfaceProps.target : undefined}
+              onReplay={setup.onReplay}
               onClose={() => dialog.clear()}
             />
           ),
@@ -2054,6 +2067,34 @@ function InlineBridge(props: {
 
   const controller: InlineController = {
     open,
+    async resolveSession(query: string) {
+      const trimmed = query.trim()
+      if (!trimmed) return
+      const id = parseSessionID(trimmed) ?? (data.session.get(trimmed) ? trimmed : undefined)
+      if (!id) return
+      let session = data.session.get(id)
+      if (!session) {
+        const remote = await client.api.session.get({ sessionID: id }).catch(() => undefined)
+        if (!remote || remote.id !== id) return
+        await data.session.sync(id).catch(() => undefined)
+        session = data.session.get(id) ?? remote
+      }
+      const locationInfo = session.location
+      const project = data.project.get(session.projectID)
+      const name = project?.name || path.basename(locationInfo.directory)
+      return {
+        id: session.id,
+        title: session.title || session.id,
+        directory: locationInfo.directory,
+        ...(name ? { project: name } : {}),
+        archived: session.time.archived !== undefined,
+      }
+    },
+    openSession(sessionID: string) {
+      const session = data.session.get(sessionID)
+      if (session?.location) location.set(session.location)
+      route.navigate({ type: "session", sessionID })
+    },
     close() {
       dialog.clear()
     },

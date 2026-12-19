@@ -154,6 +154,7 @@ function eventPatch(next: FooterEvent): FooterPatch | undefined {
       status: "sending prompt",
       interrupt: 0,
       exit: 0,
+      tps: undefined,
     }
   }
 
@@ -283,6 +284,7 @@ export class RunFooter implements FooterApi {
       notice: "",
       model: options.modelLabel,
       usage: undefined,
+      tps: undefined,
       first: options.first,
       interrupt: 0,
       exit: 0,
@@ -426,6 +428,9 @@ export class RunFooter implements FooterApi {
               history: footer.history,
               promptInsert: footer.promptInsertSignal,
               onInlineCommand: options.inline ? footer.handleInlineCommand : undefined,
+              onInlineOpen: options.inline ? footer.handleInlineOpen : undefined,
+              onInlineResolveSession: options.inline ? footer.handleInlineResolveSession : undefined,
+              onInlineOpenSession: options.inline ? footer.handleInlineOpenSession : undefined,
               onSubmit: footer.handlePrompt,
               onPermissionReply: footer.handlePermissionReply,
               onFormReply: footer.handleFormReply,
@@ -595,6 +600,18 @@ export class RunFooter implements FooterApi {
     return this.inlineController?.command(name, args) ?? false
   }
 
+  private handleInlineOpen = (name: string, props?: Record<string, unknown>): boolean => {
+    return this.inlineController?.open(name, props) ?? false
+  }
+
+  private handleInlineResolveSession = (query: string) => {
+    return this.inlineController?.resolveSession(query) ?? Promise.resolve(undefined)
+  }
+
+  private handleInlineOpenSession = (sessionID: string): void => {
+    this.inlineController?.openSession(sessionID)
+  }
+
   private get isGone(): boolean {
     return this.destroyed || this.renderer.isDestroyed
   }
@@ -742,6 +759,7 @@ export class RunFooter implements FooterApi {
       notice: typeof next.notice === "string" ? next.notice : prev.notice,
       model: typeof next.model === "string" ? next.model : prev.model,
       usage: "usage" in next ? next.usage : prev.usage,
+      tps: "tps" in next ? next.tps : prev.tps,
       first: typeof next.first === "boolean" ? next.first : prev.first,
       interrupt:
         typeof next.interrupt === "number" && Number.isFinite(next.interrupt)
