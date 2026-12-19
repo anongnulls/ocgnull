@@ -503,8 +503,11 @@ export const layer = Layer.effect(
         model.ref.providerID === "opencode" ||
         model.ref.providerID === "opencode-go" ||
         (model.model.api.baseURL !== undefined && isOpencodeProviderUrl(model.model.api.baseURL))
-      // Export only a provider-scoped pseudonym of the local lineage so hosted routing and prompt-cache
-      // keys keep their affinity without receiving the local session, parent, or fork-source identifier.
+      // ocgnull privacy contract: any request to a qualifying hosted OpenCode provider or effective
+      // model URL automatically carries this provider-scoped pseudonym for routing and prompt caching;
+      // no separate caller opt-in is required for hosted inference. It exports only a hash of the
+      // provider ID and local lineage, never the local session, parent, or fork-source identifier, and
+      // outbound scrubbing still restricts x-opencode-session to approved OpenCode routes.
       const opencodeSession = `ses_${Hash.sha256(`opencode-session:${model.ref.providerID}:${affinity}`).slice(0, 32)}`
       const baseAffinity = /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity
       const base = ai.request({

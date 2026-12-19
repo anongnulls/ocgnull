@@ -58,6 +58,53 @@ describe("Credential.refresh", () => {
     }),
   )
 
+  it.effect("does not overwrite metadata patched while a refresh ran", () =>
+    Effect.gen(function* () {
+      const credentials = yield* Credential.Service
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("test"),
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("oauth"),
+          access: "old-access",
+          refresh: "old-refresh",
+          expires: 1,
+          metadata: { server: "http://127.0.0.1:1", orgID: "wrk_old" },
+        }),
+      })
+      const entered = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const refreshed = Credential.OAuth.make({
+        type: "oauth",
+        methodID: Integration.MethodID.make("oauth"),
+        access: "new-access",
+        refresh: "new-refresh",
+        expires: Number.MAX_SAFE_INTEGER,
+        metadata: { server: "http://127.0.0.1:1", orgID: "wrk_old" },
+      })
+      const fiber = yield* credentials
+        .refresh(created.id, {
+          stale: always,
+          refresh: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(entered, undefined)
+              yield* Deferred.await(release)
+              return refreshed
+            }),
+        })
+        .pipe(Effect.forkScoped)
+      yield* Deferred.await(entered)
+      yield* credentials.patchMetadata(created.id, { set: { consoleSignedOut: "revoked-token" } })
+      yield* Deferred.succeed(release, undefined)
+      const result = yield* Fiber.join(fiber)
+      expect(result?.access).toBe("old-access")
+      const stored = yield* credentials.get(created.id)
+      expect(stored?.value.type).toBe("oauth")
+      if (stored?.value.type === "oauth") expect(stored.value.access).toBe("old-access")
+      expect(stored?.value.metadata?.consoleSignedOut).toBe("revoked-token")
+    }),
+  )
+
   it.effect("resolves undefined for a missing credential", () =>
     Effect.gen(function* () {
       const credentials = yield* Credential.Service

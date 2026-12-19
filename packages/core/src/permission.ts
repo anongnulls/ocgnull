@@ -202,17 +202,41 @@ const layer = Layer.effect(
     const parents = new Map<string, Tool.CallID>()
     let closed = false
 
+    const releaseClaim = Effect.fnUntraced(function* (item: Pending) {
+      const released = item.claimReleased
+      item.claim = undefined
+      item.claimReleased = undefined
+      if (released) yield* Deferred.succeed(released, undefined).pipe(Effect.asVoid)
+    })
     const close = Effect.gen(function* () {
       closed = true
+      // Let an in-flight reply commit and report its outcome before shutdown settles its waiter,
+      // but bound the wait so a stuck save cannot hang teardown.
+      const claimed = Array.from(pending.values()).filter((item) => item.claim !== undefined && !item.settled)
+      if (claimed.length > 0) {
+        yield* Effect.forEach(
+          claimed,
+          (item) => {
+            const released = item.claimReleased
+            return released
+              ? Deferred.await(released).pipe(
+                  Effect.timeoutOption("5 seconds"),
+                  Effect.flatMap((result) =>
+                    Option.isSome(result)
+                      ? Effect.void
+                      : Effect.logWarning("permission shutdown timed out waiting for an in-flight reply", {
+                          requestID: item.request.id,
+                        }),
+                  ),
+                )
+              : Effect.void
+          },
+          { concurrency: "unbounded" },
+        )
+      }
       const items = Array.from(pending.values())
-      const releases = items.flatMap((item) => {
-        const released = item.claimReleased
-        item.claim = undefined
-        item.claimReleased = undefined
-        item.settled = true
-        return released ? [released] : []
-      })
       pending.clear()
+      for (const item of items) item.settled = true
       yield* Effect.forEach(items, (item) =>
         bus
           .publish(Permission.Event.Replied, {
@@ -221,8 +245,7 @@ const layer = Layer.effect(
             reply: "reject",
           })
           .pipe(Effect.ensuring(Deferred.fail(item.deferred, new DeclinedError()))),
-      )
-      yield* Effect.forEach(releases, (released) => Deferred.succeed(released, undefined).pipe(Effect.asVoid))
+      ).pipe(Effect.ensuring(Effect.forEach(items, (item) => releaseClaim(item))))
     }).pipe(Effect.uninterruptible)
     yield* Effect.addFinalizer(() => close)
 
@@ -360,8 +383,9 @@ const layer = Layer.effect(
           pending.set(request.id, item)
           yield* bus.publish(Permission.Event.Asked, request).pipe(
             Effect.onError(() =>
-              Effect.sync(() => {
+              Effect.gen(function* () {
                 if (pending.get(request.id) === item) pending.delete(request.id)
+                yield* releaseClaim(item)
               }),
             ),
           )
@@ -397,8 +421,9 @@ const layer = Layer.effect(
               // it into ToolFailure and the model continues.
               Effect.catchTag("Permission.DeclinedError", (error) => Effect.die(error)),
               Effect.ensuring(
-                Effect.sync(() => {
+                Effect.gen(function* () {
                   if (pending.get(item.request.id) === item) pending.delete(item.request.id)
+                  yield* releaseClaim(item)
                 }),
               ),
             )
@@ -493,68 +518,74 @@ const layer = Layer.effect(
           )
           const claim = yield* claimPending(existing)
           if (claim === undefined) return yield* new NotFoundError({ requestID: input.requestID })
-          const latest = yield* policySnapshot({ ...existing.request, agent: existing.agent }).pipe(
-            Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
-            Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
-          )
-          if (!current || current.effect === "deny" || latest.denied) {
-            yield* rejectItem(existing, undefined, true)
-            return
-          }
-
-          const savedResources =
-            input.reply === "always" &&
-            existing.request.save?.length &&
-            current.save !== undefined &&
-            !latest.saveDenied
-              ? existing.request.save
-              : undefined
-          if (savedResources?.length) {
-            yield* saved.add({
-              projectID: location.project.id,
-              action: existing.request.action,
-              resources: savedResources,
-            }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.gen(function* () {
-                  if (yield* takeSettled(existing, true)) {
-                    yield* Deferred.failCause(existing.deferred, cause)
-                    yield* bus.publish(Permission.Event.Replied, {
-                      sessionID: existing.request.sessionID,
-                      requestID: existing.request.id,
-                      reply: "reject",
-                    })
-                  }
-                  return yield* Effect.failCause(cause)
-                }),
-              ),
+          yield* Effect.gen(function* () {
+            const latest = yield* policySnapshot({ ...existing.request, agent: existing.agent }).pipe(
+              Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
+              Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
             )
-          }
-          if (!(yield* takeSettled(existing, true))) {
-            return yield* new NotFoundError({ requestID: input.requestID })
-          }
-          yield* Deferred.succeed(existing.deferred, undefined)
-          yield* bus.publish(Permission.Event.Replied, {
-            sessionID: existing.request.sessionID,
-            requestID: existing.request.id,
-            reply: input.reply,
-          })
-          if (!savedResources?.length) return
+            if (!current || current.effect === "deny" || latest.denied) {
+              yield* rejectItem(existing, undefined, true)
+              return
+            }
 
-          for (const item of Array.from(pending.values())) {
-            if (item.request.metadata?.required === true) continue
-            const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
-              Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
-            )
-            if (result?.effect !== "allow") continue
-            if (!(yield* takeSettled(item))) continue
-            yield* Deferred.succeed(item.deferred, undefined)
+            const savedResources =
+              input.reply === "always" &&
+              existing.request.save?.length &&
+              current.save !== undefined &&
+              !latest.saveDenied
+                ? existing.request.save
+                : undefined
+            if (savedResources?.length) {
+              yield* saved.add({
+                projectID: location.project.id,
+                action: existing.request.action,
+                resources: savedResources,
+              }).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.gen(function* () {
+                    if (yield* takeSettled(existing, true)) {
+                      yield* Deferred.failCause(existing.deferred, cause)
+                      yield* bus.publish(Permission.Event.Replied, {
+                        sessionID: existing.request.sessionID,
+                        requestID: existing.request.id,
+                        reply: "reject",
+                      })
+                    }
+                    return yield* Effect.failCause(cause)
+                  }),
+                ),
+              )
+            }
+            if (!(yield* takeSettled(existing, true))) {
+              return yield* new NotFoundError({ requestID: input.requestID })
+            }
+            yield* Deferred.succeed(existing.deferred, undefined)
             yield* bus.publish(Permission.Event.Replied, {
-              sessionID: item.request.sessionID,
-              requestID: item.request.id,
-              reply: "always",
+              sessionID: existing.request.sessionID,
+              requestID: existing.request.id,
+              reply: input.reply,
             })
-          }
+            if (!savedResources?.length) return
+
+            for (const item of Array.from(pending.values())) {
+              if (item.request.metadata?.required === true) continue
+              const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
+                Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
+              )
+              const latest = yield* policySnapshot({ ...item.request, agent: item.agent }).pipe(
+                Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
+                Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
+              )
+              if (result?.effect !== "allow" || latest.denied) continue
+              if (!(yield* takeSettled(item))) continue
+              yield* Deferred.succeed(item.deferred, undefined)
+              yield* bus.publish(Permission.Event.Replied, {
+                sessionID: item.request.sessionID,
+                requestID: item.request.id,
+                reply: "always",
+              })
+            }
+          }).pipe(Effect.ensuring(releaseClaim(existing)))
         }),
       ),
     )

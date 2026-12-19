@@ -1075,7 +1075,9 @@ describe("Permission", () => {
         const approval = yield* Effect.forkScoped(service.reply({ requestID: request.id, reply: "always" }))
         yield* Deferred.await(started)
         const rejection = yield* Effect.forkScoped(service.reply({ requestID: request.id, reply: "reject" }))
+        // Let the rejection fiber reach its claim-wait suspension and verify it has not settled.
         for (let index = 0; index < 5; index++) yield* Effect.yieldNow
+        expect(rejection.pollUnsafe()).toBeUndefined()
         expect(savedHold.added).toBe(1)
         expect(yield* service.list()).toHaveLength(1)
         yield* Deferred.succeed(gate, undefined)
@@ -1089,6 +1091,44 @@ describe("Permission", () => {
         savedHold.started = undefined
         savedHold.gate = undefined
       }
+    }),
+  )
+
+  it.effect("does not auto-approve a sibling when a hard deny arrives during the evaluate hook", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const hooks = yield* PluginHooks.Service
+      const sibling = yield* waitForRequest({
+        id: Permission.ID.create("per_sibling"),
+        resources: ["src/other.ts"],
+        save: ["src/*"],
+      })
+      const main = yield* waitForRequest({
+        id: Permission.ID.create("per_test"),
+        resources: ["src/index.ts"],
+        save: ["src/*"],
+      })
+      const started = yield* Deferred.make<void>()
+      const gate = yield* Deferred.make<void>()
+      let blockSibling = false
+      yield* hooks.register("permission", "evaluate", (event) =>
+        blockSibling && event.resources.includes("src/other.ts")
+          ? Effect.gen(function* () {
+              blockSibling = false
+              yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(gate)
+            })
+          : Effect.void,
+      )
+      blockSibling = true
+      const approval = yield* Effect.forkScoped(service.reply({ requestID: main.request.id, reply: "always" }))
+      yield* Deferred.await(started)
+      yield* setPolicies({ action: "tool.use", resource: "read:src/other.ts", effect: "deny" })
+      yield* Deferred.succeed(gate, undefined)
+      expect((yield* Fiber.await(approval))._tag).toBe("Success")
+      expect((yield* service.list()).map((request) => request.id)).toContain(sibling.request.id)
+      expect(sibling.fiber.pollUnsafe()).toBeUndefined()
     }),
   )
 

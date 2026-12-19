@@ -1067,7 +1067,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             const models = yield* Model.Service
             expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(true)
             const config = yield* Config.Service
-            const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+            const policies = (yield* config.entries()).flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : []))
             expect(
               policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
             ).toBe(true)
@@ -1085,7 +1085,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             const models = yield* Model.Service
             expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(false)
             const config = yield* Config.Service
-            const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+            const policies = (yield* config.entries()).flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : []))
             expect(
               policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
             ).toBe(false)
@@ -1102,7 +1102,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             const models = yield* Model.Service
             expect((yield* models.available()).some((m) => m.id === "config-base-model")).toBe(false)
             const config = yield* Config.Service
-            const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+            const policies = (yield* config.entries()).flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : []))
             expect(
               policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
             ).toBe(false)
@@ -1500,7 +1500,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           expect((yield* models.available()).some((m) => m.id === "retry-initial-model")).toBe(true)
           const entries = yield* config.entries()
           expect(
-            entries.flatMap((entry) => entry.info.policies ?? []).some(
+            entries.flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : [])).some(
               (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "deny",
             ),
           ).toBe(true)
@@ -1792,7 +1792,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
       const allowPolicy = () =>
         Effect.gen(function* () {
           const config = yield* Config.Service
-          const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+          const policies = (yield* config.entries()).flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : []))
           return policies.some(
             (policy) => policy.action === "provider.use" && policy.resource === "openai" && policy.effect === "allow",
           )
@@ -1832,7 +1832,13 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
             access: "tok_expired",
             refresh: "ref_expired",
             expires: 1,
-            metadata: { server, orgID, orgName: "OAuth Revocation", consoleSignedOut: "revoked-token" },
+            metadata: {
+              server,
+              orgID,
+              orgName: "OAuth Revocation",
+              consoleSignedOut: "revoked-token",
+              consoleSignedOutWorkspace: workspace,
+            },
           }),
         })
         mode = "unavailable"
@@ -1869,10 +1875,97 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
         )
         const stored = yield* credentials.get(created.id)
         expect(stored?.value.metadata?.consoleSignedOut).toBe("revoked-token")
+        expect(stored?.value.metadata?.consoleSignedOutWorkspace).toBe(workspace)
         expect(fs.existsSync(remoteFile)).toBe(true)
         expect(fs.existsSync(markerFile)).toBe(false)
       } finally {
         restoreFs()
+        fs.rmSync(remoteFile, { recursive: true, force: true })
+        fs.rmSync(markerFile, { force: true })
+      }
+    }),
+  )
+
+  it.effect("ignores a durable revocation bound to a different workspace", () =>
+    Effect.gen(function* () {
+      let mode: "active" | "unavailable" = "active"
+      const handler = (req: Request) => {
+        if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+        if (mode === "unavailable") return new Response(null, { status: 520 })
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "binding-model": { name: "Binding Model" } },
+            },
+          },
+        })
+      }
+      const bus = yield* Bus.Service
+      const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const server = "http://127.0.0.1:19985"
+      const orgID = "wrk_binding"
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_binding",
+          metadata: { server, orgID, orgName: "Binding" },
+        }),
+      })
+      const workspace = JSON.stringify([
+        server,
+        `credential:${created.id}`,
+        orgID,
+        Hash.sha256("sk_binding").slice(0, 16),
+      ])
+      const remoteFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.json`)
+      const markerFile = path.join(Global.Path.cache, "opencode-console", `${Hash.sha256(workspace)}.signed-out`)
+      fs.rmSync(remoteFile, { recursive: true, force: true })
+      fs.rmSync(markerFile, { force: true })
+      const graphLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+        ])
+      const visible = () =>
+        Effect.gen(function* () {
+          const models = yield* Model.Service
+          return (yield* models.available()).some((model) => model.id === "binding-model")
+        })
+      try {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(true)
+          }).pipe(Effect.provide(graphLayer())),
+        )
+        expect(fs.existsSync(remoteFile)).toBe(true)
+        yield* credentials.update(created.id, {
+          value: Credential.Key.make({
+            type: "key",
+            key: "sk_binding",
+            metadata: {
+              server,
+              orgID,
+              orgName: "Binding",
+              consoleSignedOut: "revoked-token",
+              consoleSignedOutWorkspace: "a-different-workspace",
+            },
+          }),
+        })
+        mode = "unavailable"
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+            expect(yield* visible()).toBe(true)
+          }).pipe(Effect.provide(graphLayer())),
+        )
+      } finally {
         fs.rmSync(remoteFile, { recursive: true, force: true })
         fs.rmSync(markerFile, { force: true })
       }
@@ -1954,7 +2047,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
           const models = yield* Model.Service
           expect((yield* models.available()).some((m) => m.id === "signed-out-test-model")).toBe(false)
           const config = yield* Config.Service
-          const policies = (yield* config.entries()).flatMap((entry) => entry.info.policies ?? [])
+          const policies = (yield* config.entries()).flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : []))
           expect(
             policies.some((p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny"),
           ).toBe(false)
@@ -2182,7 +2275,7 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
                   yield* ConfigPolicyPlugin.Plugin.effect(policyHost)
                   const config = yield* Config.Service
                   const entries = yield* config.entries()
-                  const policies = entries.flatMap((entry) => entry.info.policies ?? [])
+                  const policies = entries.flatMap((entry) => (entry.type === "document" ? (entry.info.policies ?? []) : []))
                   const deniesOpenai = policies.some(
                     (p) => p.action === "provider.use" && p.resource === "openai" && p.effect === "deny",
                   )

@@ -189,7 +189,36 @@ const layer = Layer.effect(
               })
               return latest.value
             }
-            yield* service.update(id, { value })
+            const metadataSnapshot = JSON.stringify(current.value.metadata ?? null)
+            const updated = yield* db
+              .update(CredentialTable)
+              .set({ value })
+              .where(
+                and(
+                  eq(CredentialTable.id, id),
+                  sql`json_extract(${CredentialTable.value}, '$.access') = ${current.value.access}`,
+                  sql`json_extract(${CredentialTable.value}, '$.refresh') = ${current.value.refresh}`,
+                  sql`COALESCE(json_extract(${CredentialTable.value}, '$.metadata'), json('null')) = ${metadataSnapshot}`,
+                )!,
+              )
+              .returning({ id: CredentialTable.id })
+              .get()
+              .pipe(logFailure("credential refresh failed", { credentialID: id }))
+            if (!updated) {
+              const after = yield* service.get(id)
+              if (after?.value.type !== "oauth") return undefined
+              yield* Effect.logWarning("credential refresh discarded", {
+                credentialID: id,
+                reason: "changed_meanwhile",
+              })
+              return after.value
+            }
+            yield* Effect.logInfo("credential updated", {
+              credentialID: id,
+              integrationID: current.integrationID,
+              valueChanged: true,
+              labelChanged: false,
+            })
             if (
               value.metadata?.orgID !== current.value.metadata?.orgID ||
               value.metadata?.server !== current.value.metadata?.server
