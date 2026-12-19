@@ -338,6 +338,43 @@ export const OpencodePlugin = define<
             ),
           )
       })
+    const storedCredentialForWorkspace = (workspace: string, connection: ActiveConnection) =>
+      Effect.gen(function* () {
+        if (!connection || connection.type !== "credential") return undefined
+        const stored = yield* credentials.get(Credential.ID.make(connection.id))
+        if (!stored || stored.value.type === "external") return undefined
+        if (workspaceKey(connection, stored.value) !== workspace) return undefined
+        return stored
+      })
+    const isStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
+      storedCredentialForWorkspace(workspace, connection).pipe(
+        Effect.map((stored) => stored?.value.metadata?.consolePolicyStale === true),
+        Effect.catchCause(() => Effect.succeed(true)),
+      )
+    const setStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
+      Effect.gen(function* () {
+        const stored = yield* storedCredentialForWorkspace(workspace, connection)
+        if (!stored) return
+        yield* credentials.patchMetadata(stored.id, { set: { consolePolicyStale: true } }).pipe(
+          Effect.catchCause(() =>
+            Effect.logWarning("failed to record durable stale OpenCode Console policy state", {
+              operation: "credential.patchMetadata",
+            }).pipe(Effect.asVoid),
+          ),
+        )
+      })
+    const clearStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
+      Effect.gen(function* () {
+        const stored = yield* storedCredentialForWorkspace(workspace, connection)
+        if (!stored || stored.value.metadata?.consolePolicyStale !== true) return
+        yield* credentials.patchMetadata(stored.id, { remove: ["consolePolicyStale"] }).pipe(
+          Effect.catchCause(() =>
+            Effect.logWarning("failed to clear durable stale OpenCode Console policy state", {
+              operation: "credential.patchMetadata",
+            }).pipe(Effect.asVoid),
+          ),
+        )
+      })
     const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
       if (auth.get(workspace) !== previous || previous?.signedOut) return
       const revokedToken = globalThis.crypto.randomUUID()
@@ -641,14 +678,18 @@ export const OpencodePlugin = define<
                         { operation: outcome.operation, ...(outcome.code ? { code: outcome.code } : {}) },
                       )
                       const invalidation = outcome.staleInvalidated
-                        ? Effect.void
-                        : Effect.logWarning(
-                            "failed to invalidate stale OpenCode Console policy after persistence failure",
-                            { operation: "invalidatePersistedRemote" },
-                          )
-                      return warning.pipe(Effect.andThen(invalidation), Effect.as(remote))
-                    }
-                    return Effect.succeed(remote)
+                      ? Effect.void
+                      : Effect.logWarning(
+                          "failed to invalidate stale OpenCode Console policy after persistence failure",
+                          { operation: "invalidatePersistedRemote" },
+                        )
+                    const staleState = outcome.staleInvalidated
+                      ? clearStoredPolicyStale(workspace, connection)
+                      : setStoredPolicyStale(workspace, connection)
+                    return warning
+                      .pipe(Effect.andThen(invalidation), Effect.andThen(staleState), Effect.as(remote))
+                  }
+                  return clearStoredPolicyStale(workspace, connection).pipe(Effect.as(remote))
                   }),
                 ),
               ),
@@ -800,11 +841,15 @@ export const OpencodePlugin = define<
               }
             }
             if (resolvedWorkspace) {
+              const policyStale = yield* isStoredPolicyStale(resolvedWorkspace, connection)
               // First check SharedCache for the exact stored workspace (covers transient OAuth refresh failures
               // in a fresh location graph even when disk persistence is unavailable), then fall back to disk.
-              const cached = yield* cache.peek<
-                { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
-              >(`opencode-console:${resolvedWorkspace}`)
+              // If persistence failed and stale invalidation also failed, do not resurrect the old document.
+              const cached = policyStale
+                ? undefined
+                : yield* cache.peek<
+                    { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
+                  >(`opencode-console:${resolvedWorkspace}`)
               if (cached && "remote" in cached && cached.remote && cached.auth === currentAuth) {
                 let directGo: DirectGoCatalog | undefined
                 if (!cached.remote.providers?.["opencode-go"]) directGo = yield* loadDirectGoCatalog(maxAge, force)
@@ -817,7 +862,7 @@ export const OpencodePlugin = define<
                   ...directGoFields(directGo),
                 }
               }
-              const persisted = yield* loadPersistedRemote(resolvedWorkspace)
+              const persisted = policyStale ? undefined : yield* loadPersistedRemote(resolvedWorkspace)
               if (persisted) {
                 let directGo: DirectGoCatalog | undefined
                 if (!persisted.providers?.["opencode-go"]) directGo = yield* loadDirectGoCatalog(maxAge, force)

@@ -1176,6 +1176,44 @@ describe("Permission", () => {
     }),
   )
 
+  it.effect("does not auto-approve a sibling when an auto-deny ask arrives during the evaluate hook", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const hooks = yield* PluginHooks.Service
+      const sibling = yield* waitForRequest({
+        id: Permission.ID.create("per_sibling"),
+        resources: ["src/other.ts"],
+        save: ["src/*"],
+      })
+      const main = yield* waitForRequest({
+        id: Permission.ID.create("per_test"),
+        resources: ["src/index.ts"],
+        save: ["src/*"],
+      })
+      const started = yield* Deferred.make<void>()
+      const gate = yield* Deferred.make<void>()
+      let blockSibling = false
+      yield* hooks.register("permission", "evaluate", (event) =>
+        blockSibling && event.resources.includes("src/other.ts")
+          ? Effect.gen(function* () {
+              blockSibling = false
+              yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(gate)
+            })
+          : Effect.void,
+      )
+      blockSibling = true
+      const approval = yield* Effect.forkScoped(service.reply({ requestID: main.request.id, reply: "always" }))
+      yield* Deferred.await(started)
+      yield* setPolicies({ action: "experimental.tool.auto", resource: "read:src/other.ts", effect: "deny" })
+      yield* Deferred.succeed(gate, undefined)
+      expect((yield* Fiber.await(approval))._tag).toBe("Success")
+      expect((yield* service.list()).map((request) => request.id)).toContain(sibling.request.id)
+      expect(sibling.fiber.pollUnsafe()).toBeUndefined()
+    }),
+  )
+
   itSaved.effect("batch rejection coordinates a claimed sibling with its approval save", () =>
     Effect.gen(function* () {
       savedHold.added = 0
@@ -1255,10 +1293,11 @@ describe("Permission", () => {
         yield* Deferred.await(started)
         yield* service.rejectSession(Session.ID.make("ses_test"))
         expect((yield* Fiber.await(main.fiber))._tag).toBe("Failure")
-        expect((yield* service.list()).map((request) => request.id)).toEqual([sibling.request.id])
+        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Failure")
+        expect(yield* service.list()).toEqual([])
         yield* Deferred.succeed(gate, undefined)
+        // The save still committed; its approval caller reports that outcome instead of NotFound.
         expect((yield* Fiber.await(approval))._tag).toBe("Success")
-        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Success")
         expect(savedHold.grants).toEqual([
           { projectID: Project.ID.global, action: "read", resources: ["src/*"] },
         ])

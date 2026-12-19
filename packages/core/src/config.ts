@@ -166,6 +166,8 @@ export const layer = (options?: Options) =>
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
       let managedLockdown: ReturnType<typeof ManagedPolicy.statements> = []
+      let managedPolicyCount = 0
+      let pendingIntegrationNotification = false
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
@@ -407,6 +409,7 @@ export const layer = (options?: Options) =>
         )
         const lockdown = ManagedPolicy.statements(managedPolicies)
         managedLockdown = lockdown
+        managedPolicyCount = managedPolicies.length
         const integrated = yield* Effect.forEach(integrations.values(), (document) =>
           supplies(lockdown, document.integrationID, document.connection).pipe(
             Effect.map((allowed) => ConfigIntegration.result(document, allowed)),
@@ -596,6 +599,11 @@ export const layer = (options?: Options) =>
         (effect) => updateLock.withPermit(effect),
       )
 
+      const publishRetainedIntegrationUpdate = Effect.gen(function* () {
+        pendingIntegrationNotification = true
+        yield* bus.publish(Event.Updated, {})
+        pendingIntegrationNotification = false
+      })
       const retainRequestedIntegration = Effect.fnUntraced(function* (
         integrationID: ConfigIntegration.Document["integrationID"],
         document: ConfigIntegration.Document | undefined,
@@ -603,23 +611,42 @@ export const layer = (options?: Options) =>
         const activeIndex = configs.findIndex(
           (entry) => entry instanceof ConfigIntegration.Document && entry.integrationID === integrationID,
         )
-        if (activeIndex === -1) return
-        const remaining = configs.filter(
-          (entry) => !(entry instanceof ConfigIntegration.Document && entry.integrationID === integrationID),
-        )
+        const hasActive = activeIndex !== -1
+        if (!hasActive && !document) {
+          const nextResults = new Map(integrationResults)
+          integrations.delete(integrationID)
+          nextResults.delete(integrationID)
+          integrationResults = nextResults
+          return
+        }
+        const remaining = hasActive
+          ? configs.filter(
+              (entry) => !(entry instanceof ConfigIntegration.Document && entry.integrationID === integrationID),
+            )
+          : configs
         const nextResults = new Map(integrationResults)
         if (document) {
           const allowed = yield* supplies(managedLockdown, document.integrationID, document.connection)
           const applied = ConfigIntegration.result(document, allowed)
           integrations.set(integrationID, document)
           nextResults.set(integrationID, applied)
-          configs = [...remaining.slice(0, activeIndex), applied.document, ...remaining.slice(activeIndex)]
+          if (hasActive) {
+            configs = [...remaining.slice(0, activeIndex), applied.document, ...remaining.slice(activeIndex)]
+          } else {
+            const index = Math.min(managedPolicyCount, remaining.length)
+            configs = [...remaining.slice(0, index), applied.document, ...remaining.slice(index)]
+          }
         } else {
           integrations.delete(integrationID)
           nextResults.delete(integrationID)
           configs = remaining
         }
         integrationResults = nextResults
+        yield* publishRetainedIntegrationUpdate.pipe(
+          Effect.catchCause((cause) =>
+            Effect.logError("failed to publish retained integration update", { integrationID, cause }),
+          ),
+        )
       })
 
       return Service.of({
@@ -640,9 +667,18 @@ export const layer = (options?: Options) =>
             if (verify && !(yield* verify)) {
               return { _tag: "Failed" as const }
             }
+            if (pendingIntegrationNotification) {
+              yield* publishRetainedIntegrationUpdate.pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logError("failed to publish retained integration update", { integrationID, cause }),
+                ),
+              )
+            }
             if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
               const previousIntegrations = new Map(integrations)
               const previousResults = integrationResults
+              const previousManagedLockdown = managedLockdown
+              const previousManagedPolicyCount = managedPolicyCount
               integrations.delete(integrationID)
               if (document) integrations.set(integrationID, document)
               const failed = yield* reloadUnlocked().pipe(
@@ -663,6 +699,8 @@ export const layer = (options?: Options) =>
                     integrations.clear()
                     for (const [id, entry] of previousIntegrations) integrations.set(id, entry)
                     integrationResults = previousResults
+                    managedLockdown = previousManagedLockdown
+                    managedPolicyCount = previousManagedPolicyCount
                     yield* retainRequestedIntegration(integrationID, document).pipe(
                       Effect.catchCause((cause) =>
                         Effect.logError("failed to retain integration change after config reload failure", {

@@ -292,11 +292,12 @@ const layer = Layer.effect(
       const statements = ManagedPolicy.statements(yield* config.entries())
       const base = yield* configured(input.sessionID, input.agent)
       if (PermissionPolicy.evaluateAll(base, input.action, input.resources, options) === "deny")
-        return { denied: true, saveDenied: true }
+        return { denied: true, saveDenied: true, asked: false }
       const policy = ManagedPolicy.toolPolicy(statements, input, options)
       return {
         denied: policy?.effect === "deny",
         saveDenied: ManagedPolicy.saveDenied(statements, input, options),
+        asked: policy?.effect === "ask",
       }
     })
 
@@ -540,8 +541,8 @@ const layer = Layer.effect(
           if (claim === undefined) return yield* new NotFoundError({ requestID: input.requestID })
           yield* Effect.gen(function* () {
             const latest = yield* policySnapshot({ ...existing.request, agent: existing.agent }).pipe(
-              Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
-              Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
+              Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true, asked: false })),
+              Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true, asked: false })),
             )
             if (!current || current.effect === "deny" || latest.denied) {
               yield* rejectItem(existing, undefined, true)
@@ -577,6 +578,9 @@ const layer = Layer.effect(
               )
             }
             if (!(yield* takeSettled(existing, true))) {
+              // A cleanup may have retired the waiter while its durable grant was committing. Report
+              // the committed grant outcome to the approval caller instead of a misleading NotFound.
+              if (savedResources?.length) return
               return yield* new NotFoundError({ requestID: input.requestID })
             }
             yield* Deferred.succeed(existing.deferred, undefined)
@@ -593,10 +597,10 @@ const layer = Layer.effect(
                 Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
               )
               const latest = yield* policySnapshot({ ...item.request, agent: item.agent }).pipe(
-                Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
-                Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
+                Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true, asked: false })),
+                Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true, asked: false })),
               )
-              if (result?.effect !== "allow" || latest.denied || latest.saveDenied) continue
+              if (result?.effect !== "allow" || latest.denied || latest.saveDenied || latest.asked) continue
               if (!(yield* takeSettled(item))) continue
               yield* Deferred.succeed(item.deferred, undefined)
               yield* bus.publish(Permission.Event.Replied, {
@@ -630,17 +634,14 @@ const layer = Layer.effect(
       Effect.forkScoped({ startImmediately: true }),
     )
 
-    const rejectSession = Effect.fn("Permission.rejectSession")(function* (sessionID: SessionSchema.ID) {
-      const items = Array.from(pending.values()).filter((item) => item.request.sessionID === sessionID)
-      yield* Effect.forEach(
-        items,
-        (item) => {
-          if (item.claim !== undefined && !item.settled) return rejectClaimedLater(item)
-          return rejectItem(item).pipe(Effect.asVoid)
-        },
-        { discard: true },
-      )
-    })
+    const rejectSession = Effect.fn("Permission.rejectSession")((sessionID: SessionSchema.ID) =>
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          const items = Array.from(pending.values()).filter((item) => item.request.sessionID === sessionID)
+          for (const item of items) yield* rejectItem(item, undefined, true)
+        }),
+      ),
+    )
     return Service.of({ ask, assert, assertNotDenied, allows, reply, rejectSession, get, forSession, list, nested, close })
   }),
 )
