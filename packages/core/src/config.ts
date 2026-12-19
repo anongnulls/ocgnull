@@ -521,6 +521,7 @@ export const layer = (options?: Options) =>
           isInput = next.isInput
           integrationResults = next.integrationResults
           yield* reconcile(next.sources)
+          if (verifyBeforeCommit && !(yield* verifyBeforeCommit)) return yield* Effect.fail(integrationVerifyFailed)
           const compatibilityChanged =
             !isDeepStrictEqual(sources.claude, next.sources.claude) ||
             !isDeepStrictEqual(sources.agents, next.sources.agents)

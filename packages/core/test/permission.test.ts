@@ -1094,6 +1094,7 @@ describe("Permission", () => {
         const waiterExit = yield* Fiber.await(fiber)
         expect(waiterExit._tag).toBe("Success")
       } finally {
+        yield* Deferred.succeed(gate, undefined)
         savedHold.started = undefined
         savedHold.gate = undefined
       }
@@ -1262,6 +1263,7 @@ describe("Permission", () => {
         expect(replied.some((event) => event.requestID === sibling.request.id && event.reply === "always")).toBe(true)
         expect(yield* service.list()).toEqual([])
       } finally {
+        yield* Deferred.succeed(gate, undefined)
         savedHold.started = undefined
         savedHold.gate = undefined
       }
@@ -1302,6 +1304,7 @@ describe("Permission", () => {
         ])
         expect(yield* service.list()).toEqual([])
       } finally {
+        yield* Deferred.succeed(gate, undefined)
         savedHold.started = undefined
         savedHold.gate = undefined
       }
@@ -1346,6 +1349,7 @@ describe("Permission", () => {
           { requestID: request.request.id, reply: "always" },
         ])
       } finally {
+        yield* Deferred.succeed(gate, undefined)
         savedHold.started = undefined
         savedHold.gate = undefined
       }
