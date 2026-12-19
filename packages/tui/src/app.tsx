@@ -715,7 +715,7 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
       if (args.model) {
-        const { providerID, modelID, variant } = Model.parse(args.model)
+        const { providerID, modelID } = Model.parse(args.model)
         if (!providerID || !modelID)
           return toast.show({
             variant: "warning",
@@ -723,7 +723,6 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
             duration: 3000,
           })
         local.model.set({ providerID, modelID }, { recent: true })
-        if (variant !== undefined) local.model.variant.set(variant)
       }
       if (args.sessionID && !args.fork) {
         route.navigate({
@@ -733,6 +732,20 @@ function App(props: { onEpilogueMode(mode: ThemeMode | undefined): void }) {
         })
       }
     })
+  })
+
+  let startupVariantApplied = false
+  createEffect(() => {
+    if (startupVariantApplied || !args.model) return
+    const { providerID, modelID, variant } = Model.parse(args.model)
+    if (!providerID || !modelID || variant === undefined) {
+      startupVariantApplied = true
+      return
+    }
+    const selection = local.model.selection()
+    if (!selection || selection.providerID !== providerID || selection.modelID !== modelID) return
+    startupVariantApplied = true
+    local.model.variant.set(variant)
   })
 
   let continued = false

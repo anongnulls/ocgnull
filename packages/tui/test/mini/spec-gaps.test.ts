@@ -15,6 +15,9 @@ import { createTpsTracker } from "../../src/mini/tps"
 import { toolCollapsedText } from "../../src/mini/tool"
 import { resolveMiniSettings } from "../../src/mini/runtime.boot"
 import type { MiniSettings } from "../../src/mini/types"
+import type { SessionMessageInfo } from "@opencode/client"
+import { parse } from "../../src/util/model"
+import { formatSessionTranscript, stripInlineMediaFromMessages } from "../../src/mini/inline-export"
 
 const settings: MiniSettings = { ...resolveMiniSettings(), tools: "show", grouping: "auto" }
 
@@ -214,4 +217,62 @@ test("collapsed tool summaries normalize multiline commands and errors", () => {
   } as any)
   expect(error).not.toContain("\n")
   expect(error).toContain("boom stack")
+})
+
+const inline = "data:image/png;base64,QUJDREVG"
+
+test("transcript export strips inline media payloads from JSON data and Markdown tool output", () => {
+  const messages = [
+    {
+      id: "msg_user",
+      type: "user",
+      text: "look",
+      time: { created: 1 },
+      files: [{ data: "QUJD", mime: "image/png", source: { type: "inline" }, name: "shot.png" }],
+    },
+    {
+      id: "msg_assistant",
+      type: "assistant",
+      time: { created: 2 },
+      content: [
+        {
+          type: "tool",
+          id: "part_tool",
+          name: "read",
+          time: { created: 2 },
+          state: {
+            status: "completed",
+            input: { path: "image.png" },
+            metadata: {},
+            content: [{ type: "file", uri: inline, mime: "image/png" }],
+          },
+        },
+      ],
+    },
+  ] as unknown as SessionMessageInfo[]
+
+  const stripped = stripInlineMediaFromMessages(messages)
+  expect(JSON.stringify(stripped)).not.toContain("QUJD")
+  expect(JSON.stringify(stripped)).not.toContain(inline)
+  const assistant = stripped[1] as any
+  expect(assistant.content[0].state.content[0].uri).toBe("[inline image/png]")
+
+  const markdown = formatSessionTranscript(
+    { id: "ses_1", title: "Export", time: { created: 1, updated: 2 } } as any,
+    messages,
+    false,
+    true,
+  )
+  expect(markdown).not.toContain(inline)
+  expect(markdown).toContain("[inline image/png]")
+})
+
+test("parses fullscreen model variants from references while preserving nested ids", () => {
+  expect(parse("provider/org/model#high")).toEqual({
+    providerID: "provider",
+    modelID: "org/model",
+    variant: "high",
+  })
+  expect(parse("provider/org/model")).toEqual({ providerID: "provider", modelID: "org/model" })
+  expect(parse("invalid")).toEqual({ providerID: "invalid", modelID: "" })
 })
