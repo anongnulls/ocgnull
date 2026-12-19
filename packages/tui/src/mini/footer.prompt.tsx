@@ -437,7 +437,13 @@ export function createPromptState(input: PromptInput): PromptState {
   const setShellMode = (value: boolean) => {
     revision += 1
     setShell(value)
-    draft = value ? { ...draft, mode: "shell" } : { text: draft.text, parts: structuredClone(draft.parts) }
+    draft = value
+      ? { ...draft, mode: "shell" }
+      : {
+          text: draft.text,
+          parts: structuredClone(draft.parts),
+          ...(draft.pasted?.length ? { pasted: structuredClone(draft.pasted) } : {}),
+        }
   }
 
   const width = createMemo(() => Math.max(0, input.width() - (input.width() < FOOTER_COMPACT_WIDTH ? 2 : 4)))
@@ -1890,7 +1896,19 @@ export function createPromptState(input: PromptInput): PromptState {
             source: { start: partStart, end: partEnd, value: text },
           },
         ]
-        restore({ ...current, text: nextText, parts })
+        const pasted = current.pasted?.map((part) =>
+          part.source.start >= cursor
+            ? {
+                ...part,
+                source: {
+                  ...part.source,
+                  start: part.source.start + insertion.length,
+                  end: part.source.end + insertion.length,
+                },
+              }
+            : part,
+        )
+        restore({ ...current, text: nextText, parts, ...(pasted?.length ? { pasted } : {}) })
         if (area && !area.isDestroyed) {
           area.cursorOffset = partEnd + (suffix.startsWith(" ") || suffix.length === 0 ? 1 : 0)
         }
