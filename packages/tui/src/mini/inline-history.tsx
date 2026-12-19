@@ -349,7 +349,7 @@ export function InlineHistorySurface(props: {
               return (
                 <box
                   ref={(node) => {
-                    nodes.set(index(), { y: node.y, height: node.height })
+                    nodes.set(index(), node)
                   }}
                   flexDirection="column"
                   backgroundColor={active() ? theme.background.raised.high : undefined}
@@ -516,7 +516,7 @@ export function InlineFindSurface(props: {
               return (
                 <box
                   ref={(node) => {
-                    rows.set(index(), { y: node.y, height: node.height })
+                    rows.set(index(), node)
                   }}
                   flexDirection="column"
                   backgroundColor={active() ? theme.background.raised.high : undefined}

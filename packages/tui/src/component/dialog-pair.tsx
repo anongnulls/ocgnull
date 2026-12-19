@@ -12,6 +12,50 @@ import { useToast } from "../ui/toast"
 import { Keymap } from "../context/keymap"
 import { openUrl } from "@opencode/util/open"
 
+export function pairingInfo(server: { urls: readonly string[] }, pairing: { code: string; expires_in: number }) {
+  const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
+  const isLoopback = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  const parsed = server.urls.map((url) => new URL(url))
+  const loopback = parsed.find(isLoopback)
+  const local = loopback ? new URL(loopback.href) : undefined
+  if (local) local.hostname = "localhost"
+  return {
+    links: server.urls.map(link),
+    localhost: local ? link(local.href) : undefined,
+    minutes: Math.round(pairing.expires_in / 60),
+    loopback: parsed.some(isLoopback),
+  }
+}
+
+export function primaryPairingLink(info: ReturnType<typeof pairingInfo> | undefined) {
+  return info?.localhost ?? info?.links[0]
+}
+
+export async function copyPairingLink(
+  url: string,
+  clipboard: { write(value: string): Promise<void> },
+  notify: (message: string, variant: "success" | "error") => void,
+) {
+  try {
+    await clipboard.write(url)
+    notify("Pairing link copied", "success")
+  } catch (error) {
+    notify(errorMessage(error), "error")
+  }
+}
+
+export async function openPairingLink(
+  url: string,
+  open: (url: string) => Promise<unknown>,
+  notify: (message: string, variant: "success" | "error") => void,
+) {
+  try {
+    await open(url)
+  } catch (error) {
+    notify(errorMessage(error), "error")
+  }
+}
+
 export function DialogPair() {
   const client = useClient()
   const dialog = useDialog()
@@ -28,36 +72,23 @@ export function DialogPair() {
     Promise.all([client.api.server.info(), client.api.server.pair()])
       .then(([server, pairing]) => {
         setLoadError(undefined)
-        const link = (url: string) => new URL(`/auth/connect/${pairing.code}`, url).href
-        const isLoopback = (url: URL) => ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
-        const parsed = server.urls.map((url) => new URL(url))
-        const loopback = parsed.find(isLoopback)
-        if (loopback) loopback.hostname = "localhost"
-        return {
-          links: server.urls.map(link),
-          localhost: loopback ? link(loopback.href) : undefined,
-          minutes: Math.round(pairing.expires_in / 60),
-          loopback: parsed.some(isLoopback),
-        }
+        return pairingInfo(server, pairing)
       })
       .catch((error) => {
         setLoadError(error)
         return undefined
       }),
   )
-  const primaryLink = () => info()?.localhost ?? info()?.links[0]
+  const primaryLink = () => primaryPairingLink(info())
   const copy = () => {
     const url = primaryLink()
     if (!url) return
-    void clipboard
-      .write(url)
-      .then(() => toast.show({ message: "Pairing link copied", variant: "success" }))
-      .catch((error: unknown) => toast.show({ message: errorMessage(error), variant: "error" }))
+    void copyPairingLink(url, clipboard, (message, variant) => toast.show({ message, variant }))
   }
   const open = () => {
     const url = primaryLink()
     if (!url) return
-    void openUrl(url).catch((error: unknown) => toast.show({ message: errorMessage(error), variant: "error" }))
+    void openPairingLink(url, openUrl, (message, variant) => toast.show({ message, variant }))
   }
   Keymap.createLayer(() => ({
     mode: "modal",

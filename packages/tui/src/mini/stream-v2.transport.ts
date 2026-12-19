@@ -53,6 +53,7 @@ type StreamInput = {
   toolsCollapsed?: boolean | (() => boolean)
   replay?: boolean
   replayLimit?: number
+  failInitialHydration?: boolean
   footer: FooterApi
   onCommit?: (commit: StreamCommit) => void
   onSessionTitle?: (title: string) => void
@@ -1678,6 +1679,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       })().catch((error) => error)
       state.connected = false
       if (controller.signal.aborted || input.footer.isClosed) return
+      if (state.initial && input.failInitialHydration) {
+        readyReject(error)
+        return
+      }
       input.trace?.write("recv.reconnect", { error: formatUnknownError(error) })
       write([], { phase: "running", status: "reconnecting" })
       if (input.reconnect) {

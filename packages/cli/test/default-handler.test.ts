@@ -15,7 +15,15 @@ let preflightCalls: string[] = []
 let onStartMismatch = true
 let miniError: Error | undefined
 
+const originals = {
+  mini: await import("../src/mini"),
+  tui: await import("@opencode/tui"),
+  preflight: await import("../src/services/update-preflight"),
+  serverConnection: await import("../src/services/server-connection"),
+}
+
 mock.module("../src/mini", () => ({
+  ...originals.mini,
   validateMiniTerminal() {},
   runMini(input: any) {
     if (miniError) return Promise.reject(miniError)
@@ -25,6 +33,7 @@ mock.module("../src/mini", () => ({
 }))
 
 mock.module("@opencode/tui", () => ({
+  ...originals.tui,
   run: (input: any) =>
     Effect.promise(async () => {
       tuiInputs.push(input)
@@ -33,6 +42,7 @@ mock.module("@opencode/tui", () => ({
 }))
 
 mock.module("../src/services/update-preflight", () => ({
+  ...originals.preflight,
   UpdatePreflight: {
     make: () => ({
       begin: () => {
@@ -57,6 +67,7 @@ mock.module("../src/services/update-preflight", () => ({
 }))
 
 mock.module("../src/services/server-connection", () => ({
+  ...originals.serverConnection,
   ServerConnection: {
     resolve: (args: any) =>
       Effect.sync(() => {
@@ -66,7 +77,13 @@ mock.module("../src/services/server-connection", () => ({
   },
 }))
 
-afterAll(() => mock.restore())
+afterAll(() => {
+  mock.restore()
+  mock.module("../src/mini", () => ({ ...originals.mini }))
+  mock.module("@opencode/tui", () => ({ ...originals.tui }))
+  mock.module("../src/services/update-preflight", () => ({ ...originals.preflight }))
+  mock.module("../src/services/server-connection", () => ({ ...originals.serverConnection }))
+})
 
 function input(fullscreen: boolean) {
   return {

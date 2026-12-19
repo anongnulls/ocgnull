@@ -617,18 +617,6 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
           disabled: false,
         }
       }),
-      ...(loadError()
-        ? [
-            {
-              title: "Server plugin list unavailable: " + loadError(),
-              value: "server:error",
-              category: "Server plugins",
-              footer: "r retry",
-              footerColor: theme.text.feedback.error.base,
-              disabled: true,
-            },
-          ]
-        : []),
       ...(server() ?? []).map((plugin) => {
         const target = plugin.source.type === "package" ? plugin.source.target : plugin.source.type === "local" ? plugin.source.path : plugin.source.type
         const failed = plugin.state.status === "failed"
@@ -687,8 +675,18 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
         />
       }
     >
+      <box flexDirection="column" width="100%" height="100%">
+        <Show when={loadError()}>
+          <box flexShrink={0} paddingLeft={2} paddingRight={2}>
+            <text fg={theme.text.feedback.error.base} wrapMode="word">
+              Server plugin list unavailable: {loadError()}
+            </text>
+          </box>
+        </Show>
+        <box flexDirection="column" flexGrow={1} minHeight={0}>
       <DialogSelect<string>
         title="Plugins"
+        grow
         options={options()}
         onCancel={props.onClose}
         onMove={() => undefined}
@@ -743,6 +741,8 @@ export function InlinePluginsSurface(props: { location?: LocationRef; onClose: (
           },
         ]}
       />
+        </box>
+      </box>
     </Show>
   )
 }

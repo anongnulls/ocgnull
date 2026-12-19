@@ -653,4 +653,85 @@ describe("run interactive runtime", () => {
     ui.api.close()
     await task
   })
+
+  test("restores the previous draft when a session switch fails after replacing the composer", async () => {
+    const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
+    stubCatalogLists(sdk)
+    spyOn(sdk.session, "get").mockImplementation(
+      ((input: { sessionID: string }) =>
+        ok({
+          id: input.sessionID,
+          projectID: "proj_1",
+          title: input.sessionID,
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 1, updated: 1 },
+          location: { directory: "/tmp" },
+        })) as never,
+    )
+    spyOn(sdk.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
+    const ui = createFooterApiFixture()
+    ui.setPrompt({ text: "draft A", parts: [] }, 3)
+    let lifecycle!: LifecycleInput
+    let streamCalls = 0
+    const task = runInteractiveDeferredMode(
+      {
+        host: host(),
+        sdk,
+        directory: "/tmp",
+        target: async () => ({
+          sessionID: "ses_a",
+          sessionTitle: "A",
+          location: { directory: "/tmp", project: { id: "proj_1", directory: "/tmp", canonical: "/tmp" } },
+          agent: "build",
+          model: undefined,
+          variant: undefined,
+          resume: false,
+        }),
+        agent: "build",
+        model: undefined,
+        variant: undefined,
+        files: [],
+      },
+      {
+        createRuntimeLifecycle: async (input) => {
+          lifecycle = input
+          return {
+            footer: ui.api,
+            onResize: () => () => {},
+            refreshTheme: () => {},
+            setTitle: () => {},
+            resetForReplay: () => Promise.resolve(),
+            close: () => Promise.resolve(),
+          }
+        },
+        streamTransport: Promise.resolve({
+          createSessionTransport: async () => {
+            streamCalls += 1
+            if (streamCalls === 2) throw new Error("hydrate failed")
+            return {
+              runPromptTurn: async () => {},
+              admitPromptTurn: async () => {},
+              waitForIdle: async () => {},
+              interruptActiveTurn: async () => {},
+              selectSubagent: () => {},
+              replayOnResize: async () => false,
+              close: async () => {},
+            }
+          },
+          formatUnknownError: (error: unknown) => String(error),
+        }),
+      },
+    )
+
+    while (streamCalls === 0) await Bun.sleep(0)
+    const accepted = await lifecycle.onInlineNavigate?.({ type: "session", sessionID: "ses_b" })
+    expect(accepted).toBe(false)
+    expect(streamCalls).toBe(3)
+    expect(ui.prompt()).toEqual({ text: "draft A", parts: [] })
+    expect(ui.promptCursor()).toBe(3)
+    expect(ui.replaced.at(-1)).toEqual({ prompt: { text: "draft A", parts: [] }, cursor: 3 })
+    ui.api.close()
+    await task
+  })
 })

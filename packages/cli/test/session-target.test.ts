@@ -207,7 +207,7 @@ describe("session target resolver", () => {
 
   test("retains the reserved Mini session ID across failed creation attempts", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
-    spyOn(client.session, "get").mockRejectedValue({ _tag: "SessionNotFoundError" })
+    const get = spyOn(client.session, "get")
     spyOn(client.location, "get").mockResolvedValue(location("/project"))
     const create = spyOn(client.session, "create")
       .mockRejectedValueOnce(new Error("startup failed"))
@@ -234,6 +234,7 @@ describe("session target resolver", () => {
     expect(reservedID).toBeUndefined()
     expect(target).toMatchObject({ sessionID: "ses_chosen", resume: false, model: next.model })
     expect(create).toHaveBeenCalledTimes(2)
+    expect(get).not.toHaveBeenCalled()
     expect(create.mock.calls[0]?.[0]).toMatchObject({ id: "ses_chosen" })
     expect(create.mock.calls[1]?.[0]).toMatchObject({ id: "ses_chosen" })
   })
@@ -241,8 +242,6 @@ describe("session target resolver", () => {
   test("retains the reserved Mini session ID when environment attachment fails after creation", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     const get = spyOn(client.session, "get")
-      .mockRejectedValueOnce({ _tag: "SessionNotFoundError" })
-      .mockResolvedValueOnce(session("ses_chosen", "/project"))
     spyOn(client.location, "get").mockResolvedValue(location("/project"))
     const create = spyOn(client.session, "create").mockResolvedValue(session("ses_chosen", "/project"))
     const environment = spyOn(client.session, "environment")
@@ -270,7 +269,7 @@ describe("session target resolver", () => {
     const target = await creator(client, next)
     expect(reservedID).toBeUndefined()
     expect(target).toMatchObject({ sessionID: "ses_chosen", resume: false })
-    expect(get).toHaveBeenCalledTimes(2)
+    expect(get).not.toHaveBeenCalled()
     expect(create).toHaveBeenCalledTimes(1)
     expect(create.mock.calls[0]?.[0]).toMatchObject({ id: "ses_chosen" })
     expect(environment).toHaveBeenCalledTimes(2)

@@ -191,6 +191,35 @@ test("plugins surface lists built-ins and marks external TUI plugins fullscreen-
   }
 })
 
+test("plugins surface keeps built-ins visible when the server plugin list fails", async () => {
+  let calls = 0
+  const fixture = await setup({
+    prepare: (sdk) => {
+      sdk.plugin.list = (async () => {
+        calls += 1
+        throw new Error("server unavailable")
+      }) as never
+    },
+  })
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    expect(footer.inline!.open("plugins")).toBe(true)
+    await app.flush()
+    for (let i = 0; i < 3; i++) await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Diff viewer (/diff)")
+    expect(frame).toContain("Server plugin list unavailable")
+    expect(frame).toContain("server unavailable")
+    expect(frame).toContain("retry server plugin list")
+    expect(calls).toBe(1)
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
 test("stats surface renders usage statistics in an inline overlay", async () => {
   const stats = {
     range: { from: new Date(new Date().getFullYear(), 0, 1).getTime(), to: Date.now() },
@@ -373,6 +402,42 @@ test("diff surface renders a full-height inline overlay with text metadata", asy
   }
 })
 
+
+test("inline diff marks image previews unavailable with counts and status labels", async () => {
+  const fixture = await setup({
+    prepare: (sdk) => {
+      ;(sdk.vcs as any).base = async () => ({ location: { directory: "test" }, data: null })
+      ;(sdk.vcs as any).diff = async () => ({
+        location: { directory: "test" },
+        data: [
+          {
+            file: "assets/preview.png",
+            patch: "",
+            additions: 2,
+            deletions: 1,
+            status: "deleted",
+          },
+        ],
+      })
+    },
+  })
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    expect(footer.inline!.open("diff")).toBe(true)
+    await app.flush()
+    for (let i = 0; i < 6; i++) await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("assets/preview.png")
+    expect(frame).toContain("Image preview unavailable inline")
+    expect(frame).toContain("+2 -1")
+    expect(frame).toContain("deleted image")
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
 
 test("stash saves and restores the prompt through inline commands", async () => {
   const fixture = await setup()

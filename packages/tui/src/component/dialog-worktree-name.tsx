@@ -14,7 +14,7 @@ const SLUG_NOUNS = [
   "panda", "pixel", "planet", "river", "rocket", "sailor", "squid", "star", "tiger", "wizard", "wolf",
 ] as const
 
-function randomSlug() {
+export function randomSlug() {
   return `${SLUG_ADJECTIVES[Math.floor(Math.random() * SLUG_ADJECTIVES.length)]}-${SLUG_NOUNS[Math.floor(Math.random() * SLUG_NOUNS.length)]}`
 }
 
@@ -45,7 +45,7 @@ DialogWorktreeName.show = (dialog: DialogContext) =>
     )
   })
 
-function slugify(input: string) {
+export function slugify(input: string) {
   return input
     .trim()
     .toLowerCase()

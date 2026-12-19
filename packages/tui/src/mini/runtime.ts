@@ -14,6 +14,7 @@ import type { Config } from "../config"
 import { newSessionLocation } from "../config/new-session-location"
 import { errorMessage } from "../util/error"
 import { loadRunAgents, loadRunCommands, loadRunReferences, loadRunSkills } from "./catalog.shared"
+import { promptCopy } from "./prompt.shared"
 import {
   resolveMiniSettings,
   resolveModelInfo,
@@ -952,7 +953,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     streamTask = import("./stream-v2.transport")
     return streamTask
   }
-  const ensureStream = () => {
+  const ensureStream = (options?: { failInitialHydration?: boolean }) => {
     if (state.stream) {
       return state.stream
     }
@@ -987,6 +988,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         toolsCollapsed: () => configState.current.tools === "collapsed",
         replay: replayEnabled(),
         replayLimit: replayLimit(),
+        failInitialHydration: options?.failInitialHydration === true,
         footer,
         onCommit: rememberLocal,
         onSessionTitle: (title) => {
@@ -1252,6 +1254,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     }
     let streamClosed = false
     let outcome = true
+    let previousDraft: RunPrompt | undefined
+    let previousCursor: number | undefined
     const switching = (async () => {
       // Keep the previous draft only after the target session resolves, so a failed switch keeps the prompt intact.
       const info = await state.sdk.session
@@ -1268,6 +1272,8 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         return
       }
       saveCurrentDraft()
+      previousDraft = footer.getPrompt?.()
+      previousCursor = footer.getPromptCursor?.()
       await footer.idle().catch(() => {})
       await state.stream?.then((item) => item.handle.close()).catch(() => {})
       streamClosed = true
@@ -1319,7 +1325,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       const restoredDraft = prompt ? { prompt } : sessionDrafts.get(state.sessionID)
       footer.replacePrompt?.(restoredDraft?.prompt ?? { text: "", parts: [] }, restoredDraft?.cursor)
       await shell.resetForReplay()
-      await ensureStream()
+      await ensureStream({ failInitialHydration: true })
       void requestCatalogRefresh()
       log?.write("session.switch", { sessionID: state.sessionID })
     })()
@@ -1360,6 +1366,10 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
             selection: state.model,
           })
         footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
+        footer.replacePrompt?.(
+          previousDraft ? promptCopy(previousDraft) : { text: "", parts: [] },
+          previousCursor,
+        )
         if (previous.sessionID && !footer.isClosed) {
           try {
             await shell.resetForReplay()

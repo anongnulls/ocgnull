@@ -16,6 +16,14 @@ import type { FormReply, MiniFormRequest } from "./types"
 
 export { formCustom, formLabel, formRows, formTextual, formValidateValue }
 
+function ownAnswer(answers: Record<string, FormValue | undefined>, key: string | undefined) {
+  return key !== undefined && Object.hasOwn(answers, key) ? answers[key] : undefined
+}
+
+function withAnswer(state: FormBodyState, key: string, value: FormValue | undefined) {
+  return Object.assign(Object.create(null), state.answers, { [key]: value }) as Record<string, FormValue | undefined>
+}
+
 export type FormBodyState = {
   formID: string
   field: number
@@ -36,7 +44,7 @@ export function createFormBodyState(form: FormInfo): FormBodyState {
     field: 0,
     answers: initial.answers,
     custom: initial.custom,
-    selected: formSelected(first, initial.answers[first?.key ?? ""]),
+    selected: formSelected(first, ownAnswer(initial.answers, first?.key)),
     editing: formTextual(first),
     externalReady: {},
     submitting: false,
@@ -88,7 +96,7 @@ export function formActiveFields(form: FormInfo, answers: Record<string, FormVal
     if (field.type === "external") return true
     const conditions = (field as FormField & { when?: readonly FormCondition[] }).when
     const active = formFieldActive(field, conditions, activeAnswers)
-    if (active) activeAnswers[field.key] = answers[field.key]
+    if (active) activeAnswers[field.key] = ownAnswer(answers, field.key)
     return active && !formFieldHidden(field)
   })
 }
@@ -100,7 +108,7 @@ function formAnswerFields(form: FormInfo, answers: Record<string, FormValue | un
     if (field.type === "external") return true
     const conditions = (field as FormField & { when?: readonly FormCondition[] }).when
     const active = formFieldActive(field, conditions, activeAnswers)
-    if (active) activeAnswers[field.key] = answers[field.key]
+    if (active) activeAnswers[field.key] = ownAnswer(answers, field.key)
     return active
   })
 }
@@ -161,7 +169,7 @@ export function formSetExternalReady(state: FormBodyState, key: string): FormBod
 export function formInput(state: FormBodyState, field: FormField | undefined) {
   if (!field || field.type === "external") return ""
   if (field.type === "multiselect") return state.custom[field.key] ?? ""
-  return state.custom[field.key] ?? formDisplay(field, state.answers[field.key])
+  return state.custom[field.key] ?? formDisplay(field, ownAnswer(state.answers, field.key))
 }
 
 export function formSetDraft(state: FormBodyState, field: FormField | undefined, value: string): FormBodyState {
@@ -175,10 +183,10 @@ export function formValidate(form: FormInfo, state: FormBodyState): string | und
   for (const field of formActiveFields(form, state.answers)) {
     if (formFieldHidden(field)) continue
     if (field.type === "external") {
-      if (state.answers[field.key] !== true) return `Acknowledge ${formLabel(field)}`
+      if (ownAnswer(state.answers, field.key) !== true) return `Acknowledge ${formLabel(field)}`
       continue
     }
-    const invalid = formValidateValue(field, state.answers[field.key])
+    const invalid = formValidateValue(field, ownAnswer(state.answers, field.key))
     if (invalid) return `${formLabel(field)}: ${invalid}`
   }
 }
@@ -187,7 +195,7 @@ export function formAnswer(form: FormInfo, state: FormBodyState): FormAnswer | u
   if (formValidate(form, state)) return
   return Object.fromEntries(
     formAnswerFields(form, state.answers).flatMap((field) => {
-      const value = state.answers[field.key]
+      const value = ownAnswer(state.answers, field.key)
       return value === undefined ? [] : [[field.key, value] as const]
     }),
   )
@@ -206,7 +214,7 @@ export function formSetField(state: FormBodyState, form: FormInfo, index: number
   return {
     ...state,
     field: bounded,
-    selected: formSelected(field, field ? state.answers[field.key] : undefined),
+    selected: formSelected(field, field ? ownAnswer(state.answers, field.key) : undefined),
     editing: formTextual(field),
     error: "",
   }
@@ -222,13 +230,13 @@ export function formPick(state: FormBodyState, form: FormInfo): FormBodyState {
   if (field.type === "multiselect") {
     return {
       ...state,
-      answers: { ...state.answers, [field.key]: formToggleMultiselect(state.answers[field.key], String(row.value)) },
+      answers: withAnswer(state, field.key, formToggleMultiselect(ownAnswer(state.answers, field.key), String(row.value))),
       error: "",
     }
   }
   const next = {
     ...state,
-    answers: { ...state.answers, [field.key]: row.value },
+    answers: withAnswer(state, field.key, row.value),
     error: "",
   }
   return formSetField(next, form, formSingle(form, next) ? state.field : state.field + 1)
@@ -240,12 +248,12 @@ export function formCommitInput(state: FormBodyState, form: FormInfo, text: stri
   const input = text.trim()
   const value = !input ? undefined : field.type === "number" || field.type === "integer" ? Number(input) : input
   if (field.type === "multiselect") {
-    const values = formSetMultiselectCustom(state.answers[field.key], state.custom[field.key], input)
+    const values = formSetMultiselectCustom(ownAnswer(state.answers, field.key), state.custom[field.key], input)
     const invalid = formValidateValue(field, values)
     if (invalid) return formSetError(state, invalid)
     return {
       ...state,
-      answers: { ...state.answers, [field.key]: values },
+      answers: withAnswer(state, field.key, values),
       custom: { ...state.custom, [field.key]: input },
       editing: false,
       error: "",
@@ -255,7 +263,7 @@ export function formCommitInput(state: FormBodyState, form: FormInfo, text: stri
   if (invalid) return formSetError(state, invalid)
   return {
     ...state,
-    answers: { ...state.answers, [field.key]: value },
+    answers: withAnswer(state, field.key, value),
     custom: { ...state.custom, [field.key]: typeof value === "string" ? value : input },
     editing: false,
     error: "",
@@ -267,7 +275,7 @@ export function formAcknowledge(state: FormBodyState, form: FormInfo): FormBodyS
   if (field?.type !== "external" || !state.externalReady[field.key]) return state
   const next = {
     ...state,
-    answers: { ...state.answers, [field.key]: true },
+    answers: withAnswer(state, field.key, true),
     error: "",
   }
   return formSetField(next, form, formSingle(form, next) ? state.field : state.field + 1)

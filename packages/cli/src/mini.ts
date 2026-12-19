@@ -5,7 +5,14 @@ import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { setTimeout } from "node:timers/promises"
 import { readStdin } from "./util/io"
 import { createMiniHost, INTERACTIVE_INPUT_ERROR, usingInteractiveStdin } from "./mini-host"
-import { parseSessionTargetModel, resolveMiniSessionTarget, resolveSessionTarget, type SessionTargetPreparation } from "./session-target"
+import {
+  createSessionTarget,
+  parseSessionTargetModel,
+  resolveMiniSessionTarget,
+  SessionTargetMutationError,
+  type SessionTarget,
+  type SessionTargetPreparation,
+} from "./session-target"
 import { Env } from "./env"
 
 export type MiniCommandInput = {
@@ -179,9 +186,34 @@ export function createReservedSessionTarget(input: {
   environment?: Readonly<Record<string, string>>
   prepare: SessionTargetPreparation
 }) {
-  return (client: OpenCodeClient, next: CreateSessionInput, signal?: AbortSignal) => {
+  let cached: SessionTarget | undefined
+  const output = (target: SessionTarget) => ({
+    sessionID: target.session.id,
+    sessionTitle: target.session.title,
+    location: target.location,
+    model: target.model ? { providerID: target.model.providerID, modelID: target.model.id } : undefined,
+    variant: target.model?.variant,
+    agent: target.agent,
+    resume: false,
+  })
+  return async (client: OpenCodeClient, next: CreateSessionInput, signal?: AbortSignal) => {
+    if (cached) {
+      try {
+        if (input.environment !== undefined)
+          await client.session.environment(
+            { sessionID: cached.session.id, variables: input.environment },
+            ...(signal ? [{ signal }] : []),
+          )
+      } catch (error) {
+        throw new SessionTargetMutationError(error)
+      }
+      const target = cached
+      cached = undefined
+      input.clearReservedID()
+      return output(target)
+    }
     const id = input.getReservedID()
-    return resolveSessionTarget({
+    const target = await createSessionTarget({
       client,
       location: { directory: next.location.directory },
       agent: next.agent,
@@ -192,18 +224,13 @@ export function createReservedSessionTarget(input: {
         : undefined,
       prepare: input.prepare,
       signal,
-    }).then((target) => {
-      input.clearReservedID()
-      return {
-        sessionID: target.session.id,
-        sessionTitle: target.session.title,
-        location: target.location,
-        model: target.model ? { providerID: target.model.providerID, modelID: target.model.id } : undefined,
-        variant: target.model?.variant,
-        agent: target.agent,
-        resume: false,
-      }
+      onCreated: (created) => {
+        cached = created
+      },
     })
+    cached = undefined
+    input.clearReservedID()
+    return output(target)
   }
 }
 

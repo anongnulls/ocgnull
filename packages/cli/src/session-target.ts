@@ -89,6 +89,57 @@ export async function resolveSessionTarget(input: {
   }
 }
 
+/** Creates a Session without resolving an existing record under the requested ID first. */
+export async function createSessionTarget(input: {
+  client: OpenCodeClient
+  location?: { directory?: string; workspace?: string }
+  session?: string
+  model?: ModelRef
+  agent?: string
+  environment?: Readonly<Record<string, string>>
+  prepare: SessionTargetPreparation
+  signal?: AbortSignal
+  onCreated?: (target: SessionTarget) => void
+}): Promise<SessionTarget> {
+  const location = await resolveLocation(input.client, input.location, input.signal)
+  const prepared = await input.prepare({
+    client: input.client,
+    location,
+    session: undefined,
+    model: input.model,
+    agent: input.agent,
+    signal: input.signal,
+  })
+  const session = await input.client.session
+    .create(
+      {
+        id: input.session,
+        agent: prepared.agent,
+        model: prepared.model,
+        location: { directory: location.directory },
+      },
+      ...requestOptions(input.signal),
+    )
+    .catch((error) => {
+      throw new SessionTargetMutationError(error)
+    })
+  const target: SessionTarget = {
+    session,
+    location,
+    model: prepared.model,
+    agent: prepared.agent ?? session.agent,
+    resume: false,
+  }
+  input.onCreated?.(target)
+  if (input.environment !== undefined)
+    await input.client.session
+      .environment({ sessionID: session.id, variables: input.environment }, ...requestOptions(input.signal))
+      .catch((error) => {
+        throw new SessionTargetMutationError(error)
+      })
+  return target
+}
+
 export type MiniSessionTarget = {
   session?: SessionInfo
   reservedID?: string

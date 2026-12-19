@@ -11,6 +11,7 @@ import type { Config } from "../../../src/config"
 import type { TuiKeybind } from "../../../src/config/keybind"
 import { TestTuiContexts } from "../../fixture/tui-environment"
 import { until } from "../../fixture/turn"
+import { DialogWorktreeName, randomSlug, slugify } from "../../../src/component/dialog-worktree-name"
 
 const wait = until
 
@@ -21,6 +22,7 @@ async function mountPrompt(input: {
   service?: Config.Interface
   value?: string
   mask?: boolean
+  worktreeName?: boolean
   actions?: Array<{
     title: string
     command: string
@@ -56,6 +58,7 @@ async function mountPrompt(input: {
       const keymap = Keymap.use()
       dispatch = keymap.dispatch
       onCleanup(keymap.mode.push("modal"))
+      if (input.worktreeName) return <DialogWorktreeName onConfirm={input.onConfirm} />
       return (
         <DialogPrompt
           title="Rename Session"
@@ -395,6 +398,55 @@ test("dialog prompt setValue updates masked display and keeps the raw value", as
 
     prompt.app.mockInput.pressEnter()
     expect(confirmed).toEqual(["replaced"])
+  } finally {
+    await prompt.cleanup()
+  }
+})
+test("worktree name falls back to a random slug for empty or non-slugifiable names", async () => {
+  expect(slugify("Hello, World!")).toBe("hello-world")
+  expect(slugify("!!!")).toBe("")
+  expect(randomSlug()).toMatch(/^[a-z]+-[a-z]+$/)
+
+  for (const value of ["", "   ", "!!!"]) {
+    await using tmp = await tmpdir()
+    const confirmed: string[] = []
+    const prompt = await mountPrompt({
+      root: tmp.path,
+      keybinds: {},
+      value,
+      worktreeName: true,
+      onConfirm: (next) => confirmed.push(next),
+    })
+    try {
+      await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+      prompt.app.mockInput.pressEnter()
+      expect(confirmed).toHaveLength(1)
+      expect(confirmed[0]).toMatch(/^[a-z]+-[a-z]+$/)
+    } finally {
+      await prompt.cleanup()
+    }
+  }
+})
+
+test("generate action fills the worktree prompt with a random slug", async () => {
+  await using tmp = await tmpdir()
+  const confirmed: string[] = []
+  const prompt = await mountPrompt({
+    root: tmp.path,
+    keybinds: {},
+    value: "",
+    worktreeName: true,
+    onConfirm: (next) => confirmed.push(next),
+  })
+  try {
+    await wait(() => prompt.app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    const textarea = prompt.app.renderer.currentFocusedEditor
+    if (!(textarea instanceof TextareaRenderable)) throw new Error("expected focused dialog textarea")
+    prompt.dispatch("dialog.worktree.generate")
+    await prompt.app.renderOnce()
+    expect(textarea.plainText).toMatch(/^[a-z]+-[a-z]+$/)
+    prompt.app.mockInput.pressEnter()
+    expect(confirmed).toEqual([textarea.plainText.trim()])
   } finally {
     await prompt.cleanup()
   }

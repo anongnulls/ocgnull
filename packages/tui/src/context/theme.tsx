@@ -158,12 +158,14 @@ const themeContext = createSimpleContext({
         draft.ready = false
       }),
     )
+    let committedTheme = store.active
 
     createEffect(
       on(
         () => config.theme?.name,
         (name) => {
           const theme = name || "ocgnull"
+          committedTheme = theme
           if (store.active === theme) return
           setStore("active", theme)
           if (theme === "system") refreshPalette()
@@ -264,12 +266,15 @@ const themeContext = createSimpleContext({
 
     const committed = { lock: store.lock as "dark" | "light" | undefined, mode: store.mode as "dark" | "light" }
     let modeRequest = 0
-    let committedTheme = store.active
     let themeRequest = 0
     function pin(mode: "dark" | "light" = store.mode, persist = true) {
       setStore("lock", mode)
       apply(mode)
-      if (!persist || !configState.canUpdate) return
+      if (!persist || !configState.canUpdate) {
+        committed.lock = mode
+        committed.mode = mode
+        return
+      }
       const request = ++modeRequest
       void configState
         .update((draft) => {
@@ -289,7 +294,11 @@ const themeContext = createSimpleContext({
     function free(persist = true) {
       setStore("lock", undefined)
       apply(appearance.current() ?? renderer.themeMode ?? props.mode)
-      if (!persist || !configState.canUpdate) return
+      if (!persist || !configState.canUpdate) {
+        committed.lock = undefined
+        committed.mode = store.mode
+        return
+      }
       const request = ++modeRequest
       void configState
         .update((draft) => {

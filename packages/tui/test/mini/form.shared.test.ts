@@ -139,4 +139,17 @@ describe("Mini form state", () => {
     expect(formAnswer(form, state)).toEqual({ ["__proto__"]: true, dependent: "yes" })
     expect(formValidate(form, state)).toBeUndefined()
   })
+
+  test("treats inherited names on plain answer objects as unanswered", () => {
+    const form = request([
+      { key: "constructor", type: "boolean", hidden: true },
+      { key: "dependent", type: "string", required: true, when: [{ key: "constructor", op: "neq", value: true }] },
+    ])
+    const state = createFormBodyState(form)
+    expect(formActiveFields(form, state.answers).map((field) => field.key)).toEqual([])
+    expect(formValidate(form, state)).toBeUndefined()
+    expect(formAnswer(form, state)).toEqual({})
+    expect(formActiveFields(form, {} as Record<string, never>).map((field) => field.key)).toEqual([])
+    expect(formAnswer(form, { ...state, answers: {} as Record<string, never> })).toEqual({})
+  })
 })

@@ -1240,10 +1240,11 @@ export class RunFooter implements FooterApi {
   private handlePalette = (): Promise<void> | undefined => {
     if (this.isGone || this.paletteRefreshRunning) return
     const mono = this.miniSettings().mono
+    const generation = this.configGeneration
     return resolveRunTheme(this.renderer, this.tuiConfig().theme, mono, this.options.appearance).then((theme) => {
       this.flushing = this.flushing
         .then(() => {
-          if (this.isGone || mono !== this.miniSettings().mono) {
+          if (this.isGone || mono !== this.miniSettings().mono || generation !== this.configGeneration) {
             theme.block.syntax?.destroy()
             return
           }
