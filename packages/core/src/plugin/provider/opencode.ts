@@ -99,19 +99,10 @@ type WorkspaceAuth = {
   readonly recoveredTokens?: readonly string[]
 }
 type ConsoleCacheResult =
-  | {
-      readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>
-      readonly auth: WorkspaceAuth | undefined
-      readonly recoveredSignout?: boolean
-      readonly recoveredToken?: string
-    }
-  | {
-      readonly failed: unknown
-      readonly auth: WorkspaceAuth | undefined
-      readonly recoveredSignout?: boolean
-      readonly recoveredToken?: string
-    }
+  | { readonly remote: Effect.Success<ReturnType<typeof fetchConfig>>; readonly auth: WorkspaceAuth | undefined }
+  | { readonly failed: unknown; readonly auth: WorkspaceAuth | undefined }
 const workspaceAuth = new WeakMap<SharedCache.Interface, Map<string, WorkspaceAuth>>()
+const pendingSignoutCleanup = new WeakSet<WorkspaceAuth>()
 const workspaceAuthTokens = new WeakMap<WorkspaceAuth, number>()
 let nextWorkspaceAuthToken = 0
 const workspaceAuthToken = (value: WorkspaceAuth | undefined) => {
@@ -322,19 +313,20 @@ export const OpencodePlugin = define<
     // Clear the stored revocation token only when it is still the exact revocation this loader observed.
     const clearStoredConsoleSignedOut = (workspace: string, connection: ActiveConnection, tokens: readonly string[]) =>
       Effect.gen(function* () {
-        if (!connection || connection.type !== "credential" || tokens.length === 0) return
+        if (!connection || connection.type !== "credential" || tokens.length === 0) return true
         const stored = yield* credentials.get(connection.id)
-        if (!stored || stored.value.type === "external") return
-        if (workspaceKey(connection, stored.value) !== workspace) return
+        if (!stored || stored.value.type === "external") return true
+        if (workspaceKey(connection, stored.value) !== workspace) return false
         const storedToken = stored.value.metadata?.consoleSignedOut
         const storedWorkspace = stored.value.metadata?.consoleSignedOutWorkspace
-        if (typeof storedToken !== "string" || !tokens.includes(storedToken)) return
-        if (storedWorkspace !== undefined && storedWorkspace !== workspace) return
+        if (typeof storedToken !== "string") return true
+        if (!tokens.includes(storedToken)) return false
+        if (storedWorkspace !== undefined && storedWorkspace !== workspace) return false
         const ifEquals =
           storedWorkspace === undefined
             ? { consoleSignedOut: storedToken }
             : { consoleSignedOut: storedToken, consoleSignedOutWorkspace: workspace }
-        yield* credentials
+        return yield* credentials
           .patchMetadata(stored.id, {
             remove: ["consoleSignedOut", "consoleSignedOutWorkspace"],
             ifEquals,
@@ -343,7 +335,7 @@ export const OpencodePlugin = define<
             Effect.catchCause(() =>
               Effect.logWarning("failed to clear durable OpenCode Console revocation", {
                 operation: "credential.patchMetadata",
-              }).pipe(Effect.asVoid),
+              }).pipe(Effect.as(false)),
             ),
           )
       })
@@ -393,7 +385,10 @@ export const OpencodePlugin = define<
           orgID: typeof orgID === "string" ? orgID : undefined,
         }
         if (generation !== undefined) ifEquals.consolePolicyStaleToken = generation
-        else ifEquals.consolePolicyStale = marker
+        else {
+          ifEquals.consolePolicyStale = marker
+          ifEquals.consolePolicyStaleToken = undefined
+        }
         yield* credentials
           .patchMetadata(observed.id, {
             remove: ["consolePolicyStale", "consolePolicyStaleToken"],
@@ -662,19 +657,16 @@ export const OpencodePlugin = define<
                           recoveredToken !== undefined && !priorRecovered.includes(recoveredToken)
                             ? [...priorRecovered, recoveredToken]
                             : priorRecovered
-                        auth.set(workspace, {
+                        const recoveredAuth: WorkspaceAuth = {
                           signedOut: false,
                           ...(recoveredTokens.length ? { recoveredTokens } : {}),
-                        })
-                        // Keep durable revocation markers until replacement persistence succeeds.
-                        return {
-                          remote,
-                          auth: auth.get(workspace),
-                          recoveredSignout: true,
-                          ...(recoveredToken === undefined ? {} : { recoveredToken }),
                         }
+                        auth.set(workspace, recoveredAuth)
+                        // Keep durable revocation markers until replacement persistence succeeds.
+                        pendingSignoutCleanup.add(recoveredAuth)
+                        return { remote, auth: recoveredAuth }
                       }
-                      return { remote, auth: auth.get(workspace), recoveredSignout: false, recoveredToken: undefined }
+                      return { remote, auth: auth.get(workspace) }
                     }),
                   ),
                   Effect.catch((cause): Effect.Effect<ConsoleCacheResult, unknown> => {
@@ -696,13 +688,9 @@ export const OpencodePlugin = define<
                 if ("failed" in result) return Effect.fail(result.failed)
                 if (result.auth?.signedOut) return Effect.fail(staleConsoleConfig)
                 configAuth = result.auth
-                return Effect.succeed({
-                  remote: result.remote,
-                  recoveredSignout: result.recoveredSignout === true,
-                  recoveredToken: result.recoveredToken,
-                })
+                return Effect.succeed(result.remote)
               }),
-              Effect.flatMap(({ remote, recoveredSignout, recoveredToken }) =>
+              Effect.flatMap((remote) =>
                 Effect.gen(function* () {
                   const observedPolicyState = yield* storedCredentialForWorkspace(workspace, connection)
                   // Re-check the authorization generation synchronously at the disk write itself so a sign-out
@@ -732,10 +720,17 @@ export const OpencodePlugin = define<
                     return remote
                   }
                   yield* clearStoredPolicyStale(observedPolicyState)
-                  if (recoveredSignout && auth.get(workspace) === configAuth) {
-                    clearPersistedSignedOut(workspace)
-                    if (recoveredToken !== undefined) {
-                      yield* clearStoredConsoleSignedOut(workspace, connection, [recoveredToken])
+                  if (
+                    configAuth?.signedOut === false &&
+                    auth.get(workspace) === configAuth &&
+                    pendingSignoutCleanup.has(configAuth)
+                  ) {
+                    const tokens = configAuth.recoveredTokens ?? []
+                    const cleared =
+                      tokens.length === 0 ? true : yield* clearStoredConsoleSignedOut(workspace, connection, tokens)
+                    if (cleared) {
+                      clearPersistedSignedOut(workspace)
+                      pendingSignoutCleanup.delete(configAuth)
                     }
                   }
                   return remote

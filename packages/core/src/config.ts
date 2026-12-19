@@ -629,7 +629,7 @@ export const layer = (options?: Options) =>
           integrations.delete(integrationID)
           nextResults.delete(integrationID)
           integrationResults = nextResults
-          return
+          return { _tag: "Cleared" as const }
         }
         const remaining = hasActive
           ? configs.filter(
@@ -659,6 +659,7 @@ export const layer = (options?: Options) =>
             Effect.logError("failed to publish retained integration update", { integrationID, cause }),
           ),
         )
+        return document ? nextResults.get(integrationID)! : ({ _tag: "Cleared" } as const)
       })
 
       return Service.of({
@@ -693,6 +694,7 @@ export const layer = (options?: Options) =>
               const previousManagedPolicyCount = managedPolicyCount
               integrations.delete(integrationID)
               if (document) integrations.set(integrationID, document)
+              let retainedResult: IntegrationResult | undefined
               const failed = yield* reloadUnlocked(verify).pipe(
                 Effect.provide(context),
                 Effect.as(false as const),
@@ -722,19 +724,22 @@ export const layer = (options?: Options) =>
                     managedLockdown = previousManagedLockdown
                     managedPolicyCount = previousManagedPolicyCount
                     if (verifyFailed) return
-                    yield* retainRequestedIntegration(integrationID, document).pipe(
+                    retainedResult = yield* retainRequestedIntegration(integrationID, document).pipe(
                       Effect.catchCause((cause) =>
                         Effect.logError("failed to retain integration change after config reload failure", {
                           integrationID,
                           cause,
-                        }),
+                        }).pipe(Effect.as(undefined)),
                       ),
                     )
                   })
                 }),
               )
-              if (failed) {
+              if (failed === "verify") {
                 return { _tag: "Failed" as const }
+              }
+              if (failed) {
+                return retainedResult ?? ({ _tag: "Failed" } as const)
               }
             }
             return integrationResults.get(integrationID) ?? { _tag: "Cleared" as const }
