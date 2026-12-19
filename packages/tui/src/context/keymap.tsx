@@ -235,7 +235,12 @@ function use(): Keymap {
       for (const binding of value.config.keybinds.get(id)) {
         const keys = typeof binding.key === "string" ? binding.key.split(",").map((key) => key.trim()) : [binding.key]
         for (const key of keys) {
-          if (key && value.keymap.createKeyMatcher(key)(event) === true) return true
+          if (!key) continue
+          try {
+            if (value.keymap.createKeyMatcher(key)(event) === true) return true
+          } catch {
+            // Multi-step or leader sequences are matched by the keymap itself, not a single-event probe.
+          }
         }
       }
       return false
