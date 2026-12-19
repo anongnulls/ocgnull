@@ -532,6 +532,9 @@ export function InlineTimelineSurface(props: {
 }) {
   const data = useData()
   const config = useConfig()
+  onMount(() => {
+    void data.session.message.loadMore(props.sessionID, { all: true }).catch(() => {})
+  })
   const settings = createMemo(() => resolveMiniSettings(config.data))
   const options = createMemo((): DialogSelectOption<string>[] => {
     return historyMessages(data, props.sessionID)
