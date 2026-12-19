@@ -52,26 +52,48 @@ export function formUnsupported(form: FormInfo): string | undefined {
   for (const field of form.fields as ReadonlyArray<FormField | Record<string, unknown>>) {
     if (!field || typeof field !== "object" || typeof field.type !== "string") return "This form uses an unknown field."
     if (!("key" in field) || typeof field.key !== "string") return "This form uses an invalid field."
-    if ("when" in field && Array.isArray(field.when) && field.when.length > 0)
-      return "Conditional forms are not supported in Mini yet."
-    if (field.type === "string" && "pattern" in field && field.pattern !== undefined)
-      return "Pattern-constrained forms are not supported in Mini yet."
     if (!["string", "number", "integer", "boolean", "multiselect", "external"].includes(field.type))
       return `Field type ${field.type} is not supported in Mini yet.`
   }
 }
 
+type FormCondition = { key: string; op: "eq" | "neq"; value: FormValue }
+
+/** Fields active for the current answers. Inactive conditional fields are neither shown nor submitted. */
+export function formActiveFields(form: FormInfo, answers: Record<string, FormValue | undefined>) {
+  const activeAnswers: Record<string, FormValue | undefined> = {}
+  return form.fields.filter((field) => {
+    if (field.type === "external") return true
+    const conditions = (field as FormField & { when?: readonly FormCondition[] }).when
+    if (!conditions || conditions.length === 0) {
+      activeAnswers[field.key] = answers[field.key]
+      return true
+    }
+    const active = conditions.every((condition) => {
+      const value = activeAnswers[condition.key] ?? answers[condition.key]
+      if (value === undefined) return false
+      const hit = Array.isArray(value)
+        ? value.some((item) => item === condition.value)
+        : value === condition.value
+      return condition.op === "eq" ? hit : !hit
+    })
+    if (active) activeAnswers[field.key] = answers[field.key]
+    return active
+  })
+}
+
 export function formCurrent(form: FormInfo, state: FormBodyState) {
-  return form.fields[state.field]
+  return formActiveFields(form, state.answers)[state.field]
 }
 
 export function formConfirm(form: FormInfo, state: FormBodyState) {
-  return state.field >= form.fields.length
+  return state.field >= formActiveFields(form, state.answers).length
 }
 
-export function formSingle(form: FormInfo) {
-  if (form.fields.length !== 1) return false
-  const field = form.fields[0]
+export function formSingle(form: FormInfo, state?: FormBodyState) {
+  const fields = state ? formActiveFields(form, state.answers) : form.fields
+  if (fields.length !== 1) return false
+  const field = fields[0]
   return (
     field?.type === "boolean" ||
     field?.type === "number" ||
@@ -126,7 +148,7 @@ export function formSetDraft(state: FormBodyState, field: FormField | undefined,
 export function formValidate(form: FormInfo, state: FormBodyState): string | undefined {
   const unsupported = formUnsupported(form)
   if (unsupported) return unsupported
-  for (const field of form.fields) {
+  for (const field of formActiveFields(form, state.answers)) {
     if (field.type === "external") {
       if (state.answers[field.key] !== true) return `Acknowledge ${formLabel(field)}`
       continue
@@ -139,7 +161,7 @@ export function formValidate(form: FormInfo, state: FormBodyState): string | und
 export function formAnswer(form: FormInfo, state: FormBodyState): FormAnswer | undefined {
   if (formValidate(form, state)) return
   return Object.fromEntries(
-    form.fields.flatMap((field) => {
+    formActiveFields(form, state.answers).flatMap((field) => {
       const value = state.answers[field.key]
       return value === undefined ? [] : [[field.key, value] as const]
     }),
@@ -153,8 +175,9 @@ export function formReply(form: MiniFormRequest, state: FormBodyState): FormRepl
 }
 
 export function formSetField(state: FormBodyState, form: FormInfo, index: number): FormBodyState {
-  const bounded = Math.max(0, Math.min(form.fields.length, index))
-  const field = form.fields[bounded]
+  const fields = formActiveFields(form, state.answers)
+  const bounded = Math.max(0, Math.min(fields.length, index))
+  const field = fields[bounded]
   return {
     ...state,
     field: bounded,
@@ -183,7 +206,7 @@ export function formPick(state: FormBodyState, form: FormInfo): FormBodyState {
     answers: { ...state.answers, [field.key]: row.value },
     error: "",
   }
-  return formSetField(next, form, formSingle(form) ? state.field : state.field + 1)
+  return formSetField(next, form, formSingle(form, next) ? state.field : state.field + 1)
 }
 
 export function formCommitInput(state: FormBodyState, form: FormInfo, text: string): FormBodyState {
@@ -222,7 +245,7 @@ export function formAcknowledge(state: FormBodyState, form: FormInfo): FormBodyS
     answers: { ...state.answers, [field.key]: true },
     error: "",
   }
-  return formSetField(next, form, formSingle(form) ? state.field : state.field + 1)
+  return formSetField(next, form, formSingle(form, next) ? state.field : state.field + 1)
 }
 
 export function formDisplay(field: FormAnswerField, value: FormValue | undefined) {

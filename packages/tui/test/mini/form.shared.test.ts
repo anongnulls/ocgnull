@@ -53,7 +53,7 @@ describe("Mini form state", () => {
       { key: "external", type: "external", url: "https://example.com" },
     ])
     expect(formValidate(invalid, createFormBodyState(invalid))).toContain("Answer required")
-    expect(formUnsupported(request([{ key: "value", type: "string", pattern: "^a" }]))).toContain("Pattern")
+    expect(formUnsupported(request([{ key: "value", type: "string", pattern: "^a" }]))).toBeUndefined()
     expect(
       formUnsupported(
         request([
@@ -61,6 +61,26 @@ describe("Mini form state", () => {
           { key: "value", type: "string", when: [{ key: "toggle", op: "eq", value: true }] },
         ]),
       ),
-    ).toContain("Conditional")
+    ).toBeUndefined()
+  })
+
+  test("evaluates conditional fields and pattern constraints in the shared validator", () => {
+    const form = request([
+      { key: "toggle", type: "boolean", default: false },
+      { key: "value", type: "string", pattern: "^a$", required: true, when: [{ key: "toggle", op: "eq", value: true }] },
+      { key: "fallback", type: "string", default: "ok", required: true, when: [{ key: "toggle", op: "neq", value: true }] },
+    ])
+    let state = createFormBodyState(form)
+    expect(formValidate(form, state)).toBeUndefined()
+    expect(formAnswer(form, state)).toEqual({ toggle: false, fallback: "ok" })
+    state = { ...state, answers: { ...state.answers, toggle: true } }
+    state = formSetField(state, form, 1)
+    state = formSetSelected(state, 0)
+    state = formPick(state, form)
+    state = formCommitInput(state, form, "abc")
+    expect(state.error).toContain("pattern")
+    state = { ...state, answers: { ...state.answers, value: "a" } }
+    expect(formValidate(form, state)).toBeUndefined()
+    expect(formAnswer(form, state)).toEqual({ toggle: true, value: "a" })
   })
 })
