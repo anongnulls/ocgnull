@@ -60,11 +60,11 @@ export function expandPromptPaste(prompt: RunPrompt, widthMethod: WidthMethod): 
     }
     return part
   })
+  const { pasted: _, ...rest } = prompt
   return {
-    ...prompt,
+    ...rest,
     text: expandTrackedPastedText(prompt.text, ranges, widthMethod),
     parts,
-    pasted: undefined,
   }
 }
 
