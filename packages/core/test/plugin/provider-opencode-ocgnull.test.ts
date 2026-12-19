@@ -2057,6 +2057,83 @@ describe("OpencodePlugin (ocgnull invariants)", () => {
     }),
   )
 
+  it.effect("does not follow a symlinked signed-out marker when recording a sign-out", () =>
+    Effect.gen(function* () {
+      let mode: "active" | "signed-out" = "active"
+      const bus = yield* Bus.Service
+      const credentials = yield* Credential.Service
+      const database = yield* Database.Service
+      const cache = yield* SharedCache.Service
+      const server = "http://127.0.0.1:19988"
+      const orgID = "wrk_symlink_marker"
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "sk_symlink_marker",
+          metadata: { server, orgID, orgName: "Symlink Marker" },
+        }),
+      })
+      const workspace = JSON.stringify([
+        server,
+        `credential:${created.id}`,
+        orgID,
+        Hash.sha256("sk_symlink_marker").slice(0, 16),
+      ])
+      const cacheDir = path.join(Global.Path.cache, "opencode-console")
+      const markerFile = path.join(cacheDir, `${Hash.sha256(workspace)}.signed-out`)
+      const victimFile = path.join(Global.Path.cache, "symlink-marker-victim.txt")
+      fs.mkdirSync(cacheDir, { recursive: true })
+      fs.rmSync(markerFile, { force: true })
+      fs.writeFileSync(victimFile, "do-not-overwrite", { encoding: "utf8" })
+      const handler = (req: Request) => {
+        if (new URL(req.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+        if (mode === "signed-out") {
+          if (!fs.existsSync(markerFile)) fs.symlinkSync(victimFile, markerFile)
+          return Response.json({ _tag: "Unauthorized" }, { status: 401 })
+        }
+        return Response.json({
+          providers: {
+            "opencode-go": {
+              name: "OpenCode Go",
+              package: "@opencode/ai/providers/openai-compatible",
+              settings: { baseURL: "https://opencode.ai/inference/go/openai/v1" },
+              models: { "symlink-model": { name: "Symlink Model" } },
+            },
+          },
+        })
+      }
+      const graphLayer = () =>
+        makePluginTestLayer(undefined, undefined, [
+          Bus.node.replace(Layer.succeed(Bus.Service, bus)),
+          Credential.node.replace(Layer.succeed(Credential.Service, credentials)),
+          Database.node.replace(Layer.succeed(Database.Service, database)),
+          SharedCache.node.replace(Layer.succeed(SharedCache.Service, cache)),
+        ])
+      try {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+          }).pipe(Effect.provide(graphLayer())),
+        )
+        mode = "signed-out"
+        yield* cache.expire
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* addPlugin().pipe(inProcess(handler))
+          }).pipe(Effect.provide(graphLayer())),
+        )
+        const stored = yield* credentials.get(created.id)
+        expect(fs.lstatSync(markerFile).isSymbolicLink()).toBe(true)
+        expect(fs.readFileSync(victimFile, "utf8")).toBe("do-not-overwrite")
+        expect(typeof stored?.value.metadata?.consoleSignedOut).toBe("string")
+      } finally {
+        fs.rmSync(markerFile, { force: true })
+        fs.rmSync(victimFile, { force: true })
+      }
+    }),
+  )
+
   it.effect("direct 401 SignedOutError clears cached Console config and Config.integration Failed does not advance snapshot", () =>
     Effect.gen(function* () {
       let configMode: "ok" | "401" = "ok"

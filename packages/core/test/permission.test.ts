@@ -1230,6 +1230,46 @@ describe("Permission", () => {
     }),
   )
 
+  itSaved.effect("rejectSession rejects unclaimed prompts and leaves a claimed prompt to its reply", () =>
+    Effect.gen(function* () {
+      savedHold.added = 0
+      savedHold.grants = []
+      savedHold.started = yield* Deferred.make<void>()
+      savedHold.gate = yield* Deferred.make<void>()
+      const started = savedHold.started
+      const gate = savedHold.gate
+      try {
+        yield* setup()
+        const service = yield* Permission.Service
+        const sibling = yield* waitForRequest({
+          id: Permission.ID.create("per_sibling"),
+          resources: ["src/other.ts"],
+          save: ["src/*"],
+        })
+        const main = yield* waitForRequest({
+          id: Permission.ID.create("per_test"),
+          resources: ["src/index.ts"],
+          save: ["src/*"],
+        })
+        const approval = yield* Effect.forkScoped(service.reply({ requestID: sibling.request.id, reply: "always" }))
+        yield* Deferred.await(started)
+        yield* service.rejectSession(Session.ID.make("ses_test"))
+        expect((yield* Fiber.await(main.fiber))._tag).toBe("Failure")
+        expect((yield* service.list()).map((request) => request.id)).toEqual([sibling.request.id])
+        yield* Deferred.succeed(gate, undefined)
+        expect((yield* Fiber.await(approval))._tag).toBe("Success")
+        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Success")
+        expect(savedHold.grants).toEqual([
+          { projectID: Project.ID.global, action: "read", resources: ["src/*"] },
+        ])
+        expect(yield* service.list()).toEqual([])
+      } finally {
+        savedHold.started = undefined
+        savedHold.gate = undefined
+      }
+    }),
+  )
+
   it.effect("rechecks save policy before recording an Always approval", () =>
     Effect.gen(function* () {
       yield* setup()
