@@ -237,6 +237,7 @@ test("session-scoped surfaces report missing sessions from home", async () => {
     sidebar: "Session sidebar",
     terminal: "Terminals",
     "terminal.list": "Terminals",
+    btw: "/btw",
   }
   try {
     await app.renderOnce()

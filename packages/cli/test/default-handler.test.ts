@@ -2,7 +2,7 @@ import { NodeFileSystem } from "@effect/platform-node"
 import { Npm } from "@opencode/util/npm"
 import { Global } from "@opencode/util/global"
 import { Effect, Option } from "effect"
-import { expect, mock, test } from "bun:test"
+import { afterAll, expect, mock, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { Config } from "../src/config"
@@ -65,6 +65,8 @@ mock.module("../src/services/server-connection", () => ({
       }),
   },
 }))
+
+afterAll(() => mock.restore())
 
 function input(fullscreen: boolean) {
   return {

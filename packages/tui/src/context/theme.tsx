@@ -269,7 +269,7 @@ const themeContext = createSimpleContext({
     function pin(mode: "dark" | "light" = store.mode, persist = true) {
       setStore("lock", mode)
       apply(mode)
-      if (!persist) return
+      if (!persist || !configState.canUpdate) return
       const request = ++modeRequest
       void configState
         .update((draft) => {
@@ -289,7 +289,7 @@ const themeContext = createSimpleContext({
     function free(persist = true) {
       setStore("lock", undefined)
       apply(appearance.current() ?? renderer.themeMode ?? props.mode)
-      if (!persist) return
+      if (!persist || !configState.canUpdate) return
       const request = ++modeRequest
       void configState
         .update((draft) => {
@@ -418,9 +418,13 @@ const themeContext = createSimpleContext({
       set(requested: string) {
         if (!has(requested)) return false
         const theme = alias(requested)
-        const request = ++themeRequest
         setStore("active", theme)
         if (theme === "system") refreshPalette()
+        if (!configState.canUpdate) {
+          committedTheme = theme
+          return true
+        }
+        const request = ++themeRequest
         void configState
           .update((draft) => {
             draft.theme = { ...draft.theme, name: theme }

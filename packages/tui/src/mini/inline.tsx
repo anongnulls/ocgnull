@@ -1143,6 +1143,10 @@ function InlineBridge(props: {
         dialog.replace(() => <InlineWorkspaceMove sessionID={targetSession} />, undefined, { size: "large" })
         return true
       case "btw": {
+        if (!targetSession || targetSession === "dummy") {
+          toast.show({ message: "Open a session first", variant: "warning" })
+          return true
+        }
         const question = typeof surfaceProps?.question === "string" ? surfaceProps.question.trim() : ""
         if (question) {
           dialog.replace(() => <InlineBtwAnswer question={question} />, undefined, { size: "large" })
