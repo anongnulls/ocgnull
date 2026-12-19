@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
-import type { PromptAttachment } from "@opencode/client/promise"
+import { isConflictError, type PromptAttachment } from "@opencode/client/promise"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { ComposerDelivery, ComposerSession } from "@/composer/adapter"
 import type { ComposerStateTarget } from "@/composer/submission-state"
@@ -412,10 +412,24 @@ export function createSessionQueue(input: {
     // show out of order.
     const replaced = current.slice(changed)
 
+    let cancelFailure: unknown
+
     for (const item of replace ? replaced.reverse() : replaced) {
-      await server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: item.id })
-      progress.hidden.push(item.id)
+      try {
+        await server.api.session.inbox.cancel({ sessionID: input.sessionID, inboxID: item.id })
+        progress.hidden.push(item.id)
+      } catch (error) {
+        if (isConflictError(error)) {
+          // Another client already cancelled this original; keep cancelling the remaining originals.
+          progress.hidden.push(item.id)
+          continue
+        }
+
+        cancelFailure ??= error
+      }
     }
+
+    if (cancelFailure !== undefined) throw cancelFailure
   }
 
   createEffect(() => {

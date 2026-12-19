@@ -5,6 +5,7 @@ import errno
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -70,7 +71,19 @@ def run_fixture(command, env, cwd, mock_pid, timeout=30):
             return {"rc": 124, "stdout": "", "stderr": f"fixture timed out after {timeout}s{detail}"}
 
 
-def check_terminal(command, startup=10, hold=5):
+ANSI_RE = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def strip_ansi(data):
+    return ANSI_RE.sub(b"", data)
+
+
+# Markers rendered by the split-footer composer: the normal/mono placeholder and the
+# statusline command hint shown once the placeholder is suppressed on resumed sessions.
+COMPOSER_MARKERS = (b"Ask anything, / for commands", b"ctrl+p menu")
+
+
+def check_terminal(command, startup=10, hold=5, readiness="canvas"):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
@@ -85,6 +98,7 @@ def check_terminal(command, startup=10, hold=5):
         deadline = time.monotonic() + startup
         ready = False
         buf = b""
+        tail = b""
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"TUI exited prematurely with rc={proc.returncode}")
@@ -98,14 +112,26 @@ def check_terminal(command, startup=10, hold=5):
                 data = b""
             if not data:
                 raise RuntimeError("TUI closed its terminal prematurely")
+            if readiness == "inline":
+                detect = tail + data
+                if b"\x1b[?1049h" in detect or b"\x1b[?47h" in detect:
+                    raise RuntimeError("Inline TUI entered the alternate screen")
+                tail = detect[-16:]
             if not ready:
                 buf += data
-                if b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf:
+                if readiness == "inline":
+                    clean = strip_ansi(buf)
+                    ready_now = any(marker in clean for marker in COMPOSER_MARKERS)
+                else:
+                    ready_now = b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
+                if ready_now:
                     ready = True
                     deadline = time.monotonic() + hold
         if proc.poll() is not None:
             raise RuntimeError(f"TUI exited prematurely with rc={proc.returncode}")
         if not ready:
+            if readiness == "inline":
+                raise RuntimeError("Inline TUI did not render its prompt")
             raise RuntimeError("TUI did not emit OSC 11 canvas takeover and solid block cursor")
     finally:
         os.close(master)
@@ -121,4 +147,9 @@ def check_terminal(command, startup=10, hold=5):
 
 
 if __name__ == "__main__":
-    check_terminal(sys.argv[1:])
+    args = sys.argv[1:]
+    readiness = "canvas"
+    if args[:1] == ["--inline-ready"]:
+        readiness = "inline"
+        args = args[1:]
+    check_terminal(args, readiness=readiness)
