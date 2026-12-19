@@ -54,6 +54,7 @@ export function DialogPrompt(props: DialogPromptProps) {
 
   function maskChange(next: string) {
     if (!props.mask || !textarea || textarea.isDestroyed || masking) return
+    if (next === display) return
     const previous = display
     let prefix = 0
     while (prefix < previous.length && prefix < next.length && previous[prefix] === next[prefix]) prefix += 1
