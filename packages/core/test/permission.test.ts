@@ -58,7 +58,8 @@ const savedHold: {
   started?: Deferred.Deferred<void>
   gate?: Deferred.Deferred<void>
   added: number
-} = { added: 0 }
+  grants: Array<{ projectID: Project.ID; action: string; resources: readonly string[] }>
+} = { added: 0, grants: [] }
 const savedConfigTest = Config.testLayer()
 const itSaved = testEffect(
   Layer.merge(
@@ -80,13 +81,18 @@ const itSaved = testEffect(
             PermissionSaved.Service,
             PermissionSaved.Service.of({
               list: () => Effect.succeed([]),
-              add: () =>
+              add: (input) =>
                 Effect.gen(function* () {
                   savedHold.added += 1
                   if (savedHold.started && savedHold.gate) {
                     yield* Deferred.succeed(savedHold.started, undefined)
                     yield* Deferred.await(savedHold.gate)
                   }
+                  savedHold.grants.push({
+                    projectID: input.projectID,
+                    action: input.action,
+                    resources: input.resources,
+                  })
                 }),
               update: () => Effect.die("unused PermissionSaved.update"),
               remove: () => Effect.void,
@@ -1132,9 +1138,48 @@ describe("Permission", () => {
     }),
   )
 
-  itSaved.effect("batch rejection does not wait on a sibling approval save", () =>
+  it.effect("does not auto-approve a sibling when a save-deny arrives during the evaluate hook", () =>
+    Effect.gen(function* () {
+      yield* setup()
+      const service = yield* Permission.Service
+      const hooks = yield* PluginHooks.Service
+      const sibling = yield* waitForRequest({
+        id: Permission.ID.create("per_sibling"),
+        resources: ["src/other.ts"],
+        save: ["src/*"],
+      })
+      const main = yield* waitForRequest({
+        id: Permission.ID.create("per_test"),
+        resources: ["src/index.ts"],
+        save: ["src/*"],
+      })
+      const started = yield* Deferred.make<void>()
+      const gate = yield* Deferred.make<void>()
+      let blockSibling = false
+      yield* hooks.register("permission", "evaluate", (event) =>
+        blockSibling && event.resources.includes("src/other.ts")
+          ? Effect.gen(function* () {
+              blockSibling = false
+              yield* Deferred.succeed(started, undefined)
+              yield* Deferred.await(gate)
+            })
+          : Effect.void,
+      )
+      blockSibling = true
+      const approval = yield* Effect.forkScoped(service.reply({ requestID: main.request.id, reply: "always" }))
+      yield* Deferred.await(started)
+      yield* setPolicies({ action: "experimental.permission.save", resource: "read:*", effect: "deny" })
+      yield* Deferred.succeed(gate, undefined)
+      expect((yield* Fiber.await(approval))._tag).toBe("Success")
+      expect((yield* service.list()).map((request) => request.id)).toContain(sibling.request.id)
+      expect(sibling.fiber.pollUnsafe()).toBeUndefined()
+    }),
+  )
+
+  itSaved.effect("batch rejection coordinates a claimed sibling with its approval save", () =>
     Effect.gen(function* () {
       savedHold.added = 0
+      savedHold.grants = []
       savedHold.started = yield* Deferred.make<void>()
       savedHold.gate = yield* Deferred.make<void>()
       const started = savedHold.started
@@ -1142,6 +1187,16 @@ describe("Permission", () => {
       try {
         yield* setup()
         const service = yield* Permission.Service
+        const bus = yield* Bus.Service
+        const replied: Array<{ requestID: string; reply: string }> = []
+        const unsubscribe = yield* bus.listen((event) => {
+          if (event.type === Permission.Event.Replied.type) {
+            const data = event.data as { requestID: string; reply: string }
+            replied.push({ requestID: data.requestID, reply: data.reply })
+          }
+          return Effect.void
+        })
+        yield* Effect.addFinalizer(() => unsubscribe)
         const sibling = yield* waitForRequest({
           id: Permission.ID.create("per_sibling"),
           resources: ["src/other.ts"],
@@ -1156,12 +1211,18 @@ describe("Permission", () => {
         yield* Deferred.await(started)
         expect(savedHold.added).toBe(1)
         yield* service.reply({ requestID: main.request.id, reply: "reject" })
-        expect(yield* service.list()).toEqual([])
+        // The claimed sibling is not rejected while its Always save can still commit.
+        expect((yield* service.list()).map((request) => request.id)).toContain(sibling.request.id)
         yield* Deferred.succeed(gate, undefined)
-        const approvalExit = yield* Fiber.await(approval)
-        expect(approvalExit._tag).toBe("Failure")
-        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Failure")
+        expect((yield* Fiber.await(approval))._tag).toBe("Success")
+        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Success")
         expect((yield* Fiber.await(main.fiber))._tag).toBe("Failure")
+        expect(savedHold.grants).toEqual([
+          { projectID: Project.ID.global, action: "read", resources: ["src/*"] },
+        ])
+        expect(replied.some((event) => event.requestID === sibling.request.id && event.reply === "reject")).toBe(false)
+        expect(replied.some((event) => event.requestID === sibling.request.id && event.reply === "always")).toBe(true)
+        expect(yield* service.list()).toEqual([])
       } finally {
         savedHold.started = undefined
         savedHold.gate = undefined

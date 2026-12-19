@@ -1695,13 +1695,13 @@ function isPersistedInvalidated(workspace: string): boolean {
   return pathState(persistedInvalidatedPath(workspace)) !== "absent"
 }
 
-function writeExclusiveMarker(marker: string): boolean {
+function writeExclusiveMarker(marker: string, content: string = PERSISTED_TOMBSTONE): boolean {
   fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 })
   try {
     // Create exclusively so an existing marker or a planted symlink is never followed or replaced.
     const fd = fs.openSync(marker, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600)
     try {
-      fs.writeFileSync(fd, PERSISTED_TOMBSTONE, { encoding: "utf8" })
+      fs.writeFileSync(fd, content, { encoding: "utf8" })
     } finally {
       fs.closeSync(fd)
     }
@@ -1799,9 +1799,7 @@ function persistedSignedOutPath(workspace: string): string {
 
 function persistSignedOut(workspace: string): void {
   try {
-    const file = persistedSignedOutPath(workspace)
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-    fs.writeFileSync(file, JSON.stringify({ signedOut: true }), { encoding: "utf8", mode: 0o600 })
+    writeExclusiveMarker(persistedSignedOutPath(workspace), JSON.stringify({ signedOut: true }))
   } catch {
     // Best-effort durable revocation; in-process generation checks still block stale writes.
   }

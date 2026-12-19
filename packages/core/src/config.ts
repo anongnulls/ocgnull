@@ -165,6 +165,7 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
+      let managedLockdown: ReturnType<typeof ManagedPolicy.statements> = []
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
@@ -405,6 +406,7 @@ export const layer = (options?: Options) =>
           Effect.map((entries) => entries.flat()),
         )
         const lockdown = ManagedPolicy.statements(managedPolicies)
+        managedLockdown = lockdown
         const integrated = yield* Effect.forEach(integrations.values(), (document) =>
           supplies(lockdown, document.integrationID, document.connection).pipe(
             Effect.map((allowed) => ConfigIntegration.result(document, allowed)),
@@ -594,6 +596,32 @@ export const layer = (options?: Options) =>
         (effect) => updateLock.withPermit(effect),
       )
 
+      const retainRequestedIntegration = Effect.fnUntraced(function* (
+        integrationID: ConfigIntegration.Document["integrationID"],
+        document: ConfigIntegration.Document | undefined,
+      ) {
+        const activeIndex = configs.findIndex(
+          (entry) => entry instanceof ConfigIntegration.Document && entry.integrationID === integrationID,
+        )
+        if (activeIndex === -1) return
+        const remaining = configs.filter(
+          (entry) => !(entry instanceof ConfigIntegration.Document && entry.integrationID === integrationID),
+        )
+        const nextResults = new Map(integrationResults)
+        if (document) {
+          const allowed = yield* supplies(managedLockdown, document.integrationID, document.connection)
+          const applied = ConfigIntegration.result(document, allowed)
+          integrations.set(integrationID, document)
+          nextResults.set(integrationID, applied)
+          configs = [...remaining.slice(0, activeIndex), applied.document, ...remaining.slice(activeIndex)]
+        } else {
+          integrations.delete(integrationID)
+          nextResults.delete(integrationID)
+          configs = remaining
+        }
+        integrationResults = nextResults
+      })
+
       return Service.of({
         entries: Effect.fnUntraced(function* () {
           return configs
@@ -627,15 +655,24 @@ export const layer = (options?: Options) =>
                 ),
                 // Restore the previous integration map (including insertion order) AND result map on EVERY
                 // non-successful exit — including fiber interruption — before reloadLock's permit is released.
-                Effect.onExit((exit) =>
-                  Exit.isSuccess(exit) && !exit.value
-                    ? Effect.void
-                    : Effect.sync(() => {
-                        integrations.clear()
-                        for (const [id, entry] of previousIntegrations) integrations.set(id, entry)
-                        integrationResults = previousResults
-                      }),
-                ),
+                // Then keep the requested integration change effective for this already-published
+                // integration, so a revocation cannot lose authority because an unrelated config reload failed.
+                Effect.onExit((exit) => {
+                  if (Exit.isSuccess(exit) && !exit.value) return Effect.void
+                  return Effect.gen(function* () {
+                    integrations.clear()
+                    for (const [id, entry] of previousIntegrations) integrations.set(id, entry)
+                    integrationResults = previousResults
+                    yield* retainRequestedIntegration(integrationID, document).pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logError("failed to retain integration change after config reload failure", {
+                          integrationID,
+                          cause,
+                        }),
+                      ),
+                    )
+                  })
+                }),
               )
               if (failed) {
                 return { _tag: "Failed" as const }

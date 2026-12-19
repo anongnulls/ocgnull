@@ -166,6 +166,7 @@ export interface Interface {
   /** True only when the rules already allow the request; never asks the user. */
   readonly allows: (input: AssertInput) => Effect.Effect<boolean, SessionErrors.NotFoundError>
   readonly reply: (input: ReplyInput) => Effect.Effect<void, NotFoundError>
+  readonly rejectSession: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly get: (id: ID) => Effect.Effect<Request | undefined>
   readonly forSession: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Request>>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
@@ -191,6 +192,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const serviceScope = yield* Effect.scope
     const config = yield* Config.Service
     const location = yield* Location.Service
     const agents = yield* Agent.Service
@@ -475,6 +477,13 @@ const layer = Layer.effect(
         return true
       })
 
+    const rejectClaimedLater = Effect.fnUntraced(function* (item: Pending, message?: string) {
+      yield* Effect.gen(function* () {
+        const released = item.claimReleased
+        if (released) yield* Deferred.await(released)
+        yield* rejectItem(item, message)
+      }).pipe(Effect.forkIn(serviceScope))
+    })
     const rejectItem = (item: Pending, message?: string, ownClaim = false) =>
       Effect.gen(function* () {
         // Wait for an in-flight approval's claim so a rejection never settles while the Always grant is
@@ -509,9 +518,14 @@ const layer = Layer.effect(
             for (const [, item] of pending) {
               if (item.request.sessionID !== existing.request.sessionID) continue
               if (item.request.source?.messageID !== existing.request.source?.messageID) continue
-              // Feedback applies to the whole batch, so parallel asks don't end the step. Competing
-              // approval claims must not block cancellation of the rest of the batch.
-              yield* rejectItem(item, input.message, true)
+              // Feedback applies to the whole batch, so parallel asks don't end the step. Unclaimed
+              // siblings reject immediately; claimed siblings are retired after their owning reply exits
+              // so a save that can still commit is not reported as rejected.
+              if (item.claim !== undefined && !item.settled) {
+                yield* rejectClaimedLater(item, input.message)
+              } else {
+                yield* rejectItem(item, input.message)
+              }
             }
             return
           }
@@ -582,7 +596,7 @@ const layer = Layer.effect(
                 Effect.catchTag("Session.NotFoundError", () => Effect.succeed({ denied: true, saveDenied: true })),
                 Effect.catchCause(() => Effect.succeed({ denied: true, saveDenied: true })),
               )
-              if (result?.effect !== "allow" || latest.denied) continue
+              if (result?.effect !== "allow" || latest.denied || latest.saveDenied) continue
               if (!(yield* takeSettled(item))) continue
               yield* Deferred.succeed(item.deferred, undefined)
               yield* bus.publish(Permission.Event.Replied, {
@@ -611,12 +625,23 @@ const layer = Layer.effect(
     // Standalone asks have no awaiting fiber, so a Session delete must reject them at the owner.
     yield* bus.subscribe(SessionEvent.Deleted).pipe(
       Stream.runForEach((event) =>
-        InteractionSettlement.settle({ sessionID: event.data.sessionID, permission: { forSession, reply } }),
+        InteractionSettlement.settle({ sessionID: event.data.sessionID, permission: { forSession, reply, rejectSession } }),
       ),
       Effect.forkScoped({ startImmediately: true }),
     )
 
-    return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, nested, close })
+    const rejectSession = Effect.fn("Permission.rejectSession")(function* (sessionID: SessionSchema.ID) {
+      const items = Array.from(pending.values()).filter((item) => item.request.sessionID === sessionID)
+      yield* Effect.forEach(
+        items,
+        (item) => {
+          if (item.claim !== undefined && !item.settled) return rejectClaimedLater(item)
+          return rejectItem(item).pipe(Effect.asVoid)
+        },
+        { discard: true },
+      )
+    })
+    return Service.of({ ask, assert, assertNotDenied, allows, reply, rejectSession, get, forSession, list, nested, close })
   }),
 )
 

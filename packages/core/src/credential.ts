@@ -183,7 +183,7 @@ const layer = Layer.effect(
             const beforeMetadata = current.value.metadata
             let committed: OAuth | undefined
             let committedMetadata: Record<string, unknown> | undefined = value.metadata
-            for (let attempt = 0; attempt < 3; attempt++) {
+            for (let attempt = 0; attempt < 10_000; attempt++) {
               const latest = yield* service.get(id)
               if (latest?.value.type !== "oauth") return undefined
               if (latest.value.access !== current.value.access || latest.value.refresh !== current.value.refresh) {
@@ -237,13 +237,7 @@ const layer = Layer.effect(
               }
             }
             if (!committed) {
-              const after = yield* service.get(id)
-              if (after?.value.type !== "oauth") return undefined
-              yield* Effect.logWarning("credential refresh discarded", {
-                credentialID: id,
-                reason: "changed_meanwhile",
-              })
-              return after.value
+              return yield* Effect.fail(new Error("credential refresh could not be committed"))
             }
             yield* Effect.logInfo("credential updated", {
               credentialID: id,

@@ -13,7 +13,8 @@ import type { SessionSchema } from "./schema.js"
 export const settle = Effect.fn("InteractionSettlement.settle")(function* (input: {
   readonly sessionID: SessionSchema.ID
   readonly forms?: Pick<Form.Interface, "list" | "cancel">
-  readonly permission?: Pick<Permission.Interface, "forSession" | "reply">
+  readonly permission?: Pick<Permission.Interface, "forSession" | "reply"> &
+    Partial<Pick<Permission.Interface, "rejectSession">>
 }) {
   const forms = input.forms
   if (forms) {
@@ -22,11 +23,15 @@ export const settle = Effect.fn("InteractionSettlement.settle")(function* (input
   }
   const permission = input.permission
   if (permission) {
-    const pending = yield* permission.forSession(input.sessionID)
-    yield* Effect.forEach(
-      pending,
-      (request) => permission.reply({ requestID: request.id, reply: "reject" }).pipe(Effect.ignore),
-      { discard: true },
-    )
+    if (permission.rejectSession) {
+      yield* permission.rejectSession(input.sessionID)
+    } else {
+      const pending = yield* permission.forSession(input.sessionID)
+      yield* Effect.forEach(
+        pending,
+        (request) => permission.reply({ requestID: request.id, reply: "reject" }).pipe(Effect.ignore),
+        { discard: true },
+      )
+    }
   }
 })
