@@ -28,6 +28,7 @@ import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
 import { ConfigHost } from "#config-host"
 
+const integrationVerifyFailed = Symbol("config.integration.verify-failed")
 const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
 
@@ -494,7 +495,7 @@ export const layer = (options?: Options) =>
         }
       })
 
-      const reloadUnlocked = Effect.fn("Config.reload")(function* () {
+      const reloadUnlocked = Effect.fn("Config.reload")(function* (verifyBeforeCommit?: Effect.Effect<boolean>) {
         const previous = {
           configs,
           isInput,
@@ -516,6 +517,7 @@ export const layer = (options?: Options) =>
         })
         return yield* Effect.gen(function* () {
           const next = yield* load(yield* ConfigDiscovery.discover(options))
+          if (verifyBeforeCommit && !(yield* verifyBeforeCommit)) return yield* Effect.fail(integrationVerifyFailed)
           isInput = next.isInput
           integrationResults = next.integrationResults
           yield* reconcile(next.sources)
@@ -690,12 +692,19 @@ export const layer = (options?: Options) =>
               const previousManagedPolicyCount = managedPolicyCount
               integrations.delete(integrationID)
               if (document) integrations.set(integrationID, document)
-              const failed = yield* reloadUnlocked().pipe(
+              const failed = yield* reloadUnlocked(verify).pipe(
                 Effect.provide(context),
-                Effect.as(false),
+                Effect.as(false as const),
+                Effect.catch((cause) =>
+                  cause === integrationVerifyFailed
+                    ? Effect.logWarning("integration verification failed during config reload", {
+                        integrationID,
+                      }).pipe(Effect.as("verify" as const))
+                    : Effect.fail(cause),
+                ),
                 Effect.catchCause((cause) =>
                   Effect.logError("failed to reload integration config", { integrationID, cause }).pipe(
-                    Effect.as(true),
+                    Effect.as("failed" as const),
                   ),
                 ),
                 // Restore the previous integration map (including insertion order) AND result map on EVERY
@@ -703,13 +712,15 @@ export const layer = (options?: Options) =>
                 // Then keep the requested integration change effective for this already-published
                 // integration, so a revocation cannot lose authority because an unrelated config reload failed.
                 Effect.onExit((exit) => {
-                  if (Exit.isSuccess(exit) && !exit.value) return Effect.void
+                  if (Exit.isSuccess(exit) && exit.value === false) return Effect.void
+                  const verifyFailed = Exit.isSuccess(exit) && exit.value === "verify"
                   return Effect.gen(function* () {
                     integrations.clear()
                     for (const [id, entry] of previousIntegrations) integrations.set(id, entry)
                     integrationResults = previousResults
                     managedLockdown = previousManagedLockdown
                     managedPolicyCount = previousManagedPolicyCount
+                    if (verifyFailed) return
                     yield* retainRequestedIntegration(integrationID, document).pipe(
                       Effect.catchCause((cause) =>
                         Effect.logError("failed to retain integration change after config reload failure", {

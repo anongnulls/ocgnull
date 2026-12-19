@@ -382,7 +382,7 @@ const layer = Layer.effect(
       Effect.uninterruptible(
         Effect.gen(function* () {
           const deferred = yield* Deferred.make<void, DeclinedError | CorrectedError>()
-          const item = { request, agent, deferred }
+          const item: Pending = { request, agent, deferred }
           if (closed) {
             yield* Deferred.fail(deferred, new DeclinedError())
             return item
@@ -430,7 +430,11 @@ const layer = Layer.effect(
               Effect.catchTag("Permission.DeclinedError", (error) => Effect.die(error)),
               Effect.ensuring(
                 Effect.gen(function* () {
-                  if (pending.get(item.request.id) === item) pending.delete(item.request.id)
+                  if (pending.get(item.request.id) !== item) return
+                  // A claimed item stays owned by its approval reply, which sends the single terminal
+                  // notification after the durable outcome is known.
+                  if (item.claim !== undefined && !item.settled) return
+                  pending.delete(item.request.id)
                   yield* releaseClaim(item)
                 }),
               ),

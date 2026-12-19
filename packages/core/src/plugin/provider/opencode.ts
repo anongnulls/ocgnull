@@ -346,7 +346,8 @@ export const OpencodePlugin = define<
         if (workspaceKey(connection, stored.value) !== workspace) return undefined
         return stored
       })
-    const stalePolicyMarker = (value: unknown) => value === "stale" || value === 1 || value === true
+    const stalePolicyMarker = (value: unknown) =>
+      (typeof value === "string" && value.length > 0) || value === 1 || value === true
     const isStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
       storedCredentialForWorkspace(workspace, connection).pipe(
         Effect.map((stored) => stalePolicyMarker(stored?.value.metadata?.consolePolicyStale)),
@@ -356,26 +357,30 @@ export const OpencodePlugin = define<
       Effect.gen(function* () {
         const stored = yield* storedCredentialForWorkspace(workspace, connection)
         if (!stored) return
-        yield* credentials.patchMetadata(stored.id, { set: { consolePolicyStale: "stale" } }).pipe(
-          Effect.catchCause(() =>
-            Effect.logWarning("failed to record durable stale OpenCode Console policy state", {
-              operation: "credential.patchMetadata",
-            }).pipe(Effect.asVoid),
-          ),
-        )
-      })
-    const clearStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
-      Effect.gen(function* () {
-        const stored = yield* storedCredentialForWorkspace(workspace, connection)
-        if (!stored || !stalePolicyMarker(stored.value.metadata?.consolePolicyStale)) return
-        const server = stored.value.metadata?.server
-        const orgID = stored.value.metadata?.orgID
         yield* credentials
-          .patchMetadata(stored.id, {
+          .patchMetadata(stored.id, { set: { consolePolicyStale: globalThis.crypto.randomUUID() } })
+          .pipe(
+            Effect.catchCause(() =>
+              Effect.logWarning("failed to record durable stale OpenCode Console policy state", {
+                operation: "credential.patchMetadata",
+              }).pipe(Effect.asVoid),
+            ),
+          )
+      })
+    const clearStoredPolicyStale = (observed: Credential.Info | undefined) =>
+      Effect.gen(function* () {
+        if (!observed) return
+        const token = observed.value.metadata?.consolePolicyStale
+        if (!stalePolicyMarker(token)) return
+        const server = observed.value.metadata?.server
+        const orgID = observed.value.metadata?.orgID
+        yield* credentials
+          .patchMetadata(observed.id, {
             remove: ["consolePolicyStale"],
             ifEquals: {
               server: typeof server === "string" ? server : undefined,
               orgID: typeof orgID === "string" ? orgID : undefined,
+              consolePolicyStale: token,
             },
           })
           .pipe(
@@ -673,36 +678,37 @@ export const OpencodePlugin = define<
                 return Effect.succeed(result.remote)
               }),
               Effect.flatMap((remote) =>
-                // Re-check the authorization generation synchronously at the disk write itself so a sign-out
-                // cannot delete the cache and then let a waiter that passed an earlier check restore it.
-                Effect.sync(() => {
-                  if (auth.get(workspace) !== configAuth) return undefined
-                  return remote ? persistRemote(workspace, remote) : clearPersistedRemote(workspace)
-                }).pipe(
-                  Effect.flatMap((outcome) => {
-                    if (outcome === undefined) return Effect.fail(staleConsoleConfig)
-                    if (!outcome.persisted) {
-                      const warning = Effect.logWarning(
-                        outcome.operation === "persistRemote"
-                          ? "failed to persist OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable"
-                          : "failed to clear persisted OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
-                        { operation: outcome.operation, ...(outcome.code ? { code: outcome.code } : {}) },
-                      )
-                      const invalidation = outcome.staleInvalidated
+                Effect.gen(function* () {
+                  const observedPolicyState = yield* storedCredentialForWorkspace(workspace, connection)
+                  // Re-check the authorization generation synchronously at the disk write itself so a sign-out
+                  // cannot delete the cache and then let a waiter that passed an earlier check restore it.
+                  const outcome = yield* Effect.sync(() => {
+                    if (auth.get(workspace) !== configAuth) return undefined
+                    return remote ? persistRemote(workspace, remote) : clearPersistedRemote(workspace)
+                  })
+                  if (outcome === undefined) return yield* Effect.fail(staleConsoleConfig)
+                  if (!outcome.persisted) {
+                    const warning = Effect.logWarning(
+                      outcome.operation === "persistRemote"
+                        ? "failed to persist OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable"
+                        : "failed to clear persisted OpenCode Console policy; offline restarts cannot enforce workspace restrictions until Console is reachable",
+                      { operation: outcome.operation, ...(outcome.code ? { code: outcome.code } : {}) },
+                    )
+                    const invalidation = outcome.staleInvalidated
                       ? Effect.void
                       : Effect.logWarning(
                           "failed to invalidate stale OpenCode Console policy after persistence failure",
                           { operation: "invalidatePersistedRemote" },
                         )
                     const staleState = outcome.staleInvalidated
-                      ? clearStoredPolicyStale(workspace, connection)
+                      ? clearStoredPolicyStale(observedPolicyState)
                       : setStoredPolicyStale(workspace, connection)
-                    return warning
-                      .pipe(Effect.andThen(invalidation), Effect.andThen(staleState), Effect.as(remote))
+                    yield* warning.pipe(Effect.andThen(invalidation), Effect.andThen(staleState))
+                    return remote
                   }
-                  return clearStoredPolicyStale(workspace, connection).pipe(Effect.as(remote))
-                  }),
-                ),
+                  yield* clearStoredPolicyStale(observedPolicyState)
+                  return remote
+                }),
               ),
               Effect.flatMap((remote) =>
                 remote?.lists && allowRemoteLists

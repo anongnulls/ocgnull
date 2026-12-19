@@ -80,6 +80,25 @@ describe("Credential", () => {
       const cleared = yield* credentials.get(created.id)
       expect(cleared?.value.metadata?.consolePolicyStale).toBeUndefined()
       expect(cleared?.value.metadata?.orgID).toBe("wrk_stale")
+
+      const bound = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "secret-bound",
+          metadata: { server: "http://127.0.0.1:1", orgID: "wrk_bound" },
+        }),
+      })
+      expect(
+        yield* credentials.patchMetadata(bound.id, { set: { consolePolicyStale: "bound-token" } }),
+      ).toBe(true)
+      expect(
+        yield* credentials.patchMetadata(bound.id, {
+          remove: ["consolePolicyStale"],
+          ifEquals: { server: undefined, orgID: "wrk_bound" },
+        }),
+      ).toBe(false)
+      expect((yield* credentials.get(bound.id))?.value.metadata?.consolePolicyStale).toBe("bound-token")
     }),
   )
 

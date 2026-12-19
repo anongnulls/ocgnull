@@ -1308,6 +1308,50 @@ describe("Permission", () => {
     }),
   )
 
+  itSaved.effect("canceled assert during an Always save receives one terminal notification after commit", () =>
+    Effect.gen(function* () {
+      savedHold.added = 0
+      savedHold.grants = []
+      savedHold.started = yield* Deferred.make<void>()
+      savedHold.gate = yield* Deferred.make<void>()
+      const started = savedHold.started
+      const gate = savedHold.gate
+      try {
+        yield* setup()
+        const service = yield* Permission.Service
+        const bus = yield* Bus.Service
+        const replied: Array<{ requestID: string; reply: string }> = []
+        const unsubscribe = yield* bus.listen((event) => {
+          if (event.type === Permission.Event.Replied.type) {
+            const data = event.data as { requestID: string; reply: string }
+            replied.push({ requestID: data.requestID, reply: data.reply })
+          }
+          return Effect.void
+        })
+        yield* Effect.addFinalizer(() => unsubscribe)
+        const request = yield* waitForRequest({ save: ["src/*"] })
+        const approval = yield* Effect.forkScoped(
+          service.reply({ requestID: request.request.id, reply: "always" }),
+        )
+        yield* Deferred.await(started)
+        yield* Fiber.interrupt(request.fiber)
+        expect((yield* service.list()).map((item) => item.id)).toContain(request.request.id)
+        yield* Deferred.succeed(gate, undefined)
+        expect((yield* Fiber.await(approval))._tag).toBe("Success")
+        expect(savedHold.grants).toEqual([
+          { projectID: Project.ID.global, action: "read", resources: ["src/*"] },
+        ])
+        expect(yield* service.list()).toEqual([])
+        expect(replied.filter((event) => event.requestID === request.request.id)).toEqual([
+          { requestID: request.request.id, reply: "always" },
+        ])
+      } finally {
+        savedHold.started = undefined
+        savedHold.gate = undefined
+      }
+    }),
+  )
+
   it.effect("rechecks save policy before recording an Always approval", () =>
     Effect.gen(function* () {
       yield* setup()
