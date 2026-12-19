@@ -580,15 +580,15 @@ const layer = Layer.effect(
             if (!(yield* takeSettled(existing, true))) {
               // A cleanup may have retired the waiter while its durable grant was committing. Report
               // the committed grant outcome to the approval caller instead of a misleading NotFound.
-              if (savedResources?.length) return
-              return yield* new NotFoundError({ requestID: input.requestID })
+              if (!savedResources?.length) return yield* new NotFoundError({ requestID: input.requestID })
+            } else {
+              yield* Deferred.succeed(existing.deferred, undefined)
+              yield* bus.publish(Permission.Event.Replied, {
+                sessionID: existing.request.sessionID,
+                requestID: existing.request.id,
+                reply: input.reply,
+              })
             }
-            yield* Deferred.succeed(existing.deferred, undefined)
-            yield* bus.publish(Permission.Event.Replied, {
-              sessionID: existing.request.sessionID,
-              requestID: existing.request.id,
-              reply: input.reply,
-            })
             if (!savedResources?.length) return
 
             for (const item of Array.from(pending.values())) {
@@ -638,7 +638,13 @@ const layer = Layer.effect(
       Effect.uninterruptible(
         Effect.gen(function* () {
           const items = Array.from(pending.values()).filter((item) => item.request.sessionID === sessionID)
-          for (const item of items) yield* rejectItem(item, undefined, true)
+          for (const item of items) {
+            if (item.claim !== undefined && !item.settled) {
+              yield* rejectClaimedLater(item)
+            } else {
+              yield* rejectItem(item)
+            }
+          }
         }),
       ),
     )

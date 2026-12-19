@@ -495,18 +495,27 @@ export const layer = (options?: Options) =>
       })
 
       const reloadUnlocked = Effect.fn("Config.reload")(function* () {
-        const next = yield* load(yield* ConfigDiscovery.discover(options))
-        const previous = { configs, isInput, sources, integrationResults }
+        const previous = {
+          configs,
+          isInput,
+          sources,
+          integrationResults,
+          managedLockdown,
+          managedPolicyCount,
+        }
         const restore = Effect.gen(function* () {
           configs = previous.configs
           isInput = previous.isInput
           sources = previous.sources
           integrationResults = previous.integrationResults
+          managedLockdown = previous.managedLockdown
+          managedPolicyCount = previous.managedPolicyCount
           yield* reconcile(previous.sources).pipe(
             Effect.catchCause((cause) => Effect.logError("failed to restore config watches", { cause })),
           )
         })
-        yield* Effect.gen(function* () {
+        return yield* Effect.gen(function* () {
+          const next = yield* load(yield* ConfigDiscovery.discover(options))
           isInput = next.isInput
           integrationResults = next.integrationResults
           yield* reconcile(next.sources)

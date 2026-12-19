@@ -385,7 +385,11 @@ const layer = Layer.effect(
         }
         const conditions: SQL[] = [eq(CredentialTable.id, id)]
         for (const [key, value] of Object.entries(input.ifEquals ?? {})) {
-          conditions.push(sql`json_extract(${CredentialTable.value}, ${`$.metadata.${key}`}) = ${value}`)
+          conditions.push(
+            value === undefined
+              ? sql`json_extract(${CredentialTable.value}, ${`$.metadata.${key}`}) IS NULL`
+              : sql`json_extract(${CredentialTable.value}, ${`$.metadata.${key}`}) = ${value}`,
+          )
         }
         const updated = yield* db
           .update(CredentialTable)

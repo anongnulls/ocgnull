@@ -346,16 +346,17 @@ export const OpencodePlugin = define<
         if (workspaceKey(connection, stored.value) !== workspace) return undefined
         return stored
       })
+    const stalePolicyMarker = (value: unknown) => value === "stale" || value === 1 || value === true
     const isStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
       storedCredentialForWorkspace(workspace, connection).pipe(
-        Effect.map((stored) => stored?.value.metadata?.consolePolicyStale === true),
+        Effect.map((stored) => stalePolicyMarker(stored?.value.metadata?.consolePolicyStale)),
         Effect.catchCause(() => Effect.succeed(true)),
       )
     const setStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
       Effect.gen(function* () {
         const stored = yield* storedCredentialForWorkspace(workspace, connection)
         if (!stored) return
-        yield* credentials.patchMetadata(stored.id, { set: { consolePolicyStale: true } }).pipe(
+        yield* credentials.patchMetadata(stored.id, { set: { consolePolicyStale: "stale" } }).pipe(
           Effect.catchCause(() =>
             Effect.logWarning("failed to record durable stale OpenCode Console policy state", {
               operation: "credential.patchMetadata",
@@ -366,14 +367,24 @@ export const OpencodePlugin = define<
     const clearStoredPolicyStale = (workspace: string, connection: ActiveConnection) =>
       Effect.gen(function* () {
         const stored = yield* storedCredentialForWorkspace(workspace, connection)
-        if (!stored || stored.value.metadata?.consolePolicyStale !== true) return
-        yield* credentials.patchMetadata(stored.id, { remove: ["consolePolicyStale"] }).pipe(
-          Effect.catchCause(() =>
-            Effect.logWarning("failed to clear durable stale OpenCode Console policy state", {
-              operation: "credential.patchMetadata",
-            }).pipe(Effect.asVoid),
-          ),
-        )
+        if (!stored || !stalePolicyMarker(stored.value.metadata?.consolePolicyStale)) return
+        const server = stored.value.metadata?.server
+        const orgID = stored.value.metadata?.orgID
+        yield* credentials
+          .patchMetadata(stored.id, {
+            remove: ["consolePolicyStale"],
+            ifEquals: {
+              server: typeof server === "string" ? server : undefined,
+              orgID: typeof orgID === "string" ? orgID : undefined,
+            },
+          })
+          .pipe(
+            Effect.catchCause(() =>
+              Effect.logWarning("failed to clear durable stale OpenCode Console policy state", {
+                operation: "credential.patchMetadata",
+              }).pipe(Effect.asVoid),
+            ),
+          )
       })
     const markSignedOut = Effect.fnUntraced(function* (workspace: string, previous: WorkspaceAuth | undefined) {
       if (auth.get(workspace) !== previous || previous?.signedOut) return
@@ -845,11 +856,9 @@ export const OpencodePlugin = define<
               // First check SharedCache for the exact stored workspace (covers transient OAuth refresh failures
               // in a fresh location graph even when disk persistence is unavailable), then fall back to disk.
               // If persistence failed and stale invalidation also failed, do not resurrect the old document.
-              const cached = policyStale
-                ? undefined
-                : yield* cache.peek<
-                    { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
-                  >(`opencode-console:${resolvedWorkspace}`)
+              const cached = yield* cache.peek<
+                { readonly remote: (ConfigIntegration.Remote & { readonly lists: boolean }) | undefined; readonly auth?: WorkspaceAuth } | { readonly failed: unknown }
+              >(`opencode-console:${resolvedWorkspace}`)
               if (cached && "remote" in cached && cached.remote && cached.auth === currentAuth) {
                 let directGo: DirectGoCatalog | undefined
                 if (!cached.remote.providers?.["opencode-go"]) directGo = yield* loadDirectGoCatalog(maxAge, force)

@@ -1293,11 +1293,10 @@ describe("Permission", () => {
         yield* Deferred.await(started)
         yield* service.rejectSession(Session.ID.make("ses_test"))
         expect((yield* Fiber.await(main.fiber))._tag).toBe("Failure")
-        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Failure")
-        expect(yield* service.list()).toEqual([])
+        expect((yield* service.list()).map((request) => request.id)).toEqual([sibling.request.id])
         yield* Deferred.succeed(gate, undefined)
-        // The save still committed; its approval caller reports that outcome instead of NotFound.
         expect((yield* Fiber.await(approval))._tag).toBe("Success")
+        expect((yield* Fiber.await(sibling.fiber))._tag).toBe("Success")
         expect(savedHold.grants).toEqual([
           { projectID: Project.ID.global, action: "read", resources: ["src/*"] },
         ])

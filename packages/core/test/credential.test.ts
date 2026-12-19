@@ -48,6 +48,41 @@ describe("Credential", () => {
     }),
   )
 
+  it.effect("patchMetadata preserves string sentinels and checks absent metadata keys", () =>
+    Effect.gen(function* () {
+      const credentials = yield* Credential.Service
+      const created = yield* credentials.create({
+        integrationID: Integration.ID.make("opencode"),
+        value: Credential.Key.make({
+          type: "key",
+          key: "secret",
+          metadata: { orgID: "wrk_stale" },
+        }),
+      })
+      expect(
+        yield* credentials.patchMetadata(created.id, { set: { consolePolicyStale: "stale" } }),
+      ).toBe(true)
+      const first = yield* credentials.get(created.id)
+      expect(first?.value.metadata?.consolePolicyStale).toBe("stale")
+      expect(
+        yield* credentials.patchMetadata(created.id, {
+          remove: ["consolePolicyStale"],
+          ifEquals: { server: undefined, orgID: "wrk_other" },
+        }),
+      ).toBe(false)
+      expect((yield* credentials.get(created.id))?.value.metadata?.consolePolicyStale).toBe("stale")
+      expect(
+        yield* credentials.patchMetadata(created.id, {
+          remove: ["consolePolicyStale"],
+          ifEquals: { server: undefined, orgID: "wrk_stale" },
+        }),
+      ).toBe(true)
+      const cleared = yield* credentials.get(created.id)
+      expect(cleared?.value.metadata?.consolePolicyStale).toBeUndefined()
+      expect(cleared?.value.metadata?.orgID).toBe("wrk_stale")
+    }),
+  )
+
   it.effect("reads key form answers stored in configuration before v2.1 as metadata", () =>
     Effect.gen(function* () {
       const credentials = yield* Credential.Service
