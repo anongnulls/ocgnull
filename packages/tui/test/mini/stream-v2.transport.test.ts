@@ -705,17 +705,9 @@ describe("V2 mini transport", () => {
       const renamed = defer()
       const client = sdk({ streams: [first, second] })
       const olderShell = { id: "msg_older", type: "shell", shellID: "sh_older", command: "ls" } as const
-      const lookup = spyOn(client.session.message, "get").mockImplementation(
-        () =>
-          ok(
-            completed
-              ? { ...olderShell, status: "exited" as const, exit: 0, time: { created: 1, completed: 2 } }
-              : { ...olderShell, status: "running" as const, time: { created: 1 } },
-          ) as never,
-      )
-      spyOn(client.message, "list").mockImplementation(() =>
+      const shellList = spyOn(client.message, "list").mockImplementation((request) =>
         ok({
-          data: [
+          data: request.type === "shell" ? [ completed ? { ...olderShell, status: "exited" as const, exit: 0, time: { created: 1, completed: 2 } } : { ...olderShell, status: "running" as const, time: { created: 1 } } ] : [
             {
               id: "msg_newer",
               type: "user",
@@ -771,9 +763,14 @@ describe("V2 mini transport", () => {
         })
         await renamed.promise
 
-        expect(updates.at(-1)).toEqual(completed ? [] : working)
-        expect(lookup).toHaveBeenCalledWith(
-          { sessionID: "ses_1", messageID: "msg_older" },
+        const expected = completed ? [] : working
+        for (let attempt = 0; attempt < 1000; attempt++) {
+          if (JSON.stringify(updates.at(-1)) === JSON.stringify(expected)) break
+          await Bun.sleep(0)
+        }
+        expect(updates.at(-1)).toEqual(expected)
+        expect(shellList).toHaveBeenCalledWith(
+          { sessionID: "ses_1", type: "shell", limit: 200, order: "desc" },
           { signal: expect.any(AbortSignal) },
         )
       } finally {
@@ -781,6 +778,156 @@ describe("V2 mini transport", () => {
       }
     },
   )
+
+  test("attaching reports working for an older running shell beyond the display replay limit", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const runningShell = {
+      id: "msg_old_shell",
+      type: "shell",
+      shellID: "sh_old_running",
+      command: "sleep 30",
+      status: "running",
+      time: { created: 1 },
+    } as const
+    const completedShell = {
+      id: "msg_new_shell",
+      type: "shell",
+      shellID: "sh_new_completed",
+      command: "true",
+      status: "exited",
+      exit: 0,
+      time: { created: 2, completed: 3 },
+    } as const
+    spyOn(client.message, "list").mockImplementation((request) =>
+      ok({
+        data:
+          request.type === "shell"
+            ? [completedShell, runningShell]
+            : [
+                {
+                  id: "msg_newer",
+                  type: "user",
+                  text: "newer message",
+                  files: [],
+                  agents: [],
+                  time: { created: 4 },
+                },
+              ],
+        cursor: {},
+      }),
+    )
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replayLimit: 1,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    try {
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test("retries a failed reconnect shell reconciliation without blocking the live stream", async () => {
+    const first = feed()
+    const second = feed()
+    first.push(connected("evt_connected_1"))
+    second.push(connected("evt_connected_2"))
+    const renamed = defer()
+    const client = sdk({ streams: [first, second] })
+    const shell = {
+      id: "msg_reconcile_shell",
+      type: "shell",
+      shellID: "sh_reconcile",
+      command: "sleep 30",
+      status: "running",
+      time: { created: 1 },
+    } as const
+    let failing = false
+    let failures = 0
+    spyOn(client.message, "list").mockImplementation((request) => {
+      if (request.type !== "shell")
+        return ok({
+          data: [
+            {
+              id: "msg_newer",
+              type: "user",
+              text: "newer message",
+              files: [],
+              agents: [],
+              time: { created: 3 },
+            },
+          ],
+          cursor: {},
+        })
+      if (failing) {
+        failing = false
+        failures += 1
+        return Promise.reject(new Error("transient shell lookup failure"))
+      }
+      return ok({
+        data: [{ ...shell, status: "exited" as const, exit: 0, time: { created: 1, completed: 2 } }],
+        cursor: {},
+      })
+    })
+    const updates: PendingSession[][] = []
+    const working = [{ id: "ses_1", title: undefined, state: "working" }] satisfies PendingSession[]
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+      onSessionTitle: () => renamed.resolve(),
+    })
+    try {
+      first.push({
+        id: "evt_shell_started",
+        created: 1,
+        type: "session.shell.started",
+        durable: durable("ses_1", 1),
+        data: {
+          sessionID: "ses_1",
+          shell: {
+            id: "sh_reconcile",
+            command: "sleep 30",
+            cwd: "/tmp",
+            shell: "/bin/sh",
+            file: "/tmp/opencode-shell",
+            metadata: {},
+            status: "running",
+            time: { started: 1 },
+          },
+        },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual(working)
+      failing = true
+      first.close()
+      second.push({
+        id: "evt_renamed",
+        created: 4,
+        type: "session.renamed",
+        durable: durable("ses_1", 2),
+        data: { sessionID: "ses_1", title: "Reconnected" },
+      })
+      await renamed.promise
+      for (let attempt = 0; attempt < 1000; attempt++) {
+        if (updates.at(-1)?.length === 0) break
+        await Bun.sleep(0)
+      }
+      expect(failures).toBeGreaterThanOrEqual(1)
+      expect(updates.at(-1)).toEqual([])
+    } finally {
+      await transport.close()
+    }
+  })
 
   test("attaching to a running shell reports working and closing publishes a fresh reset", async () => {
     const events = feed()
@@ -5069,6 +5216,7 @@ describe("V2 mini transport", () => {
       { sessionID: "ses_1", limit: 2, order: "desc" },
       { sessionID: "ses_1", limit: 1, cursor: "2" },
       { sessionID: "ses_1", limit: 1, cursor: "3" },
+      { sessionID: "ses_1", type: "shell", limit: 200, order: "desc" },
     ])
     await transport.close()
   })

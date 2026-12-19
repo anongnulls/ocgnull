@@ -1028,6 +1028,55 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     return permissions.map((request) => permissionTool(request, state.toolSources))
   }
 
+  const discoverShellStatuses = async (client: OpenCodeClient, signal: AbortSignal) => {
+    const seen = new Set<string>()
+    const statuses = new Map<string, { messageID: string; running: boolean }>()
+    let cursor: string | undefined
+    while (true) {
+      const page = await client.message.list(
+        cursor
+          ? { sessionID: input.sessionID, type: "shell", limit: 200, cursor }
+          : { sessionID: input.sessionID, type: "shell", limit: 200, order: "desc" },
+        { signal },
+      )
+      for (const message of page.data) {
+        if (message.type !== "shell" || seen.has(message.shellID)) continue
+        seen.add(message.shellID)
+        statuses.set(message.shellID, {
+          messageID: message.id,
+          running: message.time.completed === undefined,
+        })
+      }
+      if (page.data.length < 200 || !page.cursor.next) return statuses
+      cursor = page.cursor.next
+    }
+  }
+  const applyShellStatuses = (statuses: Map<string, { messageID: string; running: boolean }>) => {
+    for (const [shellID, status] of statuses) {
+      if (status.running && !state.shellEnded.has(shellID)) state.runningShells.set(shellID, status.messageID)
+      else if (!status.running) state.runningShells.delete(shellID)
+    }
+    reportProgramStatus()
+  }
+  const reconcileShells = async (attempt: Attempt) => {
+    let failures = 0
+    while (current(attempt)) {
+      try {
+        const statuses = await discoverShellStatuses(attempt.client, attempt.signal)
+        if (!current(attempt)) return
+        applyShellStatuses(statuses)
+        return
+      } catch {
+        if (!current(attempt)) return
+        if (failures > 0) {
+          await wait(Math.min(100 * 2 ** (failures - 1), 5000), attempt.signal)
+          if (!current(attempt)) return
+        }
+        failures += 1
+      }
+    }
+  }
+
   const hydrate = async (attempt: Attempt, next: { render: boolean; reconnect?: boolean }) => {
     const client = attempt.client
     const options = { signal: attempt.signal }
@@ -1057,22 +1106,14 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.permissions = permissions
     pruneToolSources()
     for (const message of projected) renderMessage(message, next.render)
-    if (next.reconnect && state.runningShells.size > 0) {
-      // The replay window can omit running shells we saw before disconnecting.
-      const projectedIDs = new Set(projected.map((message) => message.id))
-      const outsideReplay = [...state.runningShells].filter(([, messageID]) => !projectedIDs.has(messageID))
-      const resolved = await Promise.allSettled(
-        outsideReplay.map(async ([shellID, messageID]) => ({
-          shellID,
-          message: await client.session.message.get({ sessionID: input.sessionID, messageID }, options),
-        })),
-      )
-      if (!current(attempt)) return
-      for (const result of resolved) {
-        if (result.status !== "fulfilled") continue
-        const { shellID, message } = result.value
-        if (message.type === "shell" && message.shellID === shellID && message.time.completed !== undefined)
-          state.runningShells.delete(shellID)
+    if (!next.reconnect) {
+      // Discover live shells independently of the displayed replay window before reporting idle.
+      try {
+        const statuses = await discoverShellStatuses(client, attempt.signal)
+        if (!current(attempt)) return
+        applyShellStatuses(statuses)
+      } catch {
+        if (current(attempt)) void reconcileShells(attempt)
       }
     }
     state.permissions = await resolvePermissionSources(client, permissions, attempt)
@@ -1098,6 +1139,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     })
     if (!state.rootActive && !next.reconnect) await input.footer.idle()
     if (!current(attempt)) return
+    if (next.reconnect) void reconcileShells(attempt)
   }
 
   const apply = (attempt: Attempt, event: RunV2Event) => {
