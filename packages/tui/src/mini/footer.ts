@@ -434,6 +434,8 @@ export class RunFooter implements FooterApi {
               onController: (controller: InlineController | undefined) => {
                 footer.inlineController = controller
               },
+              getPrompt: () => footer.getPrompt(),
+              replacePrompt: (prompt) => footer.replacePrompt(prompt),
               get children() {
                 return view
               },

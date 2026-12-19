@@ -337,6 +337,23 @@ test("diff surface renders a full-height inline overlay with text metadata", asy
 })
 
 
+test("stash saves and restores the prompt through inline commands", async () => {
+  const fixture = await setup()
+  const { app, footer } = fixture
+  try {
+    await app.renderOnce()
+    footer.replacePrompt({ text: "draft prompt", parts: [] })
+    await footer.inline!.command("prompt.stash", "")
+    expect(footer.getPrompt()?.text).toBe("")
+    await footer.inline!.command("prompt.stash.pop", "")
+    expect(footer.getPrompt()?.text).toBe("draft prompt")
+  } finally {
+    await fixture.dir[Symbol.asyncDispose]?.()
+    footer.destroy()
+    app.renderer.destroy()
+  }
+})
+
 test("history, find, and sidebar surfaces open for an active session route", async () => {
   const fixture = await setup({ config: { experimental: { "session-find": true } } })
   const { app, footer } = fixture

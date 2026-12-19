@@ -86,6 +86,7 @@ import {
 import { InlineFindSurface, InlineHistorySurface } from "./inline-history"
 import { InlineSettingsSurface } from "./inline-settings"
 import { usePromptRestore } from "../prompt/restore"
+import { usePromptStash } from "../prompt/stash"
 import { resolveMiniSettings } from "./runtime.boot"
 import { verbosityChange } from "./verbosity"
 import { INLINE_COMMANDS } from "./commands"
@@ -101,6 +102,8 @@ import type {
   InlineSelection,
   InlineSetup,
   InlineToast,
+  RunPrompt,
+  RunPromptPart,
 } from "./types"
 
 export type InlineProviderProps = {
@@ -111,6 +114,8 @@ export type InlineProviderProps = {
   onController?: (controller: InlineController | undefined) => void
   targetRoute?: Accessor<InlineRoute | undefined>
   targetSelection?: Accessor<InlineSelection | undefined>
+  getPrompt?: () => RunPrompt | undefined
+  replacePrompt?: (prompt: RunPrompt) => void
 }
 
 function routeKey(route: InlineRoute): string {
@@ -184,6 +189,46 @@ function promptInfoToRunPrompt(info: PromptInfo): import("./types").RunPrompt {
       })),
     ],
     ...(info.mode === "shell" ? { mode: "shell" as const } : {}),
+  }
+}
+
+function runPromptToPromptInfo(prompt: RunPrompt): PromptInfo {
+  const files: NonNullable<PromptInfo["files"]> = []
+  const agents: NonNullable<PromptInfo["agents"]> = []
+  const skills: NonNullable<PromptInfo["skills"]> = []
+  for (const part of prompt.parts as RunPromptPart[]) {
+    if (part.type === "file") {
+      files.push({
+        uri: part.url,
+        ...(part.filename ? { name: part.filename } : {}),
+        ...(part.description ? { description: part.description } : {}),
+        ...(part.source?.text
+          ? { mention: { start: part.source.text.start, end: part.source.text.end, text: part.source.text.value } }
+          : {}),
+      })
+    } else if (part.type === "agent") {
+      agents.push({
+        name: part.name,
+        ...(part.source
+          ? { mention: { start: part.source.start, end: part.source.end, text: part.source.value } }
+          : {}),
+      })
+    } else if (part.type === "skill") {
+      skills.push({
+        id: part.id as NonNullable<PromptInfo["skills"]>[number]["id"],
+        ...(part.source
+          ? { mention: { start: part.source.start, end: part.source.end, text: part.source.value } }
+          : {}),
+      })
+    }
+  }
+  return {
+    text: prompt.text,
+    files,
+    agents,
+    skills,
+    pasted: [],
+    ...(prompt.mode ? { mode: prompt.mode } : {}),
   }
 }
 
@@ -377,6 +422,8 @@ export function RunInlineRoot(props: InlineProviderProps) {
                                                                 targetRoute={props.targetRoute}
                                                                 targetSelection={props.targetSelection}
                                                                 onController={props.onController}
+                                                                getPrompt={props.getPrompt}
+                                                                replacePrompt={props.replacePrompt}
                                                               />
                                                               <ClientMcp />
                                                               {props.children}
@@ -520,6 +567,8 @@ function InlineBridge(props: {
   targetRoute?: Accessor<InlineRoute | undefined>
   targetSelection?: Accessor<InlineSelection | undefined>
   onController?: (controller: InlineController | undefined) => void
+  getPrompt?: () => RunPrompt | undefined
+  replacePrompt?: (prompt: RunPrompt) => void
 }) {
   const setup = props.setup
   const dialog = useDialog()
@@ -534,6 +583,7 @@ function InlineBridge(props: {
   const clipboard = useClipboard()
   const themes = useThemes()
   const restorePrompt = usePromptRestore()
+  const promptStash = usePromptStash()
   const keymap = Keymap.use()
   const paths = useTuiPaths()
   const renderer = useRenderer()
@@ -886,7 +936,9 @@ function InlineBridge(props: {
         dialog.replace(() => (
           <DialogStash
             onSelect={(entry) => {
-              setup.onPromptInsert?.({ text: entry.prompt.text })
+              const restored = promptInfoToRunPrompt(entry.prompt)
+              if (props.replacePrompt) props.replacePrompt(restored)
+              else setup.onPromptInsert?.({ prompt: restored })
               dialog.clear()
             }}
           />
@@ -1233,6 +1285,32 @@ function InlineBridge(props: {
       case "stash":
       case "prompt.stash.list":
         return open("stash")
+      case "prompt.stash": {
+        const prompt = props.getPrompt?.()
+        if (!prompt || (!prompt.text.trim() && prompt.parts.length === 0)) {
+          toast.show({ message: "Nothing to stash", variant: "info" })
+          return true
+        }
+        try {
+          await promptStash.push({ prompt: runPromptToPromptInfo(prompt) })
+          if (props.replacePrompt) props.replacePrompt({ text: "", parts: [] })
+          else setup.onPromptClear?.()
+        } catch (error) {
+          notifyError(error, "Failed to stash prompt")
+        }
+        return true
+      }
+      case "prompt.stash.pop": {
+        const entry = promptStash.pop()
+        if (!entry) {
+          toast.show({ message: "No stashed prompts", variant: "info" })
+          return true
+        }
+        const restored = promptInfoToRunPrompt(entry.prompt)
+        if (props.replacePrompt) props.replacePrompt(restored)
+        else setup.onPromptInsert?.({ prompt: restored })
+        return true
+      }
       case "status":
       case "opencode.status":
         return open("status")
@@ -1393,26 +1471,21 @@ function InlineBridge(props: {
       case "session.child.previous": {
         const id = activeSessionID()
         if (!id) return true
+        const current = data.session.get(id)
+        const parentID = current?.parentID ?? id
         const children = data.session
           .list()
-          .filter((session) => session.parentID === id)
+          .filter((session) => session.parentID === parentID)
           .toSorted((a, b) => a.time.created - b.time.created)
-        if (children.length === 0) {
-          const parent = data.session.get(id)?.parentID
-          if (parent) route.navigate({ type: "session", sessionID: parent })
-          else toast.show({ message: "No subagents for this session", variant: "info" })
-          return true
+        if (children.length === 0) toast.show({ message: "No subagents for this session", variant: "info" })
+        else {
+          const index = current?.parentID ? children.findIndex((session) => session.id === id) : -1
+          const target =
+            trimmed === "session.child.previous"
+              ? children[index < 0 ? children.length - 1 : (index - 1 + children.length) % children.length]!
+              : children[(index + 1) % children.length]!
+          route.navigate({ type: "session", sessionID: target.id })
         }
-        const currentChild = data.session.get(id)?.parentID ? id : undefined
-        let target = children[0]!
-        if (trimmed === "session.child.next") {
-          const index = children.findIndex((session) => session.id === currentChild)
-          target = children[(index + 1) % children.length]!
-        } else if (trimmed === "session.child.previous") {
-          const index = children.findIndex((session) => session.id === currentChild)
-          target = children[(index - 1 + children.length) % children.length]!
-        }
-        route.navigate({ type: "session", sessionID: target.id })
         return true
       }
       case "diff":
@@ -1598,7 +1671,7 @@ function InlineBridge(props: {
       }
       case "app.toggle.file_context": {
         await configState.update((draft) => {
-          draft.prompt = { ...draft.prompt, editor_context: draft.prompt?.editor_context === false ? true : false }
+          draft.prompt = { ...draft.prompt, editor: !(draft.prompt?.editor ?? true) }
         })
         return true
       }
@@ -1649,6 +1722,22 @@ function InlineBridge(props: {
           void command(item.name, "")
         },
       })),
+      {
+        id: "prompt.stash",
+        title: "Stash prompt",
+        group: "Prompt",
+        palette: true as const,
+        enabled: () => Boolean(props.getPrompt?.()?.text.trim()),
+        run: () => void command("prompt.stash", ""),
+      },
+      {
+        id: "prompt.stash.pop",
+        title: "Stash pop",
+        group: "Prompt",
+        palette: true as const,
+        enabled: () => promptStash.list().length > 0,
+        run: () => void command("prompt.stash.pop", ""),
+      },
       {
         id: "terminal.suspend",
         title: "Suspend terminal",

@@ -13,6 +13,7 @@ import { DialogExportOptions } from "../ui/dialog-export-options"
 import { DialogExportResult } from "../ui/dialog-export-result"
 import { useToast } from "../ui/toast"
 import { toolDisplayContent } from "../util/tool-display"
+import { resolveMiniSettings } from "./runtime.boot"
 import type { InlineSetup } from "./types"
 
 export function formatSessionTranscript(
@@ -94,7 +95,7 @@ export function InlineExport(props: { sessionID: string; setup: InlineSetup }) {
 
   return (
     <DialogExportOptions
-      defaultThinking={config.data.session?.thinking === "show"}
+      defaultThinking={resolveMiniSettings(config.data).thinking === "show"}
       onConfirm={(options) => void run(options)}
       onCancel={() => dialog.clear()}
     />
