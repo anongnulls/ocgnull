@@ -136,7 +136,7 @@ type ChildState = {
 
 export type SubagentTrackerInput = {
   sessionID: string
-  thinking: boolean
+  thinking: boolean | (() => boolean)
   directory?: string
   signal: AbortSignal
   emit: () => void
@@ -211,6 +211,7 @@ function tab(child: ChildState): FooterSubagentTab {
 }
 
 export function createSubagentTracker(input: SubagentTrackerInput): SubagentTracker {
+  const showThinking = () => (typeof input.thinking === "function" ? input.thinking() : input.thinking)
   const children = new Map<string, ChildState>()
   // Live subagent tool calls in the parent, so tool.success metadata
   // can be joined with the call's input metadata.
@@ -383,7 +384,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         if (item.type === "reasoning") {
           const fragment = fragmentRef(message.id, "reasoning", reasoningOrdinal++)
           const update = child.fragments.project(fragment, item.text, true)
-          if (input.thinking)
+          if (showThinking())
             setFrame(child, update.key, {
               kind: "reasoning",
               source: "reasoning",
@@ -738,7 +739,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         event.data.delta,
       )
       if (!update) return
-      if (!input.thinking) return
+      if (!showThinking()) return
       setFrame(child, update.key, {
         kind: "reasoning",
         source: "reasoning",
@@ -755,7 +756,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         fragmentRef(event.data.assistantMessageID, "reasoning", event.data.ordinal),
         event.data.text,
       )
-      if (!input.thinking) return
+      if (!showThinking()) return
       setFrame(child, update.key, {
         kind: "reasoning",
         source: "reasoning",

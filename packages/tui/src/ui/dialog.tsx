@@ -22,13 +22,14 @@ import { useClipboard } from "../context/clipboard"
 import { useConfig, useNewDesigns } from "../config"
 import { copy, copyOnSelectRelease } from "../util/selection"
 
-export type DialogSize = "medium" | "large" | "xlarge"
+export type DialogSize = "medium" | "large" | "xlarge" | "full"
 
 export const DIALOG_INSET = 3
 // List rows reserve a 1-cell gutter for the ▌ bar / ● marker.
 export const DIALOG_LIST_INSET = DIALOG_INSET + 1
 
 export function dialogWidth(size: DialogSize) {
+  if (size === "full") return 116
   if (size === "xlarge") return 116
   if (size === "large") return 88
   return 60
@@ -53,8 +54,9 @@ export function Dialog(
   // its own bottom padding, which the usual gap already cuts on short terminals; only the rows above it have to fit.
   // A tightly spaced dialog has no padding rows, so nothing is left over.
   const trailing = () => (dialog.tight ? 0 : 1)
+  const full = () => props.size === "full"
   const topGap = () => {
-    if (props.centered) return 0
+    if (full() || props.centered) return 0
     if (!props.fit) return dimensions().height / 4
     return Math.max(0, Math.min(dimensions().height / 4, dimensions().height - (contentHeight() - trailing())))
   }
@@ -108,10 +110,11 @@ export function Dialog(
             dismiss = false
             e.stopPropagation()
           }}
-          width={dialogWidth(props.size ?? "medium")}
-          maxWidth={dimensions().width - 2}
+          width={full() ? dimensions().width : dialogWidth(props.size ?? "medium")}
+          maxWidth={full() ? dimensions().width : dimensions().width - 2}
+          height={full() ? dimensions().height : undefined}
           backgroundColor={theme.background.base}
-          paddingTop={dialog.tight ? 0 : 1}
+          paddingTop={full() ? 0 : dialog.tight ? 0 : 1}
         >
           {props.children}
         </box>
@@ -537,7 +540,7 @@ function init() {
     get key() {
       return store.stack.at(-1)?.key
     },
-    setSize(size: "medium" | "large" | "xlarge") {
+    setSize(size: DialogSize) {
       setStore("size", size)
     },
     setCentered(centered: boolean) {

@@ -139,12 +139,13 @@ subscribeThemes(setThemeSources)
 
 const themeContext = createSimpleContext({
   name: "Theme",
-  init: (props: { mode: "dark" | "light"; source: ThemeSource }): ThemeContextValue => {
+  init: (props: { mode: "dark" | "light"; source: ThemeSource; inline?: boolean }): ThemeContextValue => {
     const renderer = useRenderer()
     const configState = useConfig()
     const newDesigns = useNewDesigns()
     const config = configState.data
     const themes = props.source
+    const inline = props.inline === true
     const cache = useStorageOptional()?.store<{ colors?: TerminalColors }>("system-theme", { initial: {} })
 
     setStore(
@@ -304,7 +305,7 @@ const themeContext = createSimpleContext({
     onCleanup(() => {
       disposed = true
       appearance.dispose()
-      restoreTerminalCanvas()
+      if (!inline) restoreTerminalCanvas()
       renderer.off(CliRenderEvents.THEME_MODE, handleMode)
       renderer.off(CliRenderEvents.PALETTE, handlePalette)
       unsubscribeRefresh?.()
@@ -339,7 +340,7 @@ const themeContext = createSimpleContext({
 
     const isMonochrome = createMemo(() => (available()[alias(store.active)] ?? available().ocgnull) === getOcgnullTheme())
     createEffect(() => {
-      if (!isMonochrome()) return
+      if (inline || !isMonochrome()) return
       const scheme = mode()
       const paint = (buffer: import("@opentui/core").OptimizedBuffer) => renderMonochrome(buffer, scheme, renderer)
       renderer.addPostProcessFn(paint)
@@ -347,6 +348,12 @@ const themeContext = createSimpleContext({
     })
     createEffect(() => {
       const t = tokens()
+      // Inline surfaces share the split footer with the direct transcript. The transcript owns the
+      // terminal canvas and background; a dialog host must never recolor scrollback with OSC 11.
+      if (inline) {
+        renderer.setSelectionColors(t.background.selection, t.text.selection)
+        return
+      }
       renderer.setBackgroundColor(t.background.base)
       if (!isMonochrome()) {
         restoreTerminalCanvas()
@@ -360,7 +367,9 @@ const themeContext = createSimpleContext({
         steadyBlockCursor: config.cursor.style === "block" && !config.cursor.blinking,
       })
     })
-    createEffect(() => renderer.setSelectionColors(tokens().background.selection, tokens().text.selection))
+    if (!inline) {
+      createEffect(() => renderer.setSelectionColors(tokens().background.selection, tokens().text.selection))
+    }
 
     const currentSyntax = createSyntaxStyleMemo(() => generateSyntax(tokens(), renderer.nativeScene))
     const service: Themes = {

@@ -8,6 +8,7 @@
 //
 // Also wires SIGINT so Ctrl-c clears a live prompt draft first, then falls
 // back to the usual two-press exit sequence through RunFooter.requestExit().
+import os from "node:os"
 import path from "path"
 import {
   CliRenderEvents,
@@ -25,6 +26,11 @@ import type {
   FooterApi,
   FormCancel,
   FormReply,
+  InlineConfigService,
+  InlinePromptInput,
+  InlineRoute,
+  InlineSelection,
+  InlineSetup,
   MiniSettingChange,
   MiniSettings,
   MiniHost,
@@ -36,6 +42,7 @@ import type {
   RunReference,
   RunTuiConfig,
 } from "./types"
+import type { Config } from "../config"
 import { resolveMiniSettings } from "./runtime.boot"
 import { formatModelLabel } from "./variant.shared"
 import { createProgramStatusController, type PendingSession } from "../context/program-status"
@@ -69,6 +76,16 @@ export type LifecycleInput = {
   model: RunInput["model"]
   variant: string | undefined
   tuiConfig: RunTuiConfig | Promise<RunTuiConfig>
+  sdk?: RunInput["sdk"]
+  resolvedConfig?: Config.Resolved
+  configService?: InlineConfigService
+  onInlineNavigate?: (route: InlineRoute) => void | Promise<void>
+  onInlineSelection?: (selection: InlineSelection) => void
+  onInlineConfigChange?: (config: Config.Resolved) => void
+  onInlineSessionTitle?: (title?: string) => void
+  onInlineSessionLocation?: (location: import("@opencode/client/promise").LocationRef) => void
+  onPromptInsert?: (prompt: InlinePromptInput) => void
+  onPromptClear?: () => void
   onMiniSettingChange?: (change: MiniSettingChange) => Promise<MiniSettings>
   onPermissionReply: (input: PermissionReply) => void | Promise<void>
   onFormReply: (input: FormReply) => void | Promise<void>
@@ -205,8 +222,47 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
   let closed = false
   let sigintRegistered = false
   let detachSigintListener: (() => void) | undefined
+  let footer: InstanceType<typeof RunFooter> | undefined
+  const inline =
+    input.host.server && input.sdk
+      ? ({
+          sdk: input.sdk,
+          server: input.host.server,
+          directory: input.getDirectory(),
+          app: input.host.app ?? {
+            name: process.env.OCGNULL_CLIENT || "ocgnull",
+            version: input.host.version,
+            channel: process.env.OCGNULL_TUI_CHANNEL || "local",
+          },
+          paths: {
+            cwd: input.getDirectory(),
+            home: input.host.paths.home,
+            state: input.host.paths.state ?? path.join(input.host.paths.home, ".local", "state", "ocgnull"),
+            config: input.host.paths.config ?? path.join(input.host.paths.home, ".config", "ocgnull"),
+            worktree:
+              input.host.paths.data !== undefined
+                ? path.join(input.host.paths.data, "worktree")
+                : path.join(input.host.paths.home, ".local", "share", "ocgnull", "worktree"),
+            tmp: input.host.paths.tmp ?? os.tmpdir(),
+          },
+          environment: input.host.environment,
+          config: input.resolvedConfig ?? (tuiConfig as unknown as Config.Resolved),
+          configService: input.configService,
+          auto: input.host.auto,
+          onNavigate: (route: InlineRoute) => input.onInlineNavigate?.(route),
+          onSelection: (selection: InlineSelection) => input.onInlineSelection?.(selection),
+          onConfigChange: (next: Config.Resolved) => input.onInlineConfigChange?.(next),
+          onSessionTitle: (title?: string) => input.onInlineSessionTitle?.(title),
+          onSessionLocation: (location) => input.onInlineSessionLocation?.(location),
+          onPromptInsert: (prompt: InlinePromptInput) =>
+            input.onPromptInsert?.(prompt),
+          onPromptClear: () => input.onPromptClear?.(),
+          onOverlayChange: (open: boolean) => footer?.setOverlay(open),
+          onGoalStatus: (goal?: string) => footer?.setGoal(goal),
+        } satisfies InlineSetup)
+      : undefined
 
-  const footer = new RunFooter(renderer, {
+  footer = new RunFooter(renderer, {
     directory: input.getDirectory,
     findFiles: input.findFiles,
     agents: input.agents,
@@ -266,6 +322,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     subscribeThemeSignal: input.host.signals.sigusr2.subscribe,
     onSubagentSelect: input.onSubagentSelect,
     onSubagentInterrupt: input.onSubagentInterrupt,
+    inline,
   })
 
   refresh = () => {

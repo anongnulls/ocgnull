@@ -59,10 +59,12 @@ type RunRuntimeInput = {
   files: RunInput["files"]
   initialInput?: string
   replay?: boolean
+  replayOverride?: boolean
   replayLimit?: number
   demo?: RunInput["demo"]
   tuiConfig?: RunTuiConfig | Promise<RunTuiConfig>
-  config?: Pick<Config.Interface, "update">
+  resolvedConfig?: Config.Resolved
+  config?: Partial<Config.Interface> & Pick<Config.Interface, "update">
 }
 
 export type RunDeferredInput = {
@@ -78,10 +80,12 @@ export type RunDeferredInput = {
   files: RunInput["files"]
   initialInput?: string
   replay?: boolean
+  replayOverride?: boolean
   replayLimit?: number
   demo?: RunInput["demo"]
   tuiConfig?: RunTuiConfig | Promise<RunTuiConfig>
-  config?: Pick<Config.Interface, "update">
+  resolvedConfig?: Config.Resolved
+  config?: Partial<Config.Interface> & Pick<Config.Interface, "update">
 }
 
 type StreamTransportModule = Pick<
@@ -194,11 +198,30 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   const start = input.host.startup.now()
   const log = input.host.diagnostics.trace
   const config = input.config
-  const configState: { current: MiniSettings } = { current: resolveMiniSettings() }
+  const configState: { current: MiniSettings; full?: Config.Resolved } = {
+    current: resolveMiniSettings(),
+    full: input.resolvedConfig,
+  }
   const tuiConfigTask = resolveRunTuiConfig(input.tuiConfig, input.host.platform).then((tuiConfig) => {
-    configState.current = resolveMiniSettings(tuiConfig)
+    configState.current = resolveMiniSettings(configState.full ?? tuiConfig)
     return tuiConfig
   })
+  const configService = config
+    ? {
+        path: config.path,
+        get: config.get ?? (async () => (await tuiConfigTask) as unknown as Config.Info),
+        update: config.update,
+      }
+    : undefined
+  const inlineHooks: {
+    navigate?: (route: import("./types").InlineRoute) => void | Promise<void>
+    selection?: (selection: import("./types").InlineSelection) => void
+    config?: (config: Config.Resolved) => void
+    title?: (title?: string) => void
+    insert?: (prompt: import("./types").InlinePromptInput) => void
+    clear?: () => void
+    location?: (location: import("@opencode/client/promise").LocationRef) => void
+  } = {}
   const ctx = await input.boot()
   const runtimeController = new AbortController()
   const session = {
@@ -250,6 +273,16 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     model: state.model,
     variant: state.activeVariant,
     tuiConfig: tuiConfigTask,
+    sdk: state.sdk,
+    resolvedConfig: input.resolvedConfig,
+    configService,
+    onInlineNavigate: (route) => inlineHooks.navigate?.(route),
+    onInlineSelection: (selection) => inlineHooks.selection?.(selection),
+    onInlineConfigChange: (next) => inlineHooks.config?.(next),
+    onInlineSessionTitle: (title) => inlineHooks.title?.(title),
+    onInlineSessionLocation: (location) => inlineHooks.location?.(location),
+    onPromptInsert: (prompt) => inlineHooks.insert?.(prompt),
+    onPromptClear: () => inlineHooks.clear?.(),
     onMiniSettingChange: config
       ? async (change) => {
           const info = await config.update((draft) => {
@@ -301,6 +334,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (!state.model) state.model = model
       state.activeVariant = cycleVariant(state.activeVariant, state.variants)
       void input.host.preferences.saveVariant(model, state.activeVariant)
+      syncInline()
       return {
         status: state.activeVariant ? `variant ${state.activeVariant}` : "variant default",
         modelLabel: formatModelLabel(model, state.activeVariant, state.providers),
@@ -309,6 +343,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     },
     onAgentSelect: (agent) => {
       state.agent = agent
+      syncInline()
     },
     onModelSelect: async (model) => {
       if (state.model?.providerID === model.providerID && state.model.modelID === model.modelID) {
@@ -337,6 +372,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         return
       }
 
+      syncInline()
       return {
         modelLabel: formatModelLabel(model, state.activeVariant, state.providers),
         status: `model ${model.modelID}`,
@@ -361,6 +397,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       if (!state.model) state.model = model
       state.activeVariant = variant
       void input.host.preferences.saveVariant(model, state.activeVariant)
+      syncInline()
       return {
         status: state.activeVariant ? `variant ${state.activeVariant}` : "variant default",
         modelLabel: formatModelLabel(model, state.activeVariant, state.providers),
@@ -406,6 +443,74 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
   await tuiConfigTask
   const thinking = () => configState.current.thinking === "show"
   const footer = shell.footer
+  const syncInline = () => {
+    footer.setInlineRoute?.(
+      state.sessionID
+        ? { type: "session", sessionID: state.sessionID }
+        : { type: "home", location: state.location },
+    )
+    footer.setInlineSelection?.({
+      agent: state.agent,
+      model: state.model ?? state.defaultModel,
+      variant: state.activeVariant,
+    })
+  }
+  inlineHooks.selection = (selection) => {
+    let changed = false
+    if (selection.agent && selection.agent !== state.agent) {
+      state.agent = selection.agent
+      footer.event({ type: "agent", agent: state.agent })
+      changed = true
+    }
+    if (selection.model && selection.model !== state.model) {
+      if (state.model?.providerID !== selection.model.providerID || state.model.modelID !== selection.model.modelID) {
+        state.model = selection.model
+        state.variants = variantsFor(state.providers, selection.model)
+        state.activeVariant = resolveVariant(selection.variant, undefined, undefined, state.variants)
+        footer.event({
+          type: "model",
+          model: formatModelLabel(selection.model, state.activeVariant, state.providers),
+          selection: selection.model,
+        })
+        footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
+        changed = true
+      }
+    }
+    if ("variant" in selection && selection.variant !== state.activeVariant) {
+      state.activeVariant = selection.variant
+      const model = state.model ?? state.defaultModel
+      if (model) void input.host.preferences.saveVariant(model, selection.variant)
+      footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
+      if (model)
+        footer.event({
+          type: "model",
+          model: formatModelLabel(model, state.activeVariant, state.providers),
+          selection: model,
+        })
+      changed = true
+    }
+    if (changed) syncInline()
+  }
+  inlineHooks.config = (next) => {
+    void handleConfigChange(next)
+  }
+  inlineHooks.title = (title) => {
+    if (!title || title === state.sessionTitle) return
+    state.sessionTitle = title
+    shell.setTitle(title)
+  }
+  inlineHooks.location = (location) => {
+    if (location.directory === state.location.directory && location.workspaceID === state.location.workspaceID) return
+    state.location = location
+    syncInline()
+    void requestCatalogRefresh()
+  }
+  inlineHooks.insert = (prompt) => {
+    footer.appendPrompt?.(prompt)
+  }
+  inlineHooks.clear = () => {
+    footer.appendPrompt?.({ text: "" })
+  }
   const firstPaint = footer.idle().catch(() => {})
   const offRuntimeClose = footer.onClose(() => {
     state.demo?.interrupt()
@@ -463,7 +568,10 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         state.model = next.model
         state.activeVariant = next.variant
         footer.event({ type: "agent", agent: state.agent })
-        if (!next.resume) return
+        if (!next.resume) {
+          syncInline()
+          return
+        }
         const resumed = await resolveSessionInfo(state.sdk, next.sessionID, next.model, runtimeController.signal)
         if (footer.isClosed || runtimeController.signal.aborted) return
         session.first = resumed.first
@@ -478,6 +586,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         session.variant = state.activeVariant
         footer.event({ type: "history", history: resumed.history })
         footer.event({ type: "first", first: resumed.first })
+        syncInline()
         if (footer.isClosed || runtimeController.signal.aborted) return
         await shell.resetForReplay()
       })
@@ -627,6 +736,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         model: formatModelLabel(model, state.activeVariant, state.providers),
         selection: model,
       })
+    syncInline()
   }
 
   let catalogRefresh:
@@ -790,10 +900,11 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         readTextFile: input.host.files.readText,
         location: state.location,
         sessionID: state.sessionID,
-        thinking: thinking(),
-        tools: configState.current.tools === "show",
-        replay: input.replay,
-        replayLimit: input.replayLimit,
+        thinking,
+        tools: () => configState.current.tools !== "hide",
+        toolsCollapsed: () => configState.current.tools === "collapsed",
+        replay: replayEnabled(),
+        replayLimit: replayLimit(),
         footer,
         onCommit: rememberLocal,
         onSessionTitle: (title) => {
@@ -868,6 +979,267 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     footer.append(commit)
   }
 
+  let includeFiles = true
+
+  function replayEnabled() {
+    return input.replayOverride ?? configState.full?.mini?.replay ?? input.replay ?? true
+  }
+
+  function replayLimit() {
+    if (configState.full?.mini?.scrollback === "full") return Number.POSITIVE_INFINITY
+    return input.replayLimit ?? configState.full?.mini?.replay_limit
+  }
+
+  function configTranscriptKey(config: Config.Resolved | undefined) {
+    if (!config) return ""
+    return JSON.stringify({
+      theme: [config.theme?.name, config.theme?.mode, config.mini?.mono],
+      mini: [
+        config.mini?.thinking,
+        config.mini?.tools,
+        config.mini?.shell_output,
+        config.mini?.turn_summary,
+        config.mini?.scrollback,
+        config.mini?.grouping,
+        config.mini?.markdown,
+        config.mini?.tps,
+        config.mini?.replay_limit,
+        config.mini?.replay,
+      ],
+      session: [config.session?.markdown, config.session?.tps],
+    })
+  }
+
+  let replayTask: Promise<void> | undefined
+  let replayQueued = false
+
+  async function replayHistory() {
+    if (!state.sessionID || footer.isClosed || !replayEnabled()) return
+    if (state.switching) await state.switching.catch(() => {})
+    await footer.idle().catch(() => {})
+    if (footer.isClosed) return
+    await state.stream?.then((item) => item.handle.close()).catch(() => {})
+    state.stream = undefined
+    state.localRows = []
+    await shell.resetForReplay()
+    await ensureStream()
+  }
+
+  function requestReplay() {
+    if (footer.isClosed) return
+    replayQueued = true
+    if (replayTask) return
+    const task = (async () => {
+      while (replayQueued && !footer.isClosed) {
+        replayQueued = false
+        await replayHistory()
+      }
+    })()
+    replayTask = task
+    void task
+      .catch(() => {})
+      .finally(() => {
+        if (replayTask === task) replayTask = undefined
+        if (replayQueued && !footer.isClosed) requestReplay()
+      })
+  }
+
+  async function handleConfigChange(next: Config.Resolved) {
+    const previous = configState.full
+    configState.full = next
+    configState.current = resolveMiniSettings(next)
+    await Promise.resolve(footer.setConfig?.(next)).catch(() => {})
+    if (!previous || footer.isClosed || !state.sessionID) return
+    if (!replayEnabled()) return
+    if (configTranscriptKey(previous) === configTranscriptKey(next)) return
+    requestReplay()
+  }
+
+  const sessionDrafts = new Map<string, RunPrompt>()
+  const saveCurrentDraft = () => {
+    const id = state.sessionID
+    if (!id || id === "dummy") return
+    const draft = footer.getPrompt?.()
+    if (draft && (draft.text.trim() || draft.parts.length > 0)) sessionDrafts.set(id, draft)
+    else sessionDrafts.delete(id)
+  }
+
+  const startFreshSession = async (location?: LocationRef) => {
+    if (!input.createSession) throw new Error("New sessions are unavailable")
+    saveCurrentDraft()
+    await state.switching?.catch(() => {})
+    const switching = (async () => {
+      const created = await input.createSession!(
+        state.sdk,
+        {
+          location:
+            location ??
+            newSessionLocation(
+              configState.full?.session.new_location ?? (await tuiConfigTask).session.new_location,
+              input.directory,
+              state.location,
+            ),
+          agent: state.agent,
+          model: state.model,
+          variant: state.activeVariant,
+        },
+        runtimeController.signal,
+      )
+      if (!created.sessionID) throw new Error("Failed to create session")
+      await footer.idle().catch(() => {})
+      await state.stream?.then((item) => item.handle.close()).catch(() => {})
+      state.stream = undefined
+      state.session = undefined
+      state.selectSubagent = undefined
+      state.shown = false
+      state.sessionID = created.sessionID
+      state.sessionTitle = created.sessionTitle
+      shell.setTitle(state.sessionTitle)
+      state.agent = created.agent ?? state.agent
+      state.location = created.location
+      state.model = created.model
+      state.activeVariant = created.variant
+      footer.event({ type: "agent", agent: state.agent })
+      state.history = []
+      state.localRows = []
+      includeFiles = true
+      state.demo = input.demo ? await createDemo() : undefined
+      log?.write("session.new", { sessionID: state.sessionID })
+      footer.event({
+        type: "stream.subagent",
+        state: { tabs: [], details: {}, permissions: [], forms: [] },
+      })
+      footer.event({ type: "stream.view", view: { type: "prompt" } })
+      footer.event({ type: "queued.prompts", prompts: [] })
+      footer.event({
+        type: "stream.patch",
+        patch: { phase: "idle", usage: undefined, first: true, status: "", notice: "" },
+      })
+      if (state.model)
+        footer.event({
+          type: "model",
+          model: formatModelLabel(state.model, state.activeVariant, state.providers),
+          selection: state.model,
+        })
+      syncInline()
+      footer.append({
+        kind: "system",
+        text: `new session ${state.sessionID}`,
+        phase: "final",
+        source: "system",
+      })
+      footer.replacePrompt?.({ text: "", parts: [] })
+      await state.demo?.start()
+    })()
+    state.switching = switching
+    try {
+      await switching
+    } catch (error) {
+      footer.event({
+        type: "stream.patch",
+        patch: { phase: "idle", status: "failed to start new session" },
+      })
+      const commit = {
+        kind: "error",
+        text: errorMessage(error),
+        phase: "start",
+        source: "system",
+        messageID: SessionMessage.ID.create(),
+      } as const
+      rememberLocal(commit)
+      footer.append(commit)
+    } finally {
+      if (state.switching === switching) state.switching = undefined
+    }
+  }
+
+  const switchSession = async (sessionID: string) => {
+    if (!sessionID || sessionID === state.sessionID) return
+    await state.switching?.catch(() => {})
+    const switching = (async () => {
+      // Keep the previous draft only after the target session resolves, so a failed switch keeps the prompt intact.
+      const info = await state.sdk.session
+        .get({ sessionID }, { signal: runtimeController.signal })
+        .catch((error: unknown) => {
+          const message = errorMessage(error)
+          if (footer.inline) footer.inline.notify({ title: "Could not switch session", message, variant: "error" })
+          else footer.event({ type: "stream.patch", patch: { status: `failed to switch session: ${message}` } })
+          return undefined
+        })
+      if (!info || footer.isClosed) return
+      saveCurrentDraft()
+      await footer.idle().catch(() => {})
+      await state.stream?.then((item) => item.handle.close()).catch(() => {})
+      state.stream = undefined
+      state.session = undefined
+      state.selectSubagent = undefined
+      state.sessionID = info.id
+      state.sessionTitle = info.title
+      shell.setTitle(info.title)
+      state.agent = info.agent ?? state.agent
+      state.location = info.location as LocationRef
+      state.model = info.model ? { providerID: info.model.providerID, modelID: info.model.id } : state.model
+      state.variants = variantsFor(state.providers, state.model)
+      const resumed = await resolveSessionInfo(state.sdk, info.id, state.model, runtimeController.signal)
+      session.first = resumed.first
+      session.history = resumed.history
+      session.model = resumed.model
+      session.variant = resumed.variant
+      state.shown = !resumed.first
+      state.history = [...resumed.history]
+      state.model = state.model ?? resumed.model ?? state.defaultModel
+      state.variants = variantsFor(state.providers, state.model)
+      const saved = state.model ? await input.host.preferences.resolveVariant(state.model) : undefined
+      state.activeVariant = resolveVariant(info.model?.variant, resumed.variant, saved, state.variants)
+      state.localRows = []
+      includeFiles = true
+      footer.event({ type: "agent", agent: state.agent })
+      footer.event({ type: "history", history: state.history })
+      footer.event({ type: "first", first: resumed.first })
+      footer.event({ type: "queued.prompts", prompts: [] })
+      footer.event({
+        type: "stream.subagent",
+        state: { tabs: [], details: {}, permissions: [], forms: [] },
+      })
+      footer.event({ type: "stream.view", view: { type: "prompt" } })
+      footer.event({
+        type: "stream.patch",
+        patch: { phase: "idle", usage: undefined, first: resumed.first, status: "", notice: "" },
+      })
+      if (state.model)
+        footer.event({
+          type: "model",
+          model: formatModelLabel(state.model, state.activeVariant, state.providers),
+          selection: state.model,
+        })
+      footer.event({ type: "variants", variants: state.variants, current: state.activeVariant })
+      syncInline()
+      footer.replacePrompt?.(sessionDrafts.get(state.sessionID) ?? { text: "", parts: [] })
+      await shell.resetForReplay()
+      await ensureStream()
+      void requestCatalogRefresh()
+      log?.write("session.switch", { sessionID: state.sessionID })
+    })()
+    state.switching = switching
+    try {
+      await switching
+    } catch (error) {
+      const message = errorMessage(error)
+      if (footer.inline) footer.inline.notify({ title: "Could not switch session", message, variant: "error" })
+      else footer.event({ type: "stream.patch", patch: { status: `failed to switch session: ${message}` } })
+    } finally {
+      if (state.switching === switching) state.switching = undefined
+    }
+  }
+
+  inlineHooks.navigate = async (route) => {
+    if (route.type === "session") {
+      await switchSession(route.sessionID)
+      return
+    }
+    await startFreshSession(route.location)
+  }
+
   const runQueue = async () => {
     await firstPaint
     if (footer.isClosed) return
@@ -875,7 +1247,6 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
     if (footer.isClosed) return
     await modelTask
     if (footer.isClosed) return
-    let includeFiles = true
     if (state.demo) {
       await state.demo.start()
     }
@@ -924,92 +1295,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         const next = await ensureStream()
         await next.handle.waitForIdle()
       },
-      onNewSession: createSession
-        ? async () => {
-            try {
-              await state.switching?.catch(() => {})
-              const created = await createSession(
-                state.sdk,
-                {
-                  location: newSessionLocation(
-                    (await tuiConfigTask).session.new_location,
-                    input.directory,
-                    state.location,
-                  ),
-                  agent: state.agent,
-                  model: state.model,
-                  variant: state.activeVariant,
-                },
-                runtimeController.signal,
-              )
-              if (!created.sessionID) throw new Error("Failed to create session")
-              await footer.idle().catch(() => {})
-              await state.stream?.then((item) => item.handle.close()).catch(() => {})
-              state.stream = undefined
-              state.session = undefined
-              state.selectSubagent = undefined
-              state.shown = false
-              state.sessionID = created.sessionID
-              state.sessionTitle = created.sessionTitle
-              shell.setTitle(state.sessionTitle)
-              state.agent = created.agent ?? state.agent
-              state.location = created.location
-              state.model = created.model
-              state.activeVariant = created.variant
-              footer.event({ type: "agent", agent: state.agent })
-              state.history = []
-              state.localRows = []
-              includeFiles = true
-              state.demo = input.demo ? await createDemo() : undefined
-              log?.write("session.new", {
-                sessionID: state.sessionID,
-              })
-              footer.event({
-                type: "stream.subagent",
-                state: {
-                  tabs: [],
-                  details: {},
-                  permissions: [],
-                  forms: [],
-                },
-              })
-              footer.event({ type: "stream.view", view: { type: "prompt" } })
-              footer.event({ type: "queued.prompts", prompts: [] })
-              footer.event({
-                type: "stream.patch",
-                patch: {
-                  phase: "idle",
-                  usage: undefined,
-                  first: true,
-                },
-              })
-              footer.append({
-                kind: "system",
-                text: `new session ${state.sessionID}`,
-                phase: "final",
-                source: "system",
-              })
-              await state.demo?.start()
-            } catch (error) {
-              footer.event({
-                type: "stream.patch",
-                patch: {
-                  phase: "idle",
-                  status: "failed to start new session",
-                },
-              })
-              const commit = {
-                kind: "error",
-                text: errorMessage(error),
-                phase: "start",
-                source: "system",
-                messageID: SessionMessage.ID.create(),
-              } as const
-              rememberLocal(commit)
-              footer.append(commit)
-            }
-          }
-        : undefined,
+      onNewSession: createSession ? () => startFreshSession() : undefined,
       run: async (prompt, signal, admitted) => {
         if (state.demo && (await state.demo.prompt(prompt, signal))) {
           return
@@ -1097,9 +1383,11 @@ export async function runInteractiveDeferredMode(input: RunDeferredInput, deps?:
       files: input.files,
       initialInput: input.initialInput,
       replay: input.replay,
+      replayOverride: input.replayOverride,
       replayLimit: input.replayLimit,
       demo: input.demo,
       tuiConfig: input.tuiConfig,
+      resolvedConfig: input.resolvedConfig,
       config: input.config,
       reconnect: input.reconnect,
       resolveSession: input.target,

@@ -15,6 +15,7 @@ import { Service } from "@opencode/client/effect/service"
 import { OpenCode } from "@opencode/client/promise"
 import { findSession } from "../../session-target"
 import { errorMessage } from "../../util/error"
+import { resolve } from "@opencode/tui/config"
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
@@ -72,6 +73,56 @@ export default Runtime.handler(Commands, (input) =>
           ),
         catch: (cause) => new Error(errorMessage(cause)),
       })) !== undefined
+    const service = server.service
+    const fileSystem = yield* FileSystem.FileSystem
+    const runServicePromise = Effect.runPromiseWith(Context.make(FileSystem.FileSystem, fileSystem))
+    const context = yield* Effect.context<FileSystem.FileSystem>()
+    const runFork = Effect.runForkWith(context)
+    const runPromise = Effect.runPromiseWith(context)
+    if (!input.fullscreen) {
+      const { runMini, validateMiniTerminal } = yield* Effect.promise(() => import("../../mini"))
+      yield* Effect.promise(async () => validateMiniTerminal())
+      const global = yield* Global.Service
+      const resolved = resolve(yield* config.get(), {
+        terminalSuspend: process.platform !== "win32",
+      })
+      yield* Effect.promise(() =>
+        runMini({
+          server: {
+            endpoint: server.endpoint,
+            local: requestedServer === undefined,
+            reconnect: service ? (signal) => runServicePromise(service.reconnect(), { signal }) : undefined,
+            restart: service ? () => runServicePromise(service.restart()) : undefined,
+          },
+          continue: input.continue,
+          session: Option.getOrUndefined(input.session),
+          fork: input.fork,
+          model: Option.getOrUndefined(input.model),
+          agent: Option.getOrUndefined(input.agent),
+          prompt: Option.getOrUndefined(input.prompt),
+          replay: Option.getOrUndefined(input.replay) ?? resolved.mini?.replay ?? true,
+          replayLimit: Option.getOrUndefined(input.replayLimit) ?? resolved.mini?.replay_limit,
+          auto: input.auto || input.yolo || input.dangerouslySkipPermissions,
+          tuiConfig: resolved,
+          resolvedConfig: resolved,
+          config: {
+            path: config.path,
+            get: () => runPromise(config.get()) as never,
+            update: (update) => runServicePromise(config.update(update)) as never,
+          },
+          paths: {
+            home: global.home,
+            state: global.state,
+            log: global.log,
+            config: global.config,
+            data: global.data,
+            cache: global.cache,
+            tmp: global.tmp,
+          },
+        }),
+      )
+      return
+    }
     const updater = yield* Updater.Service
     let installing: string | undefined
     let latest: Updater.RunResult | undefined
@@ -99,12 +150,6 @@ export default Runtime.handler(Commands, (input) =>
       )
     preflight.loading()
     const npm = yield* Npm.Service
-    const fileSystem = yield* FileSystem.FileSystem
-    const runServicePromise = Effect.runPromiseWith(Context.make(FileSystem.FileSystem, fileSystem))
-    const context = yield* Effect.context<FileSystem.FileSystem>()
-    const runFork = Effect.runForkWith(context)
-    const runPromise = Effect.runPromiseWith(context)
-    const service = server.service
     const { run } = yield* Effect.promise(() => import("@opencode/tui"))
     yield* run({
       app: {

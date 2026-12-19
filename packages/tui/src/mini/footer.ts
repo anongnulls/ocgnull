@@ -34,9 +34,11 @@ import { RUN_SUBAGENT_PANEL_ROWS, footerPanelLayout } from "./footer.command"
 import { SUBAGENT_INSPECTOR_ROWS } from "./footer.subagent"
 import { TEXTAREA_MIN_ROWS, footerPromptLayout } from "./footer.prompt"
 import { RunFooterView } from "./footer.view"
+import { RunInlineRoot } from "./inline"
 import { monoSnapshot } from "./mono"
 import { RunScrollbackStream } from "./scrollback.surface"
 import { resolveRunTheme, type RunTheme } from "./theme"
+import { resolveMiniSettings } from "./runtime.boot"
 import { modelInfo } from "./variant.shared"
 import { entrySplash } from "./splash"
 import type {
@@ -48,6 +50,11 @@ import type {
   FooterState,
   FooterSubagentState,
   FooterView,
+  InlineController,
+  InlinePromptInput,
+  InlineRoute,
+  InlineSelection,
+  InlineSetup,
   FormCancel,
   FormReply,
   MiniSettingChange,
@@ -105,6 +112,8 @@ type RunFooterOptions = {
   onSubagentSelect?: (sessionID: string | undefined) => void
   onSubagentInterrupt?: (sessionID: string) => void
   subscribeThemeSignal: (listener: () => void) => () => void
+  inline?: InlineSetup
+  clipboard?: import("../context/clipboard").ClipboardService
 }
 
 export function resolveRunAgent(agents: RunAgent[], current: string | undefined) {
@@ -219,6 +228,18 @@ export class RunFooter implements FooterApi {
   private paletteRefreshQueued = false
   private themeRefreshTimeouts: NodeJS.Timeout[] = []
   private unsubscribeThemeSignal = () => {}
+  private inlineController: InlineController | undefined
+  private inlineTarget: Accessor<InlineRoute | undefined>
+  private setInlineTarget: Setter<InlineRoute | undefined>
+  private inlineSelectionTarget: Accessor<InlineSelection | undefined>
+  private setInlineSelectionTarget: Setter<InlineSelection | undefined>
+  private promptInsertSignal: Accessor<{ id: number; input: InlinePromptInput } | undefined>
+  private promptState: Accessor<import("./footer.prompt").PromptState | undefined>
+  private setPromptInsertSignal: Setter<{ id: number; input: InlinePromptInput } | undefined>
+  private promptInsertID = 0
+  private overlayOpen = false
+  private tuiConfig: Accessor<RunTuiConfig>
+  private setTuiConfig: Setter<RunTuiConfig>
 
   private createScrollback(wrote: boolean): RunScrollbackStream {
     return new RunScrollbackStream(this.renderer, this.theme(), {
@@ -231,8 +252,15 @@ export class RunFooter implements FooterApi {
       },
       shellOutput: () => this.miniSettings().shell_output === "show",
       mono: this.miniSettings().mono,
-      imagePreview: this.options.tuiConfig.session?.image_preview,
-      markdown: this.options.tuiConfig.session?.markdown,
+      imagePreview: this.options.inline ? false : this.tuiConfig().session?.image_preview,
+      markdown: () => {
+        const config = this.tuiConfig()
+        const value = this.miniSettings().markdown
+        if (config.mini?.markdown === undefined && config.session?.markdown !== undefined && value === "rendered") {
+          return config.session.markdown
+        }
+        return value
+      },
     })
   }
 
@@ -307,9 +335,23 @@ export class RunFooter implements FooterApi {
     const [miniSettings, setMiniSettings] = createSignal(options.miniSettings.current)
     this.miniSettings = miniSettings
     this.setMiniSettings = setMiniSettings
+    const [tuiConfig, setTuiConfig] = createSignal<RunTuiConfig>(options.tuiConfig)
+    this.tuiConfig = tuiConfig
+    this.setTuiConfig = setTuiConfig
     const [startup, setStartup] = createSignal(options.startup)
     this.startup = startup
     this.setStartup = setStartup
+    const [inlineTarget, setInlineTarget] = createSignal<InlineRoute | undefined>()
+    this.inlineTarget = inlineTarget
+    this.setInlineTarget = setInlineTarget
+    const [inlineSelectionTarget, setInlineSelectionTarget] = createSignal<InlineSelection | undefined>()
+    this.inlineSelectionTarget = inlineSelectionTarget
+    this.setInlineSelectionTarget = setInlineSelectionTarget
+    const [promptInsertSignal, setPromptInsertSignal] = createSignal<{ id: number; input: InlinePromptInput } | undefined>()
+    this.promptInsertSignal = promptInsertSignal
+    this.setPromptInsertSignal = setPromptInsertSignal
+    const [promptState, setPromptState] = createSignal<import("./footer.prompt").PromptState | undefined>()
+    this.promptState = promptState
     this.base = Math.max(1, renderer.footerHeight - TEXTAREA_MIN_ROWS)
     this.scrollback = this.createScrollback(options.wrote ?? false)
 
@@ -327,7 +369,7 @@ export class RunFooter implements FooterApi {
         createComponent(Keymap.Provider, {
           config: options.tuiConfig,
           get children() {
-            return createComponent(RunFooterView, {
+            const view = createComponent(RunFooterView, {
               directory: options.directory,
               state: footer.state,
               startup: footer.startup,
@@ -345,12 +387,16 @@ export class RunFooter implements FooterApi {
               variants: footer.variants,
               currentVariant: footer.currentVariant,
               theme: footer.theme,
-              tuiConfig: options.tuiConfig,
+              get tuiConfig() {
+                return footer.tuiConfig()
+              },
               get mono() {
                 return footer.miniSettings().mono
               },
               miniSettings: footer.miniSettings,
               history: footer.history,
+              promptInsert: footer.promptInsertSignal,
+              onInlineCommand: footer.handleInlineCommand,
               onSubmit: footer.handlePrompt,
               onPermissionReply: footer.handlePermissionReply,
               onFormReply: footer.handleFormReply,
@@ -375,6 +421,22 @@ export class RunFooter implements FooterApi {
               onMiniSettingChange: footer.handleMiniSettingChange,
               onSubagentSelect: options.onSubagentSelect,
               onSubagentInterrupt: options.onSubagentInterrupt,
+              onComposer: (state) => setPromptState(() => state),
+              inline: !!options.inline,
+            })
+            if (!options.inline) return view
+            return createComponent(RunInlineRoot, {
+              setup: options.inline,
+              renderer,
+              clipboard: options.clipboard,
+              targetRoute: footer.inlineTarget,
+              targetSelection: footer.inlineSelectionTarget,
+              onController: (controller: InlineController | undefined) => {
+                footer.inlineController = controller
+              },
+              get children() {
+                return view
+              },
             })
           },
         }),
@@ -406,6 +468,75 @@ export class RunFooter implements FooterApi {
     return this.closed || this.isGone
   }
 
+  public get inline(): InlineController | undefined {
+    return this.inlineController
+  }
+
+  public setInlineRoute(route: InlineRoute | undefined): void {
+    this.setInlineTarget(route)
+  }
+
+  public setInlineSelection(selection: InlineSelection | undefined): void {
+    this.setInlineSelectionTarget(selection)
+  }
+
+  public setOverlay(open: boolean): void {
+    if (this.overlayOpen === open) return
+    this.overlayOpen = open
+    this.applyHeight()
+  }
+
+  public appendPrompt(input: InlinePromptInput): void {
+    this.setPromptInsertSignal({ id: ++this.promptInsertID, input })
+  }
+
+  public getPrompt(): RunPrompt | undefined {
+    return this.promptState()?.current()
+  }
+
+  public replacePrompt(prompt: RunPrompt): void {
+    const state = this.promptState()
+    if (!state) {
+      this.setPromptInsertSignal({ id: ++this.promptInsertID, input: { prompt } })
+      return
+    }
+    state.replacePrompt(prompt)
+  }
+
+  public async setConfig(config: import("../config").Config.Resolved): Promise<void> {
+    if (this.isClosed) return
+    const settings = resolveMiniSettings(config)
+    this.setTuiConfig(config)
+    this.setMiniSettings(settings)
+    this.scrollback.setMarkdown(() => this.miniSettings().markdown)
+    const theme = await resolveRunTheme(this.renderer, config.theme, settings.mono, this.options.appearance)
+    if (this.isGone || this.isClosed) {
+      theme.block.syntax?.destroy()
+      return
+    }
+    if (theme === this.theme()) {
+      theme.block.syntax?.destroy()
+      return
+    }
+    this.flush()
+    this.flushing = this.flushing.then(async () => {
+      if (this.isGone || this.isClosed) {
+        theme.block.syntax?.destroy()
+        return
+      }
+      await this.scrollback.setMono(settings.mono)
+      batch(() => {
+        this.applyTheme(theme)
+        this.options.onMonoChange?.(settings.mono)
+      })
+    })
+    await this.flushing
+  }
+
+  private handleInlineCommand = (name: string, args: string): boolean | Promise<boolean> => {
+    return this.inlineController?.command(name, args) ?? false
+  }
+
   private get isGone(): boolean {
     return this.destroyed || this.renderer.isDestroyed
   }
@@ -427,6 +558,10 @@ export class RunFooter implements FooterApi {
     return () => {
       this.closes.delete(fn)
     }
+  }
+
+  public setGoal(goal?: string): void {
+    this.patch({ goal })
   }
 
   public event(next: FooterEvent): void {
@@ -555,6 +690,7 @@ export class RunFooter implements FooterApi {
           : prev.interrupt,
       exit:
         typeof next.exit === "number" && Number.isFinite(next.exit) ? Math.max(0, Math.floor(next.exit)) : prev.exit,
+      goal: "goal" in next ? next.goal : prev.goal,
     }
 
     if (state.phase === "idle") {
@@ -750,13 +886,15 @@ export class RunFooter implements FooterApi {
               : route === "subagent"
                 ? this.base + SUBAGENT_INSPECTOR_ROWS
                 : prompt.padding * 2 + 1 + this.rows
-    const height = Math.max(
-      1,
-      Math.min(
-        desired + (this.startup() ? 1 : 0),
-        this.renderer.terminalHeight - (type === "prompt" && route === "composer" ? 1 : 0),
-      ),
-    )
+    const height = this.overlayOpen
+      ? Math.max(1, this.renderer.terminalHeight)
+      : Math.max(
+          1,
+          Math.min(
+            desired + (this.startup() ? 1 : 0),
+            this.renderer.terminalHeight - (type === "prompt" && route === "composer" ? 1 : 0),
+          ),
+        )
 
     if (height !== this.renderer.footerHeight) {
       this.renderer.footerHeight = height
@@ -916,7 +1054,7 @@ export class RunFooter implements FooterApi {
         this.setNotice("settings updated")
         return
       }
-      const theme = await resolveRunTheme(this.renderer, this.options.tuiConfig.theme, settings.mono, this.options.appearance)
+      const theme = await resolveRunTheme(this.renderer, this.tuiConfig().theme, settings.mono, this.options.appearance)
       this.flush()
       this.flushing = this.flushing.then(async () => {
         if (this.isClosed) {
@@ -1043,7 +1181,7 @@ export class RunFooter implements FooterApi {
   private handlePalette = (): Promise<void> | undefined => {
     if (this.isGone || this.paletteRefreshRunning) return
     const mono = this.miniSettings().mono
-    return resolveRunTheme(this.renderer, this.options.tuiConfig.theme, mono, this.options.appearance).then((theme) => {
+    return resolveRunTheme(this.renderer, this.tuiConfig().theme, mono, this.options.appearance).then((theme) => {
       this.flushing = this.flushing
         .then(() => {
           if (this.isGone || mono !== this.miniSettings().mono) {

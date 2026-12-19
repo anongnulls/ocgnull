@@ -11,7 +11,9 @@ import { Env } from "./env"
 export type MiniCommandInput = {
   server: {
     endpoint: Endpoint
+    local?: boolean
     reconnect?: (signal: AbortSignal) => Promise<Endpoint>
+    restart?: () => Promise<void>
   }
   continue?: boolean
   session?: string
@@ -22,9 +24,19 @@ export type MiniCommandInput = {
   replay?: boolean
   replayLimit?: number
   demo?: boolean
+  auto?: boolean
   tuiConfig?: MiniFrontendInput["tuiConfig"]
+  resolvedConfig?: MiniFrontendInput["resolvedConfig"]
   config?: MiniFrontendInput["config"]
-  paths: { home: string; state: string; log: string }
+  paths: {
+    home: string
+    state: string
+    log: string
+    config?: string
+    data?: string
+    cache?: string
+    tmp?: string
+  }
 }
 
 type Model = MiniFrontendInput["model"]
@@ -40,6 +52,12 @@ export async function runMini(input: MiniCommandInput) {
       const directory = process.cwd()
       const connection = createMiniConnection(input.server)
       const sdk = connection.sdk
+      const make = (endpoint: Endpoint) =>
+        OpenCode.make({
+          baseUrl: endpoint.url,
+          headers: Service.headers(endpoint),
+          fetch: noTimeoutFetch,
+        })
       const environment = input.server.reconnect ? Env.session() : undefined
       const requested = parseModel(input.model)
       const model = requested ? { providerID: requested.providerID, modelID: requested.id } : undefined
@@ -109,8 +127,35 @@ export async function runMini(input: MiniCommandInput) {
           resume: false,
         }))
       const frontend = await frontendTask
+      const headers = Service.headers(input.server.endpoint)
+      const server = {
+        url: input.server.endpoint.url,
+        headers,
+        local: input.server.local,
+        service:
+          input.server.reconnect || input.server.restart
+            ? {
+                reconnect: async (signal: AbortSignal) => {
+                  if (!input.server.reconnect) throw new Error("Server reconnection is unavailable")
+                  const endpoint = await input.server.reconnect(signal)
+                  return {
+                    api: make(endpoint),
+                    url: endpoint.url,
+                    headers: Service.headers(endpoint),
+                  }
+                },
+                restart: input.server.restart,
+              }
+            : undefined,
+      }
       return frontend.runMiniFrontend({
-        host: createMiniHost({ terminal, directory, paths: input.paths }),
+        host: createMiniHost({
+          terminal,
+          directory,
+          paths: input.paths,
+          server,
+          auto: input.auto,
+        }),
         sdk,
         directory,
         target: resolveTarget,
@@ -125,6 +170,7 @@ export async function runMini(input: MiniCommandInput) {
         replayLimit: input.replayLimit,
         demo: input.demo,
         tuiConfig: input.tuiConfig,
+        resolvedConfig: input.resolvedConfig,
         config: input.config,
       })
     })

@@ -213,8 +213,8 @@ export const Info = Schema.Struct({
       thinking: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
         description: "Show or hide model reasoning",
       }),
-      tools: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide tool calls and the assistant text that precedes them",
+      tools: Schema.optional(Schema.Literals(["show", "collapsed", "hide"])).annotate({
+        description: "Show, collapse, or hide tool calls and the assistant text that precedes them",
       }),
       shell_output: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
         description: "Show or hide raw shell tool output",
@@ -239,6 +239,18 @@ export const Info = Schema.Struct({
       }),
       replay_limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
         description: "Maximum number of newest messages restored during replay",
+      }),
+      scrollback: Schema.optional(Schema.Literals(["windowed", "full"])).annotate({
+        description: "Replay window: windowed loads newest messages; full loads entire session history",
+      }),
+      grouping: Schema.optional(Schema.Literals(["auto", "none"])).annotate({
+        description: "Group related exploration and instruction runs in inline history",
+      }),
+      markdown: Schema.optional(Schema.Literals(["rendered", "source"])).annotate({
+        description: "Inline Markdown rendering; falls back to session.markdown when absent",
+      }),
+      tps: Schema.optional(Schema.Boolean).annotate({
+        description: "Show output tokens per second; falls back to session.tps when absent",
       }),
     }),
   ).annotate({ description: "Mini transcript presentation settings" }),

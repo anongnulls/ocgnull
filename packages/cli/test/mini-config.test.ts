@@ -40,6 +40,9 @@ test("mini handler passes resolved CLI keybinds to the runtime", async () => {
   try {
     await Effect.runPromise(
       handler({
+        auto: false,
+        yolo: false,
+        dangerouslySkipPermissions: false,
         continue: false,
         session: Option.none(),
         fork: false,
@@ -49,6 +52,7 @@ test("mini handler passes resolved CLI keybinds to the runtime", async () => {
         agent: Option.none(),
         prompt: Option.none(),
         demo: false,
+        fullscreen: false,
       }).pipe(
         Effect.provideService(Server, Option.some(server.url.toString())),
         Effect.provide(Config.layer),

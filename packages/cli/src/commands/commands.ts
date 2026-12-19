@@ -90,6 +90,28 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       Flag.optional,
     ),
     prompt: Flag.String("prompt").pipe(Flag.withAlias("p"), Flag.withDescription("Prompt to use"), Flag.optional),
+    fullscreen: Flag.Boolean("fullscreen").pipe(
+      Flag.withDescription("Use the retained fullscreen TUI instead of the default inline TUI"),
+      Flag.withDefault(false),
+    ),
+    fork: Flag.Boolean("fork").pipe(
+      Flag.withDescription("Fork the session when continuing"),
+      Flag.withDefault(false),
+    ),
+    replay: Flag.Boolean("replay").pipe(
+      Flag.withDescription("Restore session history on resume and resize (disable with --no-replay)"),
+      Flag.optional,
+    ),
+    replayLimit: Flag.Int("replay-limit").pipe(
+      Flag.withDescription("Limit replay to the newest N messages (default: 200)"),
+      Flag.optional,
+    ),
+    model: Flag.String("model").pipe(
+      Flag.withAlias("m"),
+      Flag.withDescription("Model to use in the format provider/model"),
+      Flag.optional,
+    ),
+    agent: Flag.String("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),
   },
   commands: [
     Spec.make("upgrade", {
@@ -386,6 +408,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       description: "Start the minimal interactive interface",
       globalFlags: ServerFlags,
       params: {
+        ...PermissionParams,
         continue: Flag.Boolean("continue").pipe(
           Flag.withAlias("c"),
           Flag.withDescription("Continue the last session"),
@@ -416,6 +439,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         agent: Flag.String("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),
         prompt: Flag.String("prompt").pipe(Flag.withAlias("p"), Flag.withDescription("Prompt to use"), Flag.optional),
         demo: Flag.Boolean("demo").pipe(Flag.withDefault(false), Flag.withHidden),
+        fullscreen: Flag.Boolean("fullscreen").pipe(Flag.withDefault(false), Flag.withHidden),
       },
     }),
     Spec.make("run", {

@@ -102,7 +102,7 @@ export class RunScrollbackStream {
   private shellOutput: () => boolean
   private mono: boolean
   private imagePreview: boolean
-  private markdown: ScrollbackOptions["markdown"]
+  private markdown: ScrollbackOptions["markdown"] | (() => ScrollbackOptions["markdown"])
   private destroyed = false
   private pendingThemes: RunTheme[] = []
   private pendingStyles: SyntaxStyle[] = []
@@ -117,7 +117,7 @@ export class RunScrollbackStream {
       shellOutput?: () => boolean
       mono?: boolean
       imagePreview?: boolean
-      markdown?: ScrollbackOptions["markdown"]
+      markdown?: ScrollbackOptions["markdown"] | (() => ScrollbackOptions["markdown"])
     } = {},
   ) {
     this.markdown = options.markdown
@@ -138,6 +138,10 @@ export class RunScrollbackStream {
   }
 
   private onThemeRelease: ((theme: RunTheme) => void) | undefined
+
+  public setMarkdown(markdown: ScrollbackOptions["markdown"] | (() => ScrollbackOptions["markdown"])) {
+    this.markdown = markdown
+  }
 
   public async setMono(mono: boolean): Promise<void> {
     if (this.mono === mono) return
@@ -493,7 +497,11 @@ export class RunScrollbackStream {
       return
     }
 
-    const body = entryBody(commit, { shellOutput: this.shellOutput(), mono: this.mono, markdown: this.markdown })
+    const body = entryBody(commit, {
+      shellOutput: this.shellOutput(),
+      mono: this.mono,
+      markdown: typeof this.markdown === "function" ? this.markdown() : this.markdown,
+    })
     if (body.type === "none") {
       if (entryDone(commit)) {
         this.markRendered(await this.finishActive(false))

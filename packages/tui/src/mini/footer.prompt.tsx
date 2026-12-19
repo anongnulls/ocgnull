@@ -44,6 +44,7 @@ import {
   EXIT_COMMANDS,
   isExitCommand,
   isCompactCommand,
+  isClearCommand,
   localSlashAction,
   type LocalSlashAction,
   mentionTriggerIndex,
@@ -53,6 +54,7 @@ import {
   promptCopy,
   pushPromptHistory,
 } from "./prompt.shared"
+import { INLINE_SLASH_COMMANDS, lookupInlineCommand } from "./commands"
 import { parseFileLineRange, parseSlashHead, stripFileLineRange } from "../prompt/parse"
 import { Keymap } from "../context/keymap"
 import { realignEditorPromptParts, resolveEditorSlashValue } from "./prompt.editor"
@@ -115,6 +117,7 @@ type SlashOption = RunFooterMenuItem & {
   name: string
   aliases?: string[]
   action?: "editor" | "settings" | "model" | "agent" | "variant"
+  inlineCatalog?: boolean
 }
 
 type PromptOption = Auto | SlashOption
@@ -152,6 +155,7 @@ type PromptInput = {
   onModel: () => void
   onAgent: () => void
   onVariant: () => void
+  onInlineCommand?: (name: string, args: string) => boolean | Promise<boolean>
   onRows: (rows: number) => void
   onStatus: (text: string) => void
 }
@@ -176,6 +180,7 @@ export type PromptState = {
   onSizeChange: () => void
   current: () => RunPrompt
   replacePrompt: (prompt: RunPrompt, cursor?: number) => void
+  insertPreset: (input: { text?: string; skill?: string; mode?: "normal" | "shell"; prompt?: RunPrompt; append?: boolean }) => void
   bind: (area?: TextareaRenderable) => void
 }
 
@@ -561,6 +566,17 @@ export function createPromptState(input: PromptInput): PromptState {
         description: "switch model variant",
       } satisfies SlashOption,
       { kind: "slash", name: "new", display: "/new", description: "start a new session" } satisfies SlashOption,
+      ...INLINE_SLASH_COMMANDS.map(
+        (item) =>
+          ({
+            kind: "slash",
+            name: item.name,
+            aliases: item.aliases ? [...item.aliases] : undefined,
+            display: `/${item.name}`,
+            description: item.description,
+            inlineCatalog: true,
+          }) satisfies SlashOption,
+      ),
       {
         kind: "slash",
         name: "compact",
@@ -587,7 +603,11 @@ export function createPromptState(input: PromptInput): PromptState {
             }) satisfies SlashOption,
         ),
       ...builtins,
-    ].sort((a, b) => a.display.localeCompare(b.display))
+    ].sort((a, b) => {
+      const left = a.kind === "slash" && "inlineCatalog" in a && a.inlineCatalog ? `\uffff${a.display}` : a.display
+      const right = b.kind === "slash" && "inlineCatalog" in b && b.inlineCatalog ? `\uffff${b.display}` : b.display
+      return left.localeCompare(right)
+    })
     if (!shell()) return entries
     return entries.filter((item) => !("action" in item && item.action && SHELL_HIDDEN_SLASH_ACTIONS.has(item.action)))
   })
@@ -1112,6 +1132,13 @@ export function createPromptState(input: PromptInput): PromptState {
           return
         }
         cancelAutocomplete()
+        if (input.onInlineCommand) {
+          const action = next.action
+          void Promise.resolve(input.onInlineCommand(next.name, "")).then((handled) => {
+            if (!handled) runLocalSlashAction(action)
+          })
+          return
+        }
         runLocalSlashAction(next.action)
         return
       }
@@ -1123,7 +1150,7 @@ export function createPromptState(input: PromptInput): PromptState {
 
       const cursor = area.cursorOffset
       const head = parseSlashHead(area.plainText)
-      const local = !shell() && (next.name === "new" || isExitCommand(`/${next.name}`))
+      const local = !shell() && (next.name === "new" || next.name === "clear" || isExitCommand(`/${next.name}`))
       const separator = !shell() && !local && head && /\s/.test(area.plainText[head.end] ?? "") ? "" : " "
       const text = `/${next.name}${separator}`
       const trigger = at()
@@ -1445,11 +1472,35 @@ export function createPromptState(input: PromptInput): PromptState {
     }
 
     const command = next.mode === "shell" ? undefined : selectedCommand(next.text, next.command)
+    if (!command && next.mode !== "shell" && input.onInlineCommand) {
+      const head = parseSlashHead(next.text)
+      const inline = head ? lookupInlineCommand(head.name) : undefined
+      const localName = localSlashAction(next.text)
+      if (inline?.promptAction === "editor") {
+        resetDraft()
+        void openEditor({ value: resolveEditorSlashValue(next.text) })
+        return
+      }
+      if ((inline && !inline.server) || localName) {
+        if (delivery === "queue") {
+          input.onStatus("this prompt cannot be queued")
+          return
+        }
+        const name = head!.name
+        const args = head?.arguments ?? ""
+        resetDraft()
+        void Promise.resolve(input.onInlineCommand(name, args)).then((handled) => {
+          if (!handled) input.onStatus(`command unavailable: /${name}`)
+        })
+        return
+      }
+    }
     const local = command || next.mode === "shell" ? undefined : localSlashAction(next.text)
     if (
       delivery === "queue" &&
       (next.mode === "shell" ||
         isNewCommand(next.text) ||
+        isClearCommand(next.text) ||
         isCompactCommand(next.text) ||
         isExitCommand(next.text) ||
         local !== undefined)
@@ -1603,6 +1654,74 @@ export function createPromptState(input: PromptInput): PromptState {
       return promptCopy(draft)
     },
     replacePrompt: restore,
+    insertPreset(value) {
+      if (value.prompt) {
+        restore(value.prompt)
+        return
+      }
+      if (value.skill) {
+        const text = `@${value.skill}`
+        const current = promptCopy(draft)
+        const start = area && !area.isDestroyed ? area.cursorOffset : measure(current.text)
+        const prefix = current.text.slice(0, start)
+        const suffix = current.text.slice(start)
+        const needsSpace = prefix.length > 0 && !/\s$/.test(prefix)
+        const insertion = `${needsSpace ? " " : ""}${text}${suffix.startsWith(" ") || suffix.length === 0 ? " " : ""}`
+        const shift = needsSpace ? 1 : 0
+        const nextText = prefix + insertion + suffix
+        const partStart = start + shift
+        const partEnd = partStart + text.length
+        const parts = [
+          ...current.parts.map((part) => {
+            if (part.type === "file" && part.source?.text) {
+              const range = part.source.text
+              if (range.start >= start)
+                return {
+                  ...part,
+                  source: {
+                    ...part.source,
+                    text: {
+                      ...range,
+                      start: range.start + insertion.length,
+                      end: range.end + insertion.length,
+                    },
+                  },
+                }
+            }
+            if (part.type !== "file" && part.source) {
+              if (part.source.start >= start)
+                return {
+                  ...part,
+                  source: {
+                    ...part.source,
+                    start: part.source.start + insertion.length,
+                    end: part.source.end + insertion.length,
+                  },
+                }
+            }
+            return part
+          }),
+          {
+            type: "skill" as const,
+            id: value.skill,
+            source: { start: partStart, end: partEnd, value: text },
+          },
+        ]
+        restore({ ...current, text: nextText, parts })
+        if (area && !area.isDestroyed) {
+          area.cursorOffset = partEnd + (suffix.startsWith(" ") || suffix.length === 0 ? 1 : 0)
+        }
+        return
+      }
+      if (value.text !== undefined) {
+        if (value.append) {
+          const current = promptCopy(draft)
+          restore({ ...current, text: current.text + value.text })
+          return
+        }
+        restore({ text: value.text, parts: [], ...(value.mode === "shell" ? { mode: "shell" as const } : {}) })
+      }
+    },
     bind,
   }
 }

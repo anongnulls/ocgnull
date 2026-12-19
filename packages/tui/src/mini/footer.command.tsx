@@ -29,6 +29,7 @@ import type {
   RunProvider,
 } from "./types"
 import { matchMiniVerbosity, verbosityChange, verbosityLabel } from "./verbosity"
+import { INLINE_COMMANDS } from "./commands"
 
 type PanelEntry = RunFooterMenuItem & {
   category: string
@@ -511,9 +512,46 @@ export function RunCommandMenuBody(props: {
           ]
         : []),
     ]
+    const represented = new Set([
+      "editor",
+      "status",
+      "compact",
+      "new",
+      "model",
+      "models",
+      "agent",
+      "agents",
+      "variant",
+      "variants",
+      "thinking",
+      "effort",
+      "settings",
+      "opencode.settings",
+      "exit",
+      "quit",
+      "q",
+    ])
+    const catalog: CommandEntry[] = INLINE_COMMANDS.filter((item) => !represented.has(item.name)).map(
+      (item) => ({
+        action: "slash" as const,
+        category: "System",
+        name: item.name,
+        display: item.description,
+        footer: `/${item.name}`,
+        keywords: [
+          item.id,
+          item.name,
+          ...(item.aliases ?? []),
+          item.usage ?? "",
+          item.description,
+          "inline command",
+        ].join(" "),
+      }),
+    )
     return [
       ...session,
       ...agent,
+      ...catalog,
       {
         action: "clear",
         category: "System",
@@ -794,10 +832,57 @@ export function RunSettingsBody(props: {
       keywords: `work spinner animation ${props.settings().work_spinner}`,
       key: "work_spinner",
     },
+    {
+      category: "Transcript",
+      display: "History scrollback",
+      footer: saving() === "scrollback" ? "saving" : props.settings().scrollback,
+      footerTone: saving() === "scrollback" ? "running" : "selection",
+      keywords: `history scrollback replay windowed full ${props.settings().scrollback}`,
+      key: "scrollback",
+    },
+    {
+      category: "Transcript",
+      display: "Group related activity",
+      footer: saving() === "grouping" ? "saving" : props.settings().grouping,
+      footerTone: saving() === "grouping" ? "running" : "selection",
+      keywords: `grouping group exploration activity ${props.settings().grouping}`,
+      key: "grouping",
+    },
+    {
+      category: "Transcript",
+      display: "Markdown",
+      footer: saving() === "markdown" ? "saving" : props.settings().markdown,
+      footerTone: saving() === "markdown" ? "running" : "selection",
+      keywords: `markdown rendered source ${props.settings().markdown}`,
+      key: "markdown",
+    },
+    {
+      category: "Transcript",
+      display: "Tokens per second",
+      footer: saving() === "tps" ? "saving" : props.settings().tps ? "on" : "off",
+      footerTone: saving() === "tps" ? "running" : "selection",
+      keywords: `tps tokens per second speed ${props.settings().tps ? "on" : "off"}`,
+      key: "tps",
+    },
   ])
   const change = (item: SettingEntry, direction = 1) => {
     if (saving()) return
     const spinners = Config.MiniWorkSpinner.literals
+    const choices: Partial<Record<keyof MiniSettings, readonly (string | boolean)[]>> = {
+      thinking: ["show", "hide"],
+      tools: ["show", "collapsed", "hide"],
+      shell_output: ["show", "hide"],
+      turn_summary: ["show", "hide"],
+      footer: ["show", "hide"],
+      splash: ["show", "hide"],
+      mono: [false, true],
+      scrollback: ["windowed", "full"],
+      grouping: ["auto", "none"],
+      markdown: ["rendered", "source"],
+      tps: [false, true],
+    }
+    const options = item.key === "verbosity" ? undefined : choices[item.key]
+    const current = item.key === "verbosity" ? undefined : props.settings()[item.key]
     const next: MiniSettingChange | undefined =
       item.key === "verbosity"
         ? verbosityChange(props.settings(), direction < 0 ? -1 : 1)
@@ -809,9 +894,12 @@ export function RunSettingsBody(props: {
                   (spinners.indexOf(props.settings().work_spinner) + direction + spinners.length) % spinners.length
                 ]!,
             }
-          : item.key === "mono"
-            ? { key: "mono", value: !props.settings().mono }
-            : { key: item.key, value: props.settings()[item.key] === "show" ? "hide" : "show" }
+          : options
+            ? {
+                key: item.key,
+                value: options[(options.indexOf(current as string | boolean) + direction + options.length) % options.length],
+              } as MiniSettingChange
+            : { key: item.key, value: current === "show" ? "hide" : "show" } as MiniSettingChange
     if (!next) return
     setSaving(item.key)
     void Promise.resolve(props.onChange(next))

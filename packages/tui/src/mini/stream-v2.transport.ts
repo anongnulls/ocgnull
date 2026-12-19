@@ -48,8 +48,9 @@ type StreamInput = {
   readTextFile?: (url: string) => Promise<string>
   location?: LocationRef
   sessionID: string
-  thinking: boolean
-  tools?: boolean
+  thinking: boolean | (() => boolean)
+  tools?: boolean | (() => boolean)
+  toolsCollapsed?: boolean | (() => boolean)
   replay?: boolean
   replayLimit?: number
   footer: FooterApi
@@ -485,6 +486,7 @@ async function resolveSelectedModel(
 }
 
 export async function createSessionTransport(input: StreamInput): Promise<SessionTransport> {
+  const showThinking = () => (typeof input.thinking === "function" ? input.thinking() : input.thinking)
   const controller = new AbortController()
   let sdk = input.sdk
   let generation = 0
@@ -546,7 +548,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
 
   const subagents = createSubagentTracker({
     sessionID: input.sessionID,
-    thinking: input.thinking,
+    thinking: showThinking,
     directory: input.location?.directory,
     signal: controller.signal,
     emit: () => {
@@ -724,7 +726,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     }
   }
 
-  const showTools = () => input.tools !== false
+  const showTools = () => (typeof input.tools === "function" ? input.tools() : input.tools !== false)
+  const collapsedTools = () =>
+    typeof input.toolsCollapsed === "function" ? input.toolsCollapsed() : input.toolsCollapsed === true
 
   const rememberToolMessage = (messageID: string) => {
     state.toolMessages.add(messageID)
@@ -789,7 +793,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           phase: "running",
           status: `running ${part.name}`,
         })
-      if (render && delta) write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
+      if (render && delta && !collapsedTools())
+        write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
       state.tools.set(key, { part, output, version, started: started || (render && ready) })
       return
     }
@@ -806,10 +811,17 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     const phase = toolFinalPhase(part)
-    if (part.state.status === "error" && delta)
+    if (part.state.status === "error" && delta && !collapsedTools())
       write([toolCommit(part, messageID, "progress", delta, input.location?.directory, version)])
     write([
-      toolCommit(part, messageID, phase, phase === "progress" ? delta : undefined, input.location?.directory, version),
+      toolCommit(
+        part,
+        messageID,
+        phase,
+        phase === "progress" && !collapsedTools() ? delta : undefined,
+        input.location?.directory,
+        version,
+      ),
       ...(network ? [network] : []),
       ...images,
     ])
@@ -918,7 +930,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (item.type === "reasoning") {
         const fragment = fragmentRef(message.id, "reasoning", reasoningOrdinal++)
         const update = state.fragments.project(fragment, item.text, render)
-        if (render && input.thinking && item.text.length > update.previous.length)
+        if (render && showThinking() && item.text.length > update.previous.length)
           write([
             {
               kind: "reasoning",
@@ -1316,7 +1328,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         event.data.delta,
       )
       if (!update) return
-      if (input.thinking)
+      if (showThinking())
         write([
           {
             kind: "reasoning",
@@ -1334,7 +1346,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         fragmentRef(event.data.assistantMessageID, "reasoning", event.data.ordinal),
         event.data.text,
       )
-      if (input.thinking && event.data.text.length > update.previous.length)
+      if (showThinking() && event.data.text.length > update.previous.length)
         write([
           {
             kind: "reasoning",

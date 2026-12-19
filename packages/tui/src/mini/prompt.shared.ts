@@ -79,6 +79,10 @@ export function isNewCommand(input: string): boolean {
   return input.trim().toLowerCase() === "/new"
 }
 
+export function isClearCommand(input: string): boolean {
+  return input.trim().toLowerCase() === "/clear"
+}
+
 export function isCompactCommand(input: string): boolean {
   return input.trim().toLowerCase() === "/compact"
 }
