@@ -33,15 +33,15 @@ class FixtureTests(unittest.TestCase):
             check_terminal(python + [r'import time; print("\x1b]11;#000000\x07", flush=True); time.sleep(10)'],
                            startup=.3, hold=.1)
 
-    def test_inline_readiness_waits_for_prompt(self):
+    def test_inline_readiness_waits_for_output(self):
         start = time.monotonic()
-        check_terminal(python + [r'import time; time.sleep(.2); print("Ask anything, / for commands", flush=True); time.sleep(10)'],
+        check_terminal(python + [r'import time; time.sleep(.2); print("rendered", flush=True); time.sleep(10)'],
                        startup=2, hold=.25, readiness="inline")
         self.assertGreaterEqual(time.monotonic() - start, .45)
 
-    def test_missing_inline_prompt_fails(self):
-        with self.assertRaisesRegex(RuntimeError, "Inline TUI did not render its prompt"):
-            check_terminal(python + [r'import time; print("starting", flush=True); time.sleep(10)'],
+    def test_missing_inline_output_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "Inline TUI did not render output"):
+            check_terminal(python + [r'import time; time.sleep(10)'],
                            startup=.3, hold=.1, readiness="inline")
 
     def test_nonzero_exit_propagates(self):

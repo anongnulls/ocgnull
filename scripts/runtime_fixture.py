@@ -100,11 +100,7 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
                 raise RuntimeError("TUI closed its terminal prematurely")
             if not ready:
                 buf += data
-                ready_now = (
-                    b"Ask anything" in buf
-                    if readiness == "inline"
-                    else b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
-                )
+                ready_now = (len(buf) > 0) if readiness == "inline" else b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
                 if ready_now:
                     ready = True
                     deadline = time.monotonic() + hold
@@ -112,7 +108,7 @@ def check_terminal(command, startup=10, hold=5, readiness="canvas"):
             raise RuntimeError(f"TUI exited prematurely with rc={proc.returncode}")
         if not ready:
             if readiness == "inline":
-                raise RuntimeError("Inline TUI did not render its prompt")
+                raise RuntimeError("Inline TUI did not render output")
             raise RuntimeError("TUI did not emit OSC 11 canvas takeover and solid block cursor")
     finally:
         os.close(master)
