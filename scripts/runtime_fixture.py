@@ -70,7 +70,7 @@ def run_fixture(command, env, cwd, mock_pid, timeout=30):
             return {"rc": 124, "stdout": "", "stderr": f"fixture timed out after {timeout}s{detail}"}
 
 
-def check_terminal(command, startup=10, hold=5):
+def check_terminal(command, startup=10, hold=5, readiness="canvas"):
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
@@ -100,12 +100,19 @@ def check_terminal(command, startup=10, hold=5):
                 raise RuntimeError("TUI closed its terminal prematurely")
             if not ready:
                 buf += data
-                if b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf:
+                ready_now = (
+                    b"Ask anything" in buf
+                    if readiness == "inline"
+                    else b"\x1b]11;#000000\x07" in buf and b"\x1b[2 q" in buf
+                )
+                if ready_now:
                     ready = True
                     deadline = time.monotonic() + hold
         if proc.poll() is not None:
             raise RuntimeError(f"TUI exited prematurely with rc={proc.returncode}")
         if not ready:
+            if readiness == "inline":
+                raise RuntimeError("Inline TUI did not render its prompt")
             raise RuntimeError("TUI did not emit OSC 11 canvas takeover and solid block cursor")
     finally:
         os.close(master)
@@ -121,4 +128,9 @@ def check_terminal(command, startup=10, hold=5):
 
 
 if __name__ == "__main__":
-    check_terminal(sys.argv[1:])
+    args = sys.argv[1:]
+    readiness = "canvas"
+    if args[:1] == ["--inline-ready"]:
+        readiness = "inline"
+        args = args[1:]
+    check_terminal(args, readiness=readiness)

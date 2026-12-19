@@ -791,7 +791,7 @@ const LOCAL_MOCK_CONFIG = JSON.stringify({
   const ptyCmd = `
 set -e
 "${BIN}" --standalone run --model local-mock/mock-model --title "code" "show code" >/dev/null
-python3 -I "${path.join(ROOT, "scripts", "runtime_fixture.py")}" "${BIN}" --standalone -c
+python3 -I "${path.join(ROOT, "scripts", "runtime_fixture.py")}" --inline-ready "${BIN}" --standalone -c
 `
   const r = runSandboxed("tui_pty", ptyCmd, { withMock: true, mockMode: "code", withWsCanary: true })
   const clean =
