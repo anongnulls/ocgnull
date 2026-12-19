@@ -520,6 +520,13 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     admitted: new Set(),
     stepModel: undefined,
   }
+  let shellStatusEpoch = 0
+  let pendingShellDiscoveries = 0
+  let hydrating = 0
+  const invalidateShellDiscoveries = () => {
+    shellStatusEpoch += 1
+    pendingShellDiscoveries = 0
+  }
   let readyResolve!: () => void
   let readyReject!: (error: unknown) => void
   const ready = new Promise<void>((resolve, reject) => {
@@ -562,7 +569,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
 
   const reportProgramStatus = () => {
-    if (!input.onProgramStatus || state.closed) return
+    if (!input.onProgramStatus || state.closed || hydrating > 0) return
     const descendant = subagents.snapshot()
     const blocked = pickBlockerView({
       permission: state.permissions[0] ?? descendant.permissions[0],
@@ -588,6 +595,9 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.runningShells.size > 0 ||
       state.pending.size > 0 ||
       descendant.tabs.some((tab) => tab.status === "running")
+    // While shell history is still being discovered, do not claim the session is idle: an older running shell
+    // outside the replay window may not have been observed yet.
+    if (!busy && pendingShellDiscoveries > 0) return
     input.onProgramStatus(busy ? [{ id: input.sessionID, title, state: "working" }] : [])
   }
 
@@ -1051,7 +1061,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       cursor = page.cursor.next
     }
   }
-  const applyShellStatuses = (statuses: Map<string, { messageID: string; running: boolean }>) => {
+  const applyShellStatuses = (
+    statuses: Map<string, { messageID: string; running: boolean }>,
+    epoch: number,
+  ) => {
+    if (epoch !== shellStatusEpoch) return
     for (const [shellID, status] of statuses) {
       if (status.running && !state.shellEnded.has(shellID)) state.runningShells.set(shellID, status.messageID)
       else if (!status.running) state.runningShells.delete(shellID)
@@ -1059,87 +1073,100 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     reportProgramStatus()
   }
   const reconcileShells = async (attempt: Attempt) => {
-    let failures = 0
-    while (current(attempt)) {
-      try {
-        const statuses = await discoverShellStatuses(attempt.client, attempt.signal)
-        if (!current(attempt)) return
-        applyShellStatuses(statuses)
-        return
-      } catch {
-        if (!current(attempt)) return
-        if (failures > 0) {
-          await wait(Math.min(100 * 2 ** (failures - 1), 5000), attempt.signal)
-          if (!current(attempt)) return
+    const epoch = shellStatusEpoch
+    pendingShellDiscoveries += 1
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      if (epoch === shellStatusEpoch) pendingShellDiscoveries = Math.max(0, pendingShellDiscoveries - 1)
+    }
+    try {
+      let failures = 0
+      while (current(attempt) && epoch === shellStatusEpoch) {
+        try {
+          const statuses = await discoverShellStatuses(attempt.client, attempt.signal)
+          if (!current(attempt) || epoch !== shellStatusEpoch) return
+          release()
+          applyShellStatuses(statuses, epoch)
+          return
+        } catch {
+          if (!current(attempt) || epoch !== shellStatusEpoch) return
+          if (failures > 0) {
+            await wait(Math.min(100 * 2 ** (failures - 1), 5000), attempt.signal)
+            if (!current(attempt) || epoch !== shellStatusEpoch) return
+          }
+          failures += 1
         }
-        failures += 1
       }
+    } finally {
+      release()
     }
   }
 
   const hydrate = async (attempt: Attempt, next: { render: boolean; reconnect?: boolean }) => {
-    const client = attempt.client
-    const options = { signal: attempt.signal }
-    const [projected, pending, permissions, forms, globals, active] = await Promise.all([
-      projectedMessages(client, attempt.signal),
-      client.session.inbox.list({ sessionID: input.sessionID }, options),
-      client.permission.list({ sessionID: input.sessionID }, options),
-      client.session.form.list({ sessionID: input.sessionID }, options),
-      input.location
-        ? client.form.list(
-            {
-              location: { directory: input.location.directory },
-            },
-            options,
-          )
-        : Promise.resolve(undefined),
-      client.session.active(options),
-    ])
-    if (!current(attempt)) return
-    state.pending = new Map(
-      pending.flatMap((item) => {
-        const prompt = pendingPrompt(item)
-        return prompt ? [[prompt.messageID, prompt] as const] : []
-      }),
-    )
-    syncPending()
-    state.permissions = permissions
-    pruneToolSources()
-    for (const message of projected) renderMessage(message, next.render)
-    if (!next.reconnect) {
-      // Discover live shells independently of the displayed replay window before reporting idle.
-      try {
-        const statuses = await discoverShellStatuses(client, attempt.signal)
-        if (!current(attempt)) return
-        applyShellStatuses(statuses)
-      } catch {
-        if (current(attempt)) void reconcileShells(attempt)
-      }
+    hydrating += 1
+    let installed = false
+    try {
+      const client = attempt.client
+      const options = { signal: attempt.signal }
+      const [projected, pending, permissions, forms, globals, active] = await Promise.all([
+        projectedMessages(client, attempt.signal),
+        client.session.inbox.list({ sessionID: input.sessionID }, options),
+        client.permission.list({ sessionID: input.sessionID }, options),
+        client.session.form.list({ sessionID: input.sessionID }, options),
+        input.location
+          ? client.form.list(
+              {
+                location: { directory: input.location.directory },
+              },
+              options,
+            )
+          : Promise.resolve(undefined),
+        client.session.active(options),
+      ])
+      if (!current(attempt)) return
+      state.pending = new Map(
+        pending.flatMap((item) => {
+          const prompt = pendingPrompt(item)
+          return prompt ? [[prompt.messageID, prompt] as const] : []
+        }),
+      )
+      syncPending()
+      state.permissions = permissions
+      pruneToolSources()
+      for (const message of projected) renderMessage(message, next.render)
+      // Discover live shells independently of the displayed replay window without delaying attach readiness.
+      if (!next.reconnect) void reconcileShells(attempt)
+      state.permissions = await resolvePermissionSources(client, permissions, attempt)
+      if (!current(attempt)) return
+      pruneToolSources()
+      state.forms = forms
+      state.globalForms = globals
+        ? globals.data.filter((form) => form.sessionID === "global").map((form) => globalForm(form, globals.location))
+        : []
+      state.rootActive = input.sessionID in active
+      syncBlockers()
+      await subagents.hydrate({
+        sdk: client,
+        messages: [...projected],
+        active,
+        signal: attempt.signal,
+        reconnect: next.reconnect,
+      })
+      if (!current(attempt)) return
+      write([], {
+        phase: state.rootActive ? "running" : "idle",
+        status: state.rootActive ? "assistant responding" : blockerStatus(state.view),
+      })
+      if (!state.rootActive && !next.reconnect) await input.footer.idle()
+      if (!current(attempt)) return
+      if (next.reconnect) void reconcileShells(attempt)
+      installed = true
+    } finally {
+      hydrating -= 1
+      if (installed && current(attempt)) reportProgramStatus()
     }
-    state.permissions = await resolvePermissionSources(client, permissions, attempt)
-    if (!current(attempt)) return
-    pruneToolSources()
-    state.forms = forms
-    state.globalForms = globals
-      ? globals.data.filter((form) => form.sessionID === "global").map((form) => globalForm(form, globals.location))
-      : []
-    state.rootActive = input.sessionID in active
-    syncBlockers()
-    await subagents.hydrate({
-      sdk: client,
-      messages: [...projected],
-      active,
-      signal: attempt.signal,
-      reconnect: next.reconnect,
-    })
-    if (!current(attempt)) return
-    write([], {
-      phase: state.rootActive ? "running" : "idle",
-      status: state.rootActive ? "assistant responding" : blockerStatus(state.view),
-    })
-    if (!state.rootActive && !next.reconnect) await input.footer.idle()
-    if (!current(attempt)) return
-    if (next.reconnect) void reconcileShells(attempt)
   }
 
   const apply = (attempt: Attempt, event: RunV2Event) => {
@@ -1624,6 +1651,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         const abortConnection = () => connection.abort()
         controller.signal.addEventListener("abort", abortConnection, { once: true })
         const attempt = { client, signal: connection.signal, generation: ++generation }
+        invalidateShellDiscoveries()
         const stream = client.event.subscribe({ signal: connection.signal })[Symbol.asyncIterator]()
         activeAttempt = attempt
         try {
@@ -1814,6 +1842,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.activeCompaction = undefined
       state.shellEnded.clear()
       state.errors.clear()
+      invalidateShellDiscoveries()
       await hydrate(attempt, { render: true })
     } catch (error) {
       failure = error

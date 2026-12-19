@@ -834,6 +834,198 @@ describe("V2 mini transport", () => {
     }
   })
 
+  test("drops a shell discovery started before a resize and retries the fresh discovery", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const stale = defer<MessageListOutput>()
+    const completed = {
+      id: "msg_resize_shell",
+      type: "shell",
+      shellID: "sh_resize",
+      command: "true",
+      status: "exited",
+      exit: 0,
+      time: { created: 1, completed: 2 },
+    } as const
+    const running = {
+      id: "msg_resize_shell",
+      type: "shell",
+      shellID: "sh_resize",
+      command: "true",
+      status: "running",
+      time: { created: 1 },
+    } as const
+    let shellCalls = 0
+    spyOn(client.message, "list").mockImplementation((request) => {
+      if (request.type === "shell") {
+        shellCalls += 1
+        if (shellCalls === 1) return stale.promise
+        if (shellCalls === 2) return Promise.reject(new Error("transient shell lookup failure"))
+        return ok({ data: [completed], cursor: {} })
+      }
+      return ok({
+        data: [
+          {
+            id: "msg_old",
+            type: "user",
+            text: "previous prompt",
+            files: [],
+            agents: [],
+            time: { created: 1 },
+          },
+        ],
+        cursor: {},
+      })
+    })
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: true,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    try {
+      expect(shellCalls).toBe(1)
+      await transport.replayOnResize({ localRows: () => [], reset: async () => {} })
+      for (let attempt = 0; attempt < 1000 && shellCalls < 3; attempt++) await Bun.sleep(0)
+      expect(shellCalls).toBeGreaterThanOrEqual(3)
+      for (let attempt = 0; attempt < 1000; attempt++) {
+        if (JSON.stringify(updates.at(-1)) === "[]") break
+        await Bun.sleep(0)
+      }
+      expect(updates.at(-1)).toEqual([])
+      stale.resolve({ data: [running], cursor: {} })
+      for (let attempt = 0; attempt < 20; attempt++) await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([])
+      expect(updates.every((sessions) => sessions.length === 0)).toBe(true)
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test("suppresses intermediate hydration status while an active root keeps working", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events], active: () => ({ ses_1: { type: "running" } }) })
+    const running = {
+      id: "msg_hydration_shell",
+      type: "shell",
+      shellID: "sh_hydration",
+      command: "sleep 30",
+      status: "running",
+      time: { created: 1 },
+    } as const
+    const completed = {
+      id: "msg_hydration_shell",
+      type: "shell",
+      shellID: "sh_hydration",
+      command: "sleep 30",
+      status: "exited",
+      exit: 0,
+      time: { created: 1, completed: 2 },
+    } as const
+    spyOn(client.message, "list").mockImplementation((request) =>
+      ok({
+        data: request.type === "shell" ? [completed] : [running],
+        cursor: {},
+      }),
+    )
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: true,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    try {
+      for (let attempt = 0; attempt < 50; attempt++) await Bun.sleep(0)
+      expect(updates.length).toBeGreaterThan(0)
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+      expect(updates.some((sessions) => sessions.length === 0)).toBe(false)
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test("resolves attach readiness while paged shell discovery continues in the background", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const secondPage = defer<MessageListOutput>()
+    const completed = Array.from({ length: 200 }, (_, index) => ({
+      id: `msg_page1_${index}`,
+      type: "shell" as const,
+      shellID: `sh_page1_${index}`,
+      command: "true",
+      status: "exited" as const,
+      exit: 0,
+      time: { created: index + 1, completed: index + 2 },
+    }))
+    const running = {
+      id: "msg_page2_running",
+      type: "shell" as const,
+      shellID: "sh_page2_running",
+      command: "sleep 30",
+      status: "running" as const,
+      time: { created: 1 },
+    }
+    let shellCalls = 0
+    spyOn(client.message, "list").mockImplementation((request) => {
+      if (request.type === "shell") {
+        shellCalls += 1
+        if (request.cursor) return secondPage.promise
+        return ok({ data: completed, cursor: { next: "page-2" } })
+      }
+      return ok({
+        data: [
+          {
+            id: "msg_old",
+            type: "user",
+            text: "previous prompt",
+            files: [],
+            agents: [],
+            time: { created: 1 },
+          },
+        ],
+        cursor: {},
+      })
+    })
+    const updates: PendingSession[][] = []
+    let transport: Awaited<ReturnType<typeof createSessionTransport>> | undefined
+    try {
+      transport = await Promise.race([
+        createSessionTransport({
+          sdk: client,
+          sessionID: "ses_1",
+          thinking: false,
+          footer: footer().api,
+          onProgramStatus: (sessions) => updates.push(sessions),
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("attach readiness waited for shell history paging")), 2000),
+        ),
+      ])
+      for (let attempt = 0; attempt < 1000 && shellCalls < 2; attempt++) await Bun.sleep(0)
+      expect(shellCalls).toBe(2)
+      expect(updates).toEqual([])
+      secondPage.resolve({ data: [running], cursor: {} })
+      for (let attempt = 0; attempt < 1000; attempt++) {
+        if (updates.at(-1)?.[0]?.state === "working") break
+        await Bun.sleep(0)
+      }
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+      expect(updates.every((sessions) => sessions.length === 1)).toBe(true)
+    } finally {
+      if (!transport) secondPage.resolve({ data: [], cursor: {} })
+      await transport?.close()
+    }
+  })
+
   test("retries a failed reconnect shell reconciliation without blocking the live stream", async () => {
     const first = feed()
     const second = feed()
